@@ -18,12 +18,14 @@ function h(tag, attrs, ...kids) {
 }
 
 async function api(method, path, body, type) {
-  const headers = { Authorization: "Bearer " + TOKEN };
+  // The console's own addresses take the login the browser already has; the API takes our session.
+  const console_ = path.startsWith("/_") || path === "/info";
+  const headers = console_ ? {} : { Authorization: "Bearer " + TOKEN };
   if (body !== undefined) headers["Content-Type"] = type || "application/json";
-  const r = await fetch(path.startsWith("/_") || path === "/info" ? path : "/v1" + path, {
+  const r = await fetch(console_ ? path : "/v1" + path, {
     method, headers, body: body === undefined ? undefined : type ? body : JSON.stringify(body),
   });
-  if (r.status === 401 && TOKEN.startsWith("admin:")) { location.reload(); throw new Error("Signing in again…"); }
+  if (r.status === 401 && !console_ && TOKEN.startsWith("admin:")) { location.reload(); throw new Error("Signing in again…"); }
   if (!r.ok) {
     const p = await r.json().catch(() => ({}));
     throw new Error(p.detail || p.title || "The server said " + r.status);
