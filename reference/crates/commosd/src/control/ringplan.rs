@@ -47,6 +47,9 @@ pub struct RingStage {
     pub ring_seconds: u32,
     /// What the caller hears during this stage.
     pub treatment: Treatment,
+    /// Carry on to the next stage only if this one ended *busy* or declined, not on a plain
+    /// no-answer (forward-on-busy).
+    pub continue_only_if_busy: bool,
     /// A short human-readable label for logs/observability (e.g. `"ring-all"`,
     /// `"follow-me:2"`, `"hunt:sip:101"`).
     pub label: String,
@@ -135,6 +138,7 @@ pub fn plan_direct(number: &str, registered: bool, opts: &PlanOpts) -> DialPlan 
             contacts: vec![sip_contact(number)],
             ring_seconds: opts.ring_seconds(None),
             treatment: Treatment::Ringback,
+            continue_only_if_busy: false,
             label: "direct".to_string(),
         }],
         final_action,
@@ -147,10 +151,10 @@ pub fn plan_direct(number: &str, registered: bool, opts: &PlanOpts) -> DialPlan 
 ///
 /// - [`ForwardMode::Always`] — the extension is never rung; the call follows the target
 ///   chain (follow-me).
-/// - [`ForwardMode::NoAnswer`] / [`ForwardMode::Busy`] — ring the extension first (if it is
-///   registered), then walk the targets. (Busy is over-approximated as no-answer here: the
-///   executor advances on busy *or* timeout; distinguishing the two so a *busy*-only forward
-///   never fires on a plain no-answer is a documented refinement.)
+/// - [`ForwardMode::NoAnswer`] — ring the extension first (if it is registered), then walk the
+///   targets.
+/// - [`ForwardMode::Busy`] — the same, but the targets are only tried if the extension was busy or
+///   declined; a plain no-answer goes to the final action.
 /// - [`ForwardMode::Unavailable`] — if the extension is registered the rule is inert and it
 ///   rings normally; only when it is offline does the call follow the targets.
 pub fn plan_with_forwarding(
@@ -182,6 +186,7 @@ pub fn plan_with_forwarding(
             contacts: vec![sip_contact(number)],
             ring_seconds: stage_secs,
             treatment: Treatment::Ringback,
+            continue_only_if_busy: fwd.mode == ForwardMode::Busy,
             label: "forward:extension".to_string(),
         });
     }
@@ -191,6 +196,7 @@ pub fn plan_with_forwarding(
             contacts: vec![target],
             ring_seconds: stage_secs,
             treatment: Treatment::Ringback,
+            continue_only_if_busy: false,
             label: format!("follow-me:{}", i + 1),
         });
     }
@@ -231,6 +237,7 @@ pub fn plan_ring_group(
             contacts: members,
             ring_seconds: stage_secs,
             treatment: Treatment::Ringback,
+            continue_only_if_busy: false,
             label: "ring-all".to_string(),
         }],
         RingStrategy::Sequential | RingStrategy::RoundRobin | RingStrategy::Random => {
@@ -241,6 +248,7 @@ pub fn plan_ring_group(
                     contacts: vec![m.clone()],
                     ring_seconds: stage_secs,
                     treatment: Treatment::Ringback,
+                    continue_only_if_busy: false,
                     label: format!("hunt:{m}"),
                 })
                 .collect()

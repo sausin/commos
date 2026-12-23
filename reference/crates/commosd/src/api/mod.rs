@@ -260,6 +260,8 @@ pub fn router(state: AppState) -> Router {
         .route("/_introspect/events/stream", get(introspect::stream_events))
         .layer(middleware::from_fn_with_state(state.clone(), console_guard));
 
+    let v1 = v1.layer(middleware::from_fn_with_state(state.clone(), refresh_dial_table));
+
     Router::new()
         .nest("/v1", v1)
         // Admin authentication — login/logout/whoami gate the privileged setup operations
@@ -280,6 +282,16 @@ pub fn router(state: AppState) -> Router {
         .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+/// A change made through the API takes effect on the very next call.
+async fn refresh_dial_table(State(state): State<AppState>, req: axum::extract::Request, next: Next) -> Response {
+    let changes = req.method() != axum::http::Method::GET;
+    let resp = next.run(req).await;
+    if changes {
+        state.dial_table.invalidate();
+    }
+    resp
 }
 
 #[cfg(test)]

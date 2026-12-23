@@ -22,7 +22,7 @@ use super::message;
 ///
 /// Cheap to clone (an `Arc`/`Sender`), so a fresh `Responder` is built per inbound message and
 /// carried into the handler that answers it.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum Responder {
     /// Connectionless: reply is `send_to(bytes, dst)` on the shared ingress UDP socket.
     Udp { socket: Arc<UdpSocket>, dst: SocketAddr },
@@ -55,6 +55,11 @@ impl Responder {
             Responder::Udp { dst, .. } => *dst,
             Responder::Stream { peer, .. } => *peer,
         }
+    }
+
+    /// Whether messages can be lost on the way, and so must be repeated until answered.
+    pub fn is_datagram(&self) -> bool {
+        matches!(self, Responder::Udp { .. })
     }
 
     /// Whether this transport is confidential. The stream transport is SIP-over-TLS (SIPS); plain

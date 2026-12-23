@@ -123,6 +123,23 @@ pub fn ulaw_to_linear(u: u8) -> i16 {
     if sign { -(magnitude as i16) } else { magnitude as i16 }
 }
 
+/// Decode one G.711 **A-law** byte to a 16-bit linear PCM sample (ITU-T G.711).
+pub const fn alaw_to_linear(a: u8) -> i16 {
+    let a = a ^ 0x55;
+    let exponent = (a >> 4) & 0x07;
+    let mantissa = ((a & 0x0f) as i32) << 4;
+    let magnitude = match exponent {
+        0 => mantissa + 8,
+        e => (mantissa + 0x108) << (e - 1),
+    };
+    if a & 0x80 != 0 { magnitude as i16 } else { -(magnitude as i16) }
+}
+
+/// Re-encode one A-law byte as μ-law (stored voicemail is μ-law whatever the call used).
+pub fn alaw_to_ulaw(a: u8) -> u8 {
+    linear_to_ulaw(alaw_to_linear(a))
+}
+
 /// Re-encode a buffer of G.711 **μ-law** bytes (e.g. a FreePBX `.ulaw` prompt, or a stored
 /// voicemail — both μ-law) into `codec`. For a μ-law target this is a cheap copy; for A-law it
 /// decodes each sample and re-encodes, so prompts and stored messages play correctly regardless
@@ -164,6 +181,13 @@ pub fn dual_tone(f1: f64, f2: f64, ms: usize, amplitude: i16, codec: G711) -> Ve
             codec.encode(s as i16)
         })
         .collect()
+}
+
+/// Three beats of busy tone (480+620 Hz, ½ s on, ½ s off): the call did not go through.
+pub fn busy_tone(codec: G711) -> Vec<u8> {
+    let mut beat = dual_tone(480.0, 620.0, 500, 6000, codec);
+    beat.extend(std::iter::repeat_n(codec.silence(), 4000));
+    beat.repeat(3)
 }
 
 /// One period of standard **ring-back** in `codec`: a 440 + 480 Hz dual tone with the North
@@ -275,6 +299,19 @@ mod tests {
             // The first 2 s carries the dual tone; the tail 4 s is silence.
             assert!(rb[..16000].iter().any(|&b| b != sil), "leading segment should be audible");
             assert!(rb[16000..].iter().all(|&b| b == sil), "trailing segment should be silent");
+        }
+    }
+
+    #[test]
+    fn alaw_decodes_what_it_encodes() {
+        for a in 0..=255u8 {
+            assert_eq!(linear_to_alaw(alaw_to_linear(a)), a, "A-law {a:#04x}");
+        }
+        // A-law has no exact zero; the nearest is inaudible.
+        assert!(ulaw_to_linear(alaw_to_ulaw(linear_to_alaw(0))).abs() <= 8);
+        for v in [-20000i16, -900, 900, 20000] {
+            let back = ulaw_to_linear(alaw_to_ulaw(linear_to_alaw(v)));
+            assert!((back as i32 - v as i32).abs() < v.unsigned_abs() as i32 / 10, "{v} -> {back}");
         }
     }
 }

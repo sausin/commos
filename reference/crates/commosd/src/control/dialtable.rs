@@ -1,0 +1,173 @@
+//! The routing configuration a call needs, kept in memory.
+//!
+//! Setting up a call used to page through every extension, DID and gateway in the database. This
+//! loads them once into maps. The copy is dropped as soon as anything is changed through this
+//! node's API ([`DialTable::invalidate`]); a change made elsewhere (another node, or directly in the
+//! database) is picked up within [`MAX_AGE`].
+//!
+//! If the database cannot be read, calls keep routing on the last good copy.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use commos_core::common::Uuid;
+use commos_core::entities::did::Did;
+use commos_core::entities::extension::Extension;
+use commos_core::entities::forwarding::Forwarding;
+use commos_core::entities::gateway::Gateway;
+use commos_core::entities::trunk::Trunk;
+
+use crate::store::{Store, StoreError};
+
+/// Longest a change made outside this process can go unnoticed.
+const MAX_AGE: Duration = Duration::from_secs(10);
+/// A number that is not in the copy makes it worth rereading, but no more often than this.
+const MISS_RELOAD: Duration = Duration::from_millis(500);
+
+#[derive(Default)]
+pub struct Table {
+    /// Extension number → its route's `destination_ref`.
+    pub extensions: HashMap<String, String>,
+    /// E.164 number → `destination_ref`.
+    pub dids: HashMap<String, String>,
+    /// Extension number → its active forwarding rule (the first, if there are several).
+    pub forwardings: HashMap<String, Forwarding>,
+    pub gateways: Vec<Gateway>,
+    pub trunks: Vec<Trunk>,
+}
+
+impl Table {
+    /// The outside number that rings `ext`, to show as caller ID when it calls out.
+    pub fn did_for(&self, ext: &str) -> Option<&str> {
+        use super::dest::Dest;
+        self.dids
+            .iter()
+            .filter(|(_, dest)| Dest::parse(dest) == Dest::Extension(ext.to_string()))
+            .map(|(n, _)| n.as_str())
+            .min()
+    }
+}
+
+pub struct DialTable {
+    store: Arc<dyn Store>,
+    tenant: Uuid,
+    current: Mutex<Option<(Instant, Arc<Table>)>>,
+    /// Counts invalidations, so that a read already under way when one happens is not kept.
+    changes: AtomicU64,
+    /// Last good copy, for when the database is unavailable.
+    fallback: Mutex<Arc<Table>>,
+}
+
+impl DialTable {
+    pub fn new(store: Arc<dyn Store>, tenant: Uuid) -> Self {
+        DialTable { store, tenant, current: Mutex::default(), changes: AtomicU64::new(0), fallback: Mutex::default() }
+    }
+
+    pub fn invalidate(&self) {
+        self.changes.fetch_add(1, Ordering::SeqCst);
+        *self.current.lock().expect("dial table") = None;
+    }
+
+    pub async fn get(&self) -> Arc<Table> {
+        self.no_older_than(MAX_AGE).await
+    }
+
+    /// The table again, reread if it is not brand new — for when a number was not found.
+    pub async fn get_after_miss(&self) -> Arc<Table> {
+        self.no_older_than(MISS_RELOAD).await
+    }
+
+    async fn no_older_than(&self, age: Duration) -> Arc<Table> {
+        if let Some((at, t)) = &*self.current.lock().expect("dial table") {
+            if at.elapsed() < age {
+                return t.clone();
+            }
+        }
+        let started = Instant::now();
+        let changes = self.changes.load(Ordering::SeqCst);
+        match self.load().await {
+            Ok(t) => {
+                let t = Arc::new(t);
+                let mut current = self.current.lock().expect("dial table");
+                if self.changes.load(Ordering::SeqCst) == changes {
+                    *current = Some((started, t.clone()));
+                }
+                drop(current);
+                *self.fallback.lock().expect("dial table") = t.clone();
+                t
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "cannot read routing configuration; using the last copy");
+                self.fallback.lock().expect("dial table").clone()
+            }
+        }
+    }
+
+    async fn load(&self) -> Result<Table, StoreError> {
+        macro_rules! all {
+            ($list:ident) => {{
+                let mut out = Vec::new();
+                let mut cursor = None;
+                loop {
+                    let page = self.store.$list(self.tenant, 200, cursor).await?;
+                    out.extend(page.items);
+                    cursor = page.next_cursor;
+                    if cursor.is_none() {
+                        break out;
+                    }
+                }
+            }};
+        }
+        let extensions: Vec<Extension> = all!(list_extensions);
+        let dids: Vec<Did> = all!(list_dids);
+        let routes: HashMap<Uuid, String> =
+            all!(list_routes).into_iter().map(|r| (r.base.id, r.destination_ref)).collect();
+        let mut forwardings = HashMap::new();
+        for f in all!(list_forwardings) {
+            if f.is_active() {
+                forwardings.entry(f.number.clone()).or_insert(f);
+            }
+        }
+        Ok(Table {
+            extensions: extensions
+                .into_iter()
+                .filter_map(|e| Some((e.number, routes.get(&e.route_id)?.clone())))
+                .collect(),
+            dids: dids.into_iter().map(|d| (d.e164, d.destination_ref)).collect(),
+            forwardings,
+            gateways: all!(list_gateways),
+            trunks: all!(list_trunks),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{MemStore, Tx};
+    use commos_core::entities::route::Route;
+
+    #[tokio::test]
+    async fn new_extensions_are_seen_after_invalidate_or_a_miss() {
+        let store: Arc<dyn Store> = Arc::new(MemStore::new());
+        let t = Uuid::now_v7();
+        let table = DialTable::new(store.clone(), t);
+        assert!(table.get().await.extensions.is_empty());
+
+        let route = Route::new(t, "sip:200@pbx");
+        let ext = Extension::new(t, "200", route.base.id);
+        let did = Did::new(t, "+14155550100", Uuid::now_v7(), "sip:200@pbx");
+        store
+            .commit(Tx { routes: vec![route], extensions: vec![ext], dids: vec![did], ..Default::default() })
+            .await
+            .unwrap();
+        assert!(table.get().await.extensions.is_empty(), "still the cached copy");
+        table.invalidate();
+        let now = table.get().await;
+        assert_eq!(now.extensions["200"], "sip:200@pbx");
+        assert_eq!(now.did_for("200"), Some("+14155550100"));
+        assert_eq!(now.did_for("201"), None);
+    }
+}

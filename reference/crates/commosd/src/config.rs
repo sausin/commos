@@ -240,6 +240,12 @@ pub struct Config {
     #[serde(default = "default_country_code")]
     pub default_country_code: String,
 
+    /// Numbers that call the emergency services here, besides the ones for
+    /// `default_country_code`. They always go straight out through a trunk, past every calling
+    /// restriction, even if an extension has the same number.
+    #[serde(default)]
+    pub emergency_numbers: Vec<String>,
+
     /// Allow international calls (Volume 9 toll-fraud guardrail). Default `false` — outbound
     /// international is **blocked** until an operator opts in, the safe default for a PBX.
     #[serde(default)]
@@ -467,6 +473,7 @@ impl Default for Config {
             s3_region: default_s3_region(),
             s3_path_style: true,
             default_country_code: default_country_code(),
+            emergency_numbers: Vec::new(),
             allow_international: false,
             max_concurrent_calls: None,
             admin_password: None,

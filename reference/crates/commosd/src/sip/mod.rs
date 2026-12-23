@@ -28,6 +28,7 @@ pub mod digest;
 pub mod dtmf;
 pub mod g711;
 pub mod ivr;
+pub mod leg;
 pub mod message;
 pub mod moh;
 pub mod queuewait;
@@ -40,4 +41,4 @@ pub mod srtp;
 pub mod tls;
 pub mod transport;
 
-pub use server::SipServer;
+pub use server::{Services, Settings, SipServer};

@@ -22,13 +22,14 @@ fn srtp_relay(packets: u32) -> u64 {
     let mut outbound = srtp::SrtpContext::new(&[3; 16], &[4; 14]);
     let mut rtp = vec![0x5a; 172]; // 12-byte header + 20 ms of G.711
     rtp[0] = 0x80;
+    let (mut wire, mut relayed) = (Vec::new(), Vec::new());
     let mut sum = 0;
     for i in 0..packets {
         rtp[2..4].copy_from_slice(&(i as u16).to_be_bytes());
         rtp[4..8].copy_from_slice(&(i * 160).to_be_bytes());
-        let wire = phone.protect(&rtp).expect("protect");
-        let plain = inbound.unprotect(&wire).expect("unprotect");
-        let relayed = outbound.protect(&plain).expect("re-protect");
+        assert!(phone.protect_into(&rtp, &mut wire));
+        let n = inbound.unprotect_in_place(&mut wire).expect("unprotect");
+        assert!(outbound.protect_into(&wire[..n], &mut relayed));
         sum = fold(sum, &relayed[relayed.len() - srtp::AUTH_TAG_LEN..]);
     }
     sum

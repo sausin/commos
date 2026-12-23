@@ -35,7 +35,7 @@ use crate::bus::EventBus;
 use crate::config::{Config, ConfigError};
 use crate::control::routing::Routing;
 use crate::introspect::RecentEvents;
-use crate::media::LoopbackMedia;
+use crate::media::{LoopbackMedia, MediaPlane, SipMedia};
 use crate::relay::RelaySignal;
 use crate::state::AppState;
 use crate::store::MemStore;
@@ -171,7 +171,15 @@ async fn run(cfg: Config) -> i32 {
     };
 
     let (fact_tx, mut fact_rx) = tokio::sync::mpsc::unbounded_channel::<media::MediaFact>();
-    let media = Arc::new(LoopbackMedia::new(fact_tx));
+    // With SIP on, the control plane's commands act on real phones. Without it there are none, and
+    // calls are simulated so the API can still be exercised.
+    let sip_enabled = cfg.sip_listen.is_some() || cfg.sips_listen.is_some();
+    let (command_tx, command_rx) = tokio::sync::mpsc::unbounded_channel();
+    let media: Arc<dyn MediaPlane> = if sip_enabled {
+        Arc::new(SipMedia(command_tx))
+    } else {
+        Arc::new(LoopbackMedia::new(fact_tx))
+    };
     let signal = RelaySignal::new();
     let policy = control::policy::PolicyLimits {
         allow_international: cfg.allow_international,
@@ -311,42 +319,51 @@ async fn run(cfg: Config) -> i32 {
         tracing::info!("admin auth: enabled — privileged setup requires POST /admin/login");
     }
 
-    // SIP signalling ingress (Volume 7): a real softphone can REGISTER, and an INVITE creates
-    // an inbound Call, reports ring/answer as media facts, sets up an RTP echo path, and is
-    // answered with SDP. The ingress maps to a single tenant for now (Volume 9).
-    if cfg.sip_listen.is_some() || cfg.sips_listen.is_some() {
-        let default_tenant = commos_core::common::Uuid::parse(SIP_DEFAULT_TENANT)
-            .expect("valid default SIP tenant");
+    let default_tenant = commos_core::common::Uuid::parse(SIP_DEFAULT_TENANT)
+        .expect("valid default SIP tenant");
+    let dial_table = Arc::new(control::dialtable::DialTable::new(store.clone(), default_tenant));
+
+    // SIP signalling ingress (Volume 7): phones and carriers. It maps to a single tenant for now
+    // (Volume 9).
+    if sip_enabled {
         // Load the music-on-hold loop once (operator `.ulaw` files, or a synthesised tune).
         let moh = std::sync::Arc::new(sip::moh::MohSource::load(&cfg.moh_dir()));
         tracing::info!(
             synthesised = moh.synthesised, loop_ms = moh.loop_ms(), enabled = cfg.music_on_hold,
             "music-on-hold source loaded"
         );
-        let server = std::sync::Arc::new(sip::SipServer::new(
-            registrations.clone(),
-            routing.clone(),
-            cfg.media_ip,
-            default_tenant,
-            store.clone(),
-            cfg.require_sip_auth,
-            cfg.sip_realm.clone(),
-            cfg.record_calls,
-            recordings.clone(),
-            cfg.voicemail_enabled,
-            cfg.on_decline,
-            cfg.no_answer_rings,
-            voicemails.clone(),
-            ivrs.clone(),
-            objects.clone(),
-            cfg.default_country_code.clone(),
-            cfg.srtp,
-            cfg.trunk_srtp,
-            cfg.sounds_dir(),
-            cfg.display_name_file(),
-            moh,
-            cfg.music_on_hold,
+        let server = Arc::new(sip::SipServer::new(
+            sip::Settings {
+                media_ip: cfg.media_ip,
+                tenant: default_tenant,
+                require_auth: cfg.require_sip_auth,
+                realm: cfg.sip_realm.clone(),
+                record_calls: cfg.record_calls,
+                voicemail_enabled: cfg.voicemail_enabled,
+                on_decline: cfg.on_decline,
+                no_answer: sip::server::RING * cfg.no_answer_rings.max(1),
+                default_cc: cfg.default_country_code.clone(),
+                emergency_numbers: cfg.emergency_numbers.clone(),
+                srtp: cfg.srtp,
+                trunk_srtp: cfg.trunk_srtp,
+                sounds_dir: cfg.sounds_dir(),
+                display_name_file: cfg.display_name_file(),
+                music_on_hold: cfg.music_on_hold,
+            },
+            sip::Services {
+                registrations: registrations.clone(),
+                routing: routing.clone(),
+                store: store.clone(),
+                table: dial_table.clone(),
+                recordings: recordings.clone(),
+                voicemails: voicemails.clone(),
+                ivrs: ivrs.clone(),
+                objects: objects.clone(),
+                moh,
+            },
         ));
+        tokio::spawn(server.clone().control_loop(command_rx));
+        server.warn_about_shadowed_extensions().await;
         if cfg.require_sip_auth {
             tracing::info!(realm = %cfg.sip_realm, "SIP digest auth: REQUIRED");
         } else {
@@ -368,16 +385,18 @@ async fn run(cfg: Config) -> i32 {
                 "voicemail: ENABLED (record-on-no-answer for internal extensions; MWI via SIP NOTIFY)"
             );
         } else {
-            tracing::info!("voicemail: DISABLED (no-answer falls back to the echo path)");
+            tracing::info!("voicemail: DISABLED (an unanswered caller is told so)");
         }
         if cfg.srtp {
-            tracing::info!("SRTP: ENABLED (encrypt echo/voicemail media when the caller offers RTP/SAVP + SDES)");
+            tracing::info!("SRTP: ENABLED (for phones that connect over TLS)");
         } else {
             tracing::info!("SRTP: DISABLED (media answered in the clear even when offered)");
         }
 
-        // UDP ingress.
-        if let Some(sip_addr) = cfg.sip_listen {
+        // UDP ingress. With only TLS phones it is still needed for trunks; any port will do.
+        let trunks_only = std::net::SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), 0);
+        {
+            let sip_addr = cfg.sip_listen.unwrap_or(trunks_only);
             // The #1 misconfiguration that silently breaks audio: SIP is reachable on the LAN but
             // the SDP advertises a loopback RTP address, so calls connect and no one can hear
             // anything. Warn loudly with the address to use (detected LAN IP if we can find one).
@@ -463,6 +482,7 @@ async fn run(cfg: Config) -> i32 {
         admin,
         cfg.media_ip,
         cfg.sip_listen.map(|a| a.port()).unwrap_or(5060),
+        dial_table,
         cfg.ntp_server.clone(),
         cfg.timezone.clone(),
         phone_admin_password,

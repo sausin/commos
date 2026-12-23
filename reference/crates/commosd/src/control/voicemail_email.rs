@@ -142,7 +142,7 @@ impl VoicemailEmailer {
         let Some(vm) = self.store.get_voicemail(tenant, vm_id).await? else {
             return Ok(None);
         };
-        // The mailbox is the dialled extension — the originating Call's to_ref user-part.
+        // Messages taken before mailboxes were recorded belong to whoever the Call dialled.
         let call = match vm.call_id {
             Some(cid) => self.store.get_call(tenant, cid).await?,
             None => None,
@@ -150,7 +150,7 @@ impl VoicemailEmailer {
         let Some(call) = call else {
             return Ok(None);
         };
-        let Some(mailbox) = user_part(&call.to_ref) else {
+        let Some(mailbox) = vm.mailbox.clone().or_else(|| user_part(&call.to_ref)) else {
             return Ok(None);
         };
         let recipients = self.mailboxes.get(&mailbox).cloned().unwrap_or_default();

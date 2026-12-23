@@ -73,8 +73,9 @@ impl SipServer {
             return None;
         }
         let secret = match self
+            .svc
             .store
-            .get_sip_credential(self.default_tenant, &creds.username)
+            .get_sip_credential(self.cfg.tenant, &creds.username)
             .await
         {
             Ok(Some(secret)) => secret,
@@ -94,7 +95,7 @@ impl SipServer {
     /// **untrusted (public) source address**, so an internet-exposed SIP port never accepts an
     /// unauthenticated REGISTER/INVITE even in a zero-config deployment.
     pub(super) fn auth_required_from(&self, src: SocketAddr) -> bool {
-        self.require_auth || !crate::net::is_trusted_ip(&src.ip())
+        self.cfg.require_auth || !crate::net::is_trusted_ip(&src.ip())
     }
 
     /// Send a `401 Unauthorized` with a fresh digest challenge, prompting the phone to
@@ -104,7 +105,7 @@ impl SipServer {
         resp: &Responder,
         msg: &SipMessage,
     ) -> std::io::Result<()> {
-        let challenge = crate::sip::digest::Challenge::new(self.realm.clone(), self.issue_nonce());
+        let challenge = crate::sip::digest::Challenge::new(self.cfg.realm.clone(), self.issue_nonce());
         let reply = message::response_with(
             msg,
             401,

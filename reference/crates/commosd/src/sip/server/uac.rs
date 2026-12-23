@@ -1,0 +1,325 @@
+//! Requests CommOS sends, and waiting for the answers (RFC 3261 §17.1).
+
+use super::*;
+use crate::sip::digest;
+
+/// A request awaiting responses. Dropping it stops listening for them.
+pub(super) struct Txn {
+    server: Arc<SipServer>,
+    branch: String,
+    rx: mpsc::UnboundedReceiver<SipMessage>,
+}
+
+impl Drop for Txn {
+    fn drop(&mut self) {
+        self.server.waiting.lock().expect("transactions").remove(&self.branch);
+    }
+}
+
+/// An INVITE to send.
+pub(super) struct Invite {
+    pub flow: Responder,
+    pub uri: String,
+    /// `From`, `To`, `Call-ID`, `Contact` and anything else that stays the same if it has to be
+    /// sent again with credentials.
+    pub headers: Vec<(&'static str, String)>,
+    pub cseq: u32,
+    pub sdp: String,
+    /// Username and password, if we are challenged for them.
+    pub creds: Option<(String, String)>,
+    /// How long to let it ring.
+    pub ring: Duration,
+    /// How long to wait for any sign of life. A phone that has lost power, or a carrier that is
+    /// down, does not even say "trying".
+    pub no_reply: Duration,
+}
+
+pub(super) enum Failure {
+    Refused(u16),
+    NoAnswer,
+    /// Nothing came back at all.
+    Silent,
+}
+
+impl SipServer {
+    pub(super) fn via(&self, flow: &Responder, branch: &str) -> String {
+        message::via(if flow.is_secure() { "TLS" } else { "UDP" }, self.sip_addr(), branch)
+    }
+
+    pub(super) fn expect(self: &Arc<Self>, branch: &str) -> Txn {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.waiting.lock().expect("transactions").insert(branch.to_string(), tx);
+        Txn { server: self.clone(), branch: branch.to_string(), rx }
+    }
+
+    /// A response arrived: pass it to whoever is waiting. One nobody is waiting for is a repeat of
+    /// an answer whose ACK was lost, so acknowledge it again or it will go on being repeated.
+    pub(super) async fn on_response(&self, resp: &Responder, msg: SipMessage) {
+        let status = msg.status().unwrap_or(0);
+        let is_invite = msg.cseq_parts().is_some_and(|(_, m)| m.eq_ignore_ascii_case("INVITE"));
+        // Look up without holding the lock across anything else.
+        let waiting = msg
+            .via_branch()
+            .and_then(|b| self.waiting.lock().expect("transactions").get(&b).cloned());
+        let Some(tx) = waiting else {
+            if is_invite && (200..300).contains(&status) {
+                if let Some((flow, ack)) = self.dialog_of(&msg).and_then(|d| d.ack()) {
+                    let _ = flow.send(ack.as_bytes()).await;
+                }
+            } else if is_invite && status >= 300 {
+                if let Some(uri) = msg.header("To").and_then(extract_uri) {
+                    let _ = resp.send(ack_refusal(&msg, &uri).as_bytes()).await;
+                }
+            }
+            return;
+        };
+        let _ = tx.send(msg);
+    }
+
+    /// Send a request other than INVITE, repeating it until it is answered. Returns the final
+    /// response, or `None` if there was none in time.
+    pub(super) async fn transact(self: &Arc<Self>, flow: &Responder, branch: &str, req: &str) -> Option<SipMessage> {
+        let mut txn = self.expect(branch);
+        flow.send(req.as_bytes()).await.ok()?;
+        let deadline = tokio::time::sleep(NON_INVITE_TIMEOUT);
+        tokio::pin!(deadline);
+        let mut interval = T1;
+        loop {
+            tokio::select! {
+                _ = &mut deadline => return None,
+                _ = tokio::time::sleep(interval), if flow.is_datagram() => {
+                    let _ = flow.send(req.as_bytes()).await;
+                    interval = (interval * 2).min(T2);
+                }
+                m = txn.rx.recv() => {
+                    let m = m?;
+                    if m.status().is_some_and(|s| s >= 200) {
+                        return Some(m);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Send an INVITE and wait for the outcome, answering a digest challenge if there are
+    /// credentials. Returns the 2xx and the CSeq it answers; the caller must ACK it.
+    ///
+    /// **Dropping the returned future calls the INVITE off**, so the phone stops ringing — which is
+    /// all it takes to give up when the caller hangs up, or somebody else in the group answers.
+    pub(super) async fn invite(
+        self: &Arc<Self>,
+        mut inv: Invite,
+        mut on_progress: impl FnMut(&SipMessage),
+    ) -> Result<(SipMessage, u32), Failure> {
+        let mut auth: Option<(&'static str, String)> = None;
+        loop {
+            let branch = message::branch();
+            let mut headers = vec![("Via", self.via(&inv.flow, &branch)), ("CSeq", format!("{} INVITE", inv.cseq))];
+            headers.extend(inv.headers.iter().cloned());
+            headers.extend(auth.clone());
+            let req = message::request("INVITE", &inv.uri, &headers, Some(("application/sdp", &inv.sdp)));
+            headers.retain(|(n, _)| !matches!(*n, "Contact" | "CSeq") && !n.ends_with("uthorization"));
+
+            // From the moment it is sent until it is settled, giving up means cancelling.
+            let mut pending = Pending(Some(Unsettled {
+                txn: self.expect(&branch),
+                flow: inv.flow.clone(),
+                uri: inv.uri.clone(),
+                headers,
+                cseq: inv.cseq,
+                provisional: false,
+            }));
+            if inv.flow.send(req.as_bytes()).await.is_err() {
+                pending.0 = None;
+                return Err(Failure::Silent);
+            }
+            let mut provisional = false;
+            let ring = tokio::time::sleep(inv.ring);
+            let no_reply = tokio::time::sleep(inv.no_reply);
+            tokio::pin!(ring, no_reply);
+            let mut interval = T1;
+            let resp = loop {
+                tokio::select! {
+                    _ = &mut ring => return Err(Failure::NoAnswer),
+                    _ = &mut no_reply, if !provisional => return Err(Failure::Silent),
+                    _ = tokio::time::sleep(interval), if !provisional && inv.flow.is_datagram() => {
+                        let _ = inv.flow.send(req.as_bytes()).await;
+                        interval *= 2;
+                    }
+                    m = pending.recv() => {
+                        let Some(m) = m else { return Err(Failure::Silent) };
+                        match m.status() {
+                            Some(100..=199) => {
+                                provisional = true;
+                                if let Some(p) = &mut pending.0 {
+                                    p.provisional = true;
+                                }
+                                on_progress(&m);
+                            }
+                            _ => break m,
+                        }
+                    }
+                }
+            };
+            pending.0 = None;
+            let status = resp.status().unwrap_or(500);
+            if (200..300).contains(&status) {
+                return Ok((resp, inv.cseq));
+            }
+            let _ = inv.flow.send(ack_refusal(&resp, &inv.uri).as_bytes()).await;
+
+            let (challenge, answer) = match status {
+                401 => ("WWW-Authenticate", "Authorization"),
+                407 => ("Proxy-Authenticate", "Proxy-Authorization"),
+                _ => return Err(Failure::Refused(status)),
+            };
+            let (Some(c), Some((user, pass)), true) =
+                (resp.header(challenge).and_then(digest::parse_challenge), &inv.creds, auth.is_none())
+            else {
+                return Err(Failure::Refused(status));
+            };
+            let cnonce = message::rand_tag();
+            auth = Some((answer, digest::authorization_value(user, pass, "INVITE", &inv.uri, &c, &cnonce)));
+            inv.cseq += 1;
+        }
+    }
+}
+
+/// Calls off the INVITE inside it, if there still is one, when dropped.
+struct Pending(Option<Unsettled>);
+
+/// An INVITE that has been sent and not settled.
+struct Unsettled {
+    txn: Txn,
+    flow: Responder,
+    uri: String,
+    headers: Vec<(&'static str, String)>,
+    cseq: u32,
+    /// Whether they have said anything yet. Until they have, a CANCEL would be meaningless to them
+    /// (RFC 3261 §9.1).
+    provisional: bool,
+}
+
+impl Pending {
+    async fn recv(&mut self) -> Option<SipMessage> {
+        self.0.as_mut()?.txn.rx.recv().await
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if let (Some(p), Ok(rt)) = (self.0.take(), tokio::runtime::Handle::try_current()) {
+            rt.spawn(p.call_off());
+        }
+    }
+}
+
+impl Unsettled {
+    async fn call_off(mut self) {
+        let cancel = {
+            let mut h = self.headers.clone();
+            h.push(("CSeq", format!("{} CANCEL", self.cseq)));
+            message::request("CANCEL", &self.uri, &h, None)
+        };
+        let deadline = tokio::time::sleep(INVITE_LIFETIME);
+        tokio::pin!(deadline);
+        let mut interval = T1;
+        if self.provisional {
+            let _ = self.flow.send(cancel.as_bytes()).await;
+        }
+        loop {
+            tokio::select! {
+                _ = &mut deadline => return,
+                _ = tokio::time::sleep(interval), if self.provisional && self.flow.is_datagram() => {
+                    let _ = self.flow.send(cancel.as_bytes()).await;
+                    interval = (interval * 2).min(T2);
+                }
+                m = self.txn.rx.recv() => {
+                    let Some(m) = m else { return };
+                    if !m.cseq_parts().is_some_and(|(_, m)| m.eq_ignore_ascii_case("INVITE")) {
+                        continue; // the answer to the CANCEL itself
+                    }
+                    match m.status().unwrap_or(0) {
+                        100..=199 if !self.provisional => {
+                            self.provisional = true;
+                            let _ = self.flow.send(cancel.as_bytes()).await;
+                        }
+                        100..=199 => {}
+                        200..=299 => {
+                            // They picked up at the same instant. Accept, then hang up.
+                            self.answer_and_hang_up(&m).await;
+                            return;
+                        }
+                        _ => {
+                            let _ = self.flow.send(ack_refusal(&m, &self.uri).as_bytes()).await;
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn answer_and_hang_up(&self, resp: &SipMessage) {
+        let get = |n: &str| self.headers.iter().find(|(h, _)| *h == n).map(|(_, v)| v.clone()).unwrap_or_default();
+        let d = Arc::new(Dialog::new(
+            get("Call-ID"),
+            self.flow.clone(),
+            get("From"),
+            get("To"),
+            self.uri.clone(),
+        ));
+        self.txn.server.accept(&d, resp, self.cseq).await;
+        self.txn.server.bye(&d);
+    }
+}
+
+impl SipServer {
+    /// Acknowledge a party's 2xx, completing the dialog.
+    pub(super) async fn accept(&self, d: &Dialog, resp: &SipMessage, cseq: u32) {
+        d.answered(resp, cseq);
+        let flow = self.flow_towards(&d.flow(), &d.next_hop()).await;
+        d.set_flow(flow.clone());
+        let ack = d.request("ACK", cseq, self.via(&flow, &message::branch()), &[], None);
+        let _ = flow.send(ack.as_bytes()).await;
+        d.set_ack(ack);
+    }
+
+    /// How to reach `uri`, for a party we have reached through `known`. Normally at the address in
+    /// the URI, but a private address given by somebody who is not on a private network is one
+    /// their router has not translated; keep to the path that works.
+    pub(super) async fn flow_towards(&self, known: &Responder, uri: &str) -> Responder {
+        let Responder::Udp { socket, dst } = known else { return known.clone() };
+        match resolve_contact_addr(uri).await {
+            Some(addr) if crate::net::is_trusted_ip(&addr.ip()) && !crate::net::is_trusted_ip(&dst.ip()) => {
+                known.clone()
+            }
+            Some(addr) => Responder::Udp { socket: socket.clone(), dst: addr },
+            None => known.clone(),
+        }
+    }
+
+    /// A flow to a UDP address, from the SIP port.
+    pub(super) fn udp_to(&self, dst: SocketAddr) -> Option<Responder> {
+        Some(Responder::Udp { socket: self.udp.get()?.clone(), dst })
+    }
+}
+
+/// The ACK for a refused INVITE, which belongs to the INVITE's own transaction (RFC 3261
+/// §17.1.1.3): everything it needs is in the refusal.
+fn ack_refusal(resp: &SipMessage, uri: &str) -> String {
+    let get = |n: &str| resp.header(n).unwrap_or_default().to_string();
+    let cseq = resp.cseq_parts().map_or(1, |(n, _)| n);
+    message::request(
+        "ACK",
+        uri,
+        &[
+            ("Via", get("Via")),
+            ("From", get("From")),
+            ("To", get("To")),
+            ("Call-ID", get("Call-ID")),
+            ("CSeq", format!("{cseq} ACK")),
+        ],
+        None,
+    )
+}

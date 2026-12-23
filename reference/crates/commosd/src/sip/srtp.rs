@@ -94,6 +94,21 @@ pub struct SrtpContext {
     session_salt: [u8; MASTER_SALT_LEN],
     /// HMAC-SHA1 already keyed with the session authentication key; cloned per packet.
     mac: HmacSha1,
+    /// State of the stream being processed now.
+    cur: StreamState,
+    /// The other streams this key has carried recently, by SSRC. A leg's audio source changes when
+    /// hold music starts or a call is transferred, and each SSRC has its own index (RFC 3711
+    /// §3.2.3): sharing one would reject the new stream or, worse, reuse keystream.
+    others: Vec<StreamState>,
+}
+
+/// Most streams remembered per key besides the current one.
+const MAX_OTHER_STREAMS: usize = 7;
+
+/// Index and anti-replay state of one SSRC.
+#[derive(Clone, Copy, Default)]
+struct StreamState {
+    ssrc: [u8; 4],
     /// Roll-over counter: the high 32 bits of the 48-bit packet index.
     roc: u32,
     /// Highest sequence number seen so far (for the RFC 3711 Appendix index estimation).
@@ -108,59 +123,7 @@ pub struct SrtpContext {
     replay_started: bool,
 }
 
-impl SrtpContext {
-    /// Derive the session keys for a stream from its SDES master key + salt (RFC 3711 §4.3).
-    pub fn new(master_key: &[u8; MASTER_KEY_LEN], master_salt: &[u8; MASTER_SALT_LEN]) -> Self {
-        let SessionKeys { session_key, session_salt, auth_key } =
-            SessionKeys::derive(master_key, master_salt);
-        SrtpContext {
-            cipher: aes::Aes128::new(&session_key.into()),
-            session_salt,
-            mac: <HmacSha1 as Mac>::new_from_slice(&auth_key).expect("hmac key"),
-            roc: 0,
-            s_l: 0,
-            started: false,
-            replay_top: 0,
-            replay_mask: 0,
-            replay_started: false,
-        }
-    }
-
-    /// Build the AES-CM keystream IV for one packet (RFC 3711 §4.1.1):
-    /// `iv = (salt << 16) XOR (ssrc << 64) XOR (index << 16)`, as a 128-bit counter block.
-    fn keystream_iv(&self, ssrc: [u8; 4], index: u64) -> [u8; 16] {
-        let mut iv = [0u8; 16];
-        iv[..MASTER_SALT_LEN].copy_from_slice(&self.session_salt);
-        for i in 0..4 {
-            iv[4 + i] ^= ssrc[i];
-        }
-        // The 48-bit index (ROC || SEQ) lands in octets 8..14.
-        let idx = index.to_be_bytes(); // 8 bytes; the low 6 are the 48-bit index
-        for i in 0..6 {
-            iv[8 + i] ^= idx[2 + i];
-        }
-        iv
-    }
-
-    /// XOR one packet's keystream over `payload` (encrypts and decrypts alike).
-    fn apply_keystream(&self, ssrc: [u8; 4], index: u64, payload: &mut [u8]) {
-        let iv = self.keystream_iv(ssrc, index);
-        let core = Aes128CtrCore::inner_iv_init(&self.cipher, &iv.into());
-        StreamCipherCoreWrapper::from_core(core).apply_keystream(payload);
-    }
-
-    /// The authentication tag over `portion` (header || encrypted payload) with the roll-over
-    /// counter appended, truncated to [`AUTH_TAG_LEN`] (RFC 3711 §4.2).
-    fn auth_tag(&self, portion: &[u8], roc: u32) -> [u8; AUTH_TAG_LEN] {
-        let mut mac = self.mac.clone();
-        mac.update(portion);
-        mac.update(&roc.to_be_bytes());
-        let full = mac.finalize().into_bytes();
-        let mut tag = [0u8; AUTH_TAG_LEN];
-        tag.copy_from_slice(&full[..AUTH_TAG_LEN]);
-        tag
-    }
-
+impl StreamState {
     /// The 48-bit packet index for a received/sent `seq`, and the resulting roll-over counter,
     /// using the RFC 3711 Appendix estimation. Does not mutate state (the caller commits it only
     /// after authentication succeeds).
@@ -233,60 +196,157 @@ impl SrtpContext {
             }
         }
     }
+}
+
+impl SrtpContext {
+    /// Derive the session keys for a stream from its SDES master key + salt (RFC 3711 §4.3).
+    pub fn new(master_key: &[u8; MASTER_KEY_LEN], master_salt: &[u8; MASTER_SALT_LEN]) -> Self {
+        let SessionKeys { session_key, session_salt, auth_key } =
+            SessionKeys::derive(master_key, master_salt);
+        SrtpContext {
+            cipher: aes::Aes128::new(&session_key.into()),
+            session_salt,
+            mac: <HmacSha1 as Mac>::new_from_slice(&auth_key).expect("hmac key"),
+            cur: StreamState::default(),
+            others: Vec::new(),
+        }
+    }
+
+    /// Carry on with a new master key, if it is one: streams keep their place unless the key really
+    /// changed.
+    pub fn rekey(&mut self, key_salt: &[u8; KEY_SALT_LEN]) {
+        let (key, salt) = split_key_salt(key_salt);
+        let fresh = SrtpContext::new(&key, &salt);
+        if fresh.session_salt != self.session_salt {
+            *self = fresh;
+        }
+    }
+
+    /// Make `ssrc`'s state current. A single comparison while the stream does not change.
+    fn select(&mut self, ssrc: [u8; 4]) {
+        if self.cur.ssrc == ssrc {
+            return;
+        }
+        let next = match self.others.iter().position(|s| s.ssrc == ssrc) {
+            Some(i) => self.others.swap_remove(i),
+            None => StreamState { ssrc, ..Default::default() },
+        };
+        let prev = std::mem::replace(&mut self.cur, next);
+        if prev.started {
+            if self.others.len() == MAX_OTHER_STREAMS {
+                self.others.remove(0);
+            }
+            self.others.push(prev);
+        }
+    }
+
+    /// Build the AES-CM keystream IV for one packet (RFC 3711 §4.1.1):
+    /// `iv = (salt << 16) XOR (ssrc << 64) XOR (index << 16)`, as a 128-bit counter block.
+    fn keystream_iv(&self, ssrc: [u8; 4], index: u64) -> [u8; 16] {
+        let mut iv = [0u8; 16];
+        iv[..MASTER_SALT_LEN].copy_from_slice(&self.session_salt);
+        for i in 0..4 {
+            iv[4 + i] ^= ssrc[i];
+        }
+        // The 48-bit index (ROC || SEQ) lands in octets 8..14.
+        let idx = index.to_be_bytes(); // 8 bytes; the low 6 are the 48-bit index
+        for i in 0..6 {
+            iv[8 + i] ^= idx[2 + i];
+        }
+        iv
+    }
+
+    /// XOR one packet's keystream over `payload` (encrypts and decrypts alike).
+    fn apply_keystream(&self, ssrc: [u8; 4], index: u64, payload: &mut [u8]) {
+        let iv = self.keystream_iv(ssrc, index);
+        let core = Aes128CtrCore::inner_iv_init(&self.cipher, &iv.into());
+        StreamCipherCoreWrapper::from_core(core).apply_keystream(payload);
+    }
+
+    /// The authentication tag over `portion` (header || encrypted payload) with the roll-over
+    /// counter appended, truncated to [`AUTH_TAG_LEN`] (RFC 3711 §4.2).
+    fn auth_tag(&self, portion: &[u8], roc: u32) -> [u8; AUTH_TAG_LEN] {
+        let mut mac = self.mac.clone();
+        mac.update(portion);
+        mac.update(&roc.to_be_bytes());
+        let full = mac.finalize().into_bytes();
+        let mut tag = [0u8; AUTH_TAG_LEN];
+        tag.copy_from_slice(&full[..AUTH_TAG_LEN]);
+        tag
+    }
 
     /// Encrypt-and-authenticate one plaintext RTP packet into an SRTP packet
     /// (`header || AES-CM(payload) || tag`). Returns `None` if `rtp` is not a well-formed RTP
     /// packet. Advances this (sending) stream's index state.
+    #[cfg(test)]
     pub fn protect(&mut self, rtp: &[u8]) -> Option<Vec<u8>> {
-        let header_len = rtp_header_len(rtp)?;
-        let ssrc: [u8; 4] = rtp[8..12].try_into().ok()?;
-        let seq = u16::from_be_bytes([rtp[2], rtp[3]]);
-        let (index, v) = self.estimate_index(seq);
+        let mut out = Vec::new();
+        self.protect_into(rtp, &mut out).then_some(out)
+    }
 
-        // Sized for the tag up front so appending it never reallocates.
-        let mut out = Vec::with_capacity(rtp.len() + AUTH_TAG_LEN);
+    /// [`Self::protect`] into a reused buffer, so the relay does not allocate per packet.
+    pub fn protect_into(&mut self, rtp: &[u8], out: &mut Vec<u8>) -> bool {
+        let Some(header_len) = rtp_header_len(rtp) else { return false };
+        let ssrc = [rtp[8], rtp[9], rtp[10], rtp[11]];
+        let seq = u16::from_be_bytes([rtp[2], rtp[3]]);
+        self.select(ssrc);
+        let (index, v) = self.cur.estimate_index(seq);
+
+        out.clear();
+        out.reserve(rtp.len() + AUTH_TAG_LEN);
         out.extend_from_slice(rtp);
         self.apply_keystream(ssrc, index, &mut out[header_len..]);
         // Authenticate header || ciphertext (with ROC), append the 80-bit tag.
-        let tag = self.auth_tag(&out, (index >> 16) as u32);
+        let tag = self.auth_tag(out, (index >> 16) as u32);
         out.extend_from_slice(&tag);
 
-        self.commit(seq, v);
-        Some(out)
+        self.cur.commit(seq, v);
+        true
     }
 
     /// Verify-and-decrypt one SRTP packet back to plaintext RTP. Returns `None` if the packet is
     /// malformed or the authentication tag does not verify (a forged/corrupt packet is dropped).
     /// Advances this (receiving) stream's index state only on success.
+    #[cfg(test)]
     pub fn unprotect(&mut self, srtp: &[u8]) -> Option<Vec<u8>> {
-        if srtp.len() < AUTH_TAG_LEN {
-            return None;
-        }
-        let body_len = srtp.len() - AUTH_TAG_LEN;
-        let body = &srtp[..body_len];
-        let tag = &srtp[body_len..];
+        let mut buf = srtp.to_vec();
+        let n = self.unprotect_in_place(&mut buf)?;
+        buf.truncate(n);
+        Some(buf)
+    }
+
+    /// [`Self::unprotect`] in the receive buffer itself; returns the plaintext length.
+    pub fn unprotect_in_place(&mut self, srtp: &mut [u8]) -> Option<usize> {
+        let body_len = srtp.len().checked_sub(AUTH_TAG_LEN)?;
+        let (body, tag) = srtp.split_at_mut(body_len);
         let header_len = rtp_header_len(body)?;
-        let ssrc: [u8; 4] = body[8..12].try_into().ok()?;
+        let ssrc = [body[8], body[9], body[10], body[11]];
         let seq = u16::from_be_bytes([body[2], body[3]]);
-        let (index, v) = self.estimate_index(seq);
+        // An unauthenticated packet must not disturb the current stream, so look its state up
+        // without switching to it.
+        let state = if self.cur.ssrc == ssrc {
+            self.cur
+        } else {
+            self.others.iter().find(|s| s.ssrc == ssrc).copied().unwrap_or_default()
+        };
+        let (index, v) = state.estimate_index(seq);
 
         // Constant-time tag comparison before touching the ciphertext.
         let expected = self.auth_tag(body, (index >> 16) as u32);
         if !constant_time_eq(&expected, tag) {
             return None;
         }
+        self.select(ssrc);
 
         // Anti-replay (RFC 3711 §3.3.2): drop a replayed or too-old (but validly-tagged) packet so
         // a captured frame cannot be re-injected. Checked only after the tag verifies.
-        if !self.replay_admit(index) {
+        if !self.cur.replay_admit(index) {
             return None;
         }
 
-        let mut out = body.to_vec();
-        self.apply_keystream(ssrc, index, &mut out[header_len..]);
-
-        self.commit(seq, v);
-        Some(out)
+        self.apply_keystream(ssrc, index, &mut body[header_len..]);
+        self.cur.commit(seq, v);
+        Some(body_len)
     }
 }
 
@@ -466,6 +526,6 @@ mod tests {
             let protected = send.protect(&clear).unwrap();
             assert_eq!(recv.unprotect(&protected).unwrap(), clear);
         }
-        assert_eq!(recv.roc, 1, "ROC should have rolled over once");
+        assert_eq!(recv.cur.roc, 1, "ROC should have rolled over once");
     }
 }

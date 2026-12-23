@@ -20,6 +20,8 @@ use serde::Serialize;
 
 use commos_core::common::{Timestamp, Uuid};
 
+use crate::sip::transport::Responder;
+
 /// A live device registration: the binding between an address-of-record and the contact
 /// URI where that AOR is currently reachable. Ephemeral — never persisted.
 #[derive(Clone, Debug, Serialize)]
@@ -33,6 +35,23 @@ pub struct Registration {
     pub user_agent: Option<String>,
     pub expires_at: Timestamp,
     pub created_at: Timestamp,
+    /// The path the REGISTER came in on. A phone behind NAT, or on TLS, can only be reached back
+    /// along it.
+    #[serde(skip)]
+    pub flow: Option<Responder>,
+}
+
+impl Registration {
+    fn live(&self, now: Timestamp) -> bool {
+        self.expires_at > now
+    }
+
+    /// The user-part of the AoR — the extension number.
+    pub fn user(&self) -> &str {
+        let s = self.aor.trim_start_matches('<');
+        let s = s.split_once(':').map_or(s, |(_, rest)| rest);
+        s.split(['@', ';', '>']).next().unwrap_or(s)
+    }
 }
 
 /// In-memory, tenant-scoped registration store. Cheap to clone (`Arc` handle); the whole
@@ -66,6 +85,7 @@ impl RegistrationRegistry {
         contact: String,
         user_agent: Option<String>,
         expires_secs: u64,
+        flow: Option<Responder>,
     ) -> Registration {
         let now = Timestamp::now();
         // now + expires_secs, staying on the contract's Timestamp type.
@@ -85,6 +105,7 @@ impl RegistrationRegistry {
                 user_agent,
                 expires_at,
                 created_at: existing.created_at,
+                flow,
             },
             None => Registration {
                 id: Uuid::now_v7(),
@@ -94,22 +115,42 @@ impl RegistrationRegistry {
                 user_agent,
                 expires_at,
                 created_at: now,
+                flow,
             },
         };
-        map.insert(key, reg.clone());
+        // A phone that signs off, or stops renewing, is not there to be rung.
+        map.retain(|_, r| r.live(now));
+        if reg.live(now) {
+            map.insert(key, reg.clone());
+        } else {
+            map.remove(&key);
+        }
         reg
     }
 
     /// Total live registrations across all tenants (for the `commos_registrations` gauge).
     pub fn total(&self) -> u64 {
-        self.inner.lock().expect("registration mutex not poisoned").len() as u64
+        let now = Timestamp::now();
+        let map = self.inner.lock().expect("registration mutex not poisoned");
+        map.values().filter(|r| r.live(now)).count() as u64
+    }
+
+    /// The live registrations whose AoR names `user` (an extension number).
+    pub fn for_user(&self, tenant: Uuid, user: &str) -> Vec<Registration> {
+        let now = Timestamp::now();
+        let map = self.inner.lock().expect("registration mutex not poisoned");
+        map.values()
+            .filter(|r| r.tenant_id == tenant && r.live(now) && r.user().eq_ignore_ascii_case(user))
+            .cloned()
+            .collect()
     }
 
     /// All registrations for a tenant (tenant-scoped; other tenants are invisible).
     pub fn list(&self, tenant: Uuid) -> Vec<Registration> {
+        let now = Timestamp::now();
         let map = self.inner.lock().expect("registration mutex not poisoned");
         map.values()
-            .filter(|r| r.tenant_id == tenant)
+            .filter(|r| r.tenant_id == tenant && r.live(now))
             .cloned()
             .collect()
     }
@@ -160,6 +201,7 @@ mod tests {
             "sip:100@192.168.1.5:5060".to_string(),
             Some("Acme/1.0".to_string()),
             3600,
+            None,
         );
         let items = reg.list(t);
         assert_eq!(items.len(), 1);
@@ -177,8 +219,7 @@ mod tests {
             "sip:100@example.com".to_string(),
             "sip:100@192.168.1.5:5060".to_string(),
             None,
-            3600,
-        );
+            3600, None);
         // Re-register the same AOR from a new contact.
         let second = reg.register(
             t,
@@ -186,6 +227,7 @@ mod tests {
             "sip:100@10.0.0.9:5060".to_string(),
             Some("Acme/2.0".to_string()),
             120,
+            None,
         );
         assert_eq!(first.id, second.id, "refresh keeps the same id");
         assert_eq!(first.created_at, second.created_at, "created_at is preserved");
@@ -203,8 +245,7 @@ mod tests {
             "sip:100@example.com".to_string(),
             "sip:100@192.168.1.5:5060".to_string(),
             None,
-            3600,
-        );
+            3600, None);
         assert!(reg.get(t, r.id).is_some());
         assert!(reg.unregister(t, r.id), "found and removed");
         assert!(reg.get(t, r.id).is_none());
@@ -222,8 +263,7 @@ mod tests {
             "sip:100@example.com".to_string(),
             "sip:100@192.168.1.5:5060".to_string(),
             None,
-            3600,
-        );
+            3600, None);
         assert!(reg.list(b).is_empty(), "other tenant sees nothing");
         assert!(reg.get(b, ra.id).is_none(), "cannot read across tenants");
         assert!(!reg.unregister(b, ra.id), "cannot delete across tenants");

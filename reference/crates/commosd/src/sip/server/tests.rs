@@ -1,0 +1,828 @@
+//! Whole calls, end to end: a server on loopback, with simulated phones and carriers that speak
+//! real SIP and RTP over UDP.
+
+use super::*;
+use crate::control::policy::PolicyLimits;
+use crate::media::SipMedia;
+use crate::objectstore::LocalObjectStore;
+use crate::sip::moh::MohSource;
+use crate::store::{MemStore, Tx};
+use crate::control::routing::OriginateRequest;
+use commos_core::entities::call::{Call as CallRecord, CallState, Direction};
+use commos_core::entities::did::Did;
+use commos_core::entities::extension::Extension;
+use commos_core::entities::forwarding::{ForwardMode, Forwarding};
+use commos_core::entities::gateway::Gateway;
+use commos_core::entities::ring_group::{RingGroup, RingStrategy};
+use commos_core::entities::route::Route;
+use commos_core::entities::trunk::Trunk;
+use commos_core::events::call_transferred::TransferType;
+
+/// Everything a test needs to run a phone system.
+struct Pbx {
+    server: Arc<SipServer>,
+    store: Arc<dyn Store>,
+    tenant: Uuid,
+    addr: SocketAddr,
+}
+
+struct Options {
+    on_decline: OnDecline,
+    voicemail: bool,
+    international: bool,
+    no_answer: Duration,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            on_decline: OnDecline::Busy,
+            voicemail: true,
+            international: false,
+            no_answer: Duration::from_secs(1),
+        }
+    }
+}
+
+impl Pbx {
+    async fn new(o: Options) -> Pbx {
+        let store: Arc<dyn Store> = Arc::new(MemStore::new());
+        let tenant = Uuid::now_v7();
+        let signal = crate::relay::RelaySignal::new();
+        let dir = std::env::temp_dir().join(format!("commos-sip-{}", Uuid::now_v7()));
+        let blob: Arc<dyn crate::objectstore::ObjectStore> = Arc::new(LocalObjectStore::new(&dir));
+        let objects = ObjectService::new(blob.clone(), store.clone(), signal.clone());
+        let (commands, commands_rx) = mpsc::unbounded_channel();
+        let policy = PolicyLimits { allow_international: o.international, max_concurrent_calls: Some(50) };
+        let routing =
+            Routing::new(store.clone(), Arc::new(SipMedia(commands)), signal.clone(), policy, "1");
+        let server = Arc::new(SipServer::new(
+            Settings {
+                media_ip: "127.0.0.1".parse().unwrap(),
+                tenant,
+                require_auth: false,
+                realm: "test".into(),
+                record_calls: false,
+                voicemail_enabled: o.voicemail,
+                on_decline: o.on_decline,
+                no_answer: o.no_answer,
+                default_cc: "1".into(),
+                emergency_numbers: vec!["777".into()],
+                srtp: true,
+                trunk_srtp: false,
+                sounds_dir: dir.join("none").display().to_string(),
+                display_name_file: dir.join("none").display().to_string(),
+                music_on_hold: true,
+            },
+            Services {
+                registrations: RegistrationRegistry::new(),
+                routing,
+                store: store.clone(),
+                table: Arc::new(DialTable::new(store.clone(), tenant)),
+                recordings: RecordingService::new(objects.clone(), blob, store.clone(), signal.clone()),
+                voicemails: VoicemailService::new(objects.clone(), store.clone(), signal.clone()),
+                ivrs: IvrService::new(store.clone(), signal),
+                objects,
+                moh: Arc::new(MohSource::load("/nonexistent")),
+            },
+        ));
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        tokio::spawn(server.clone().serve(socket));
+        tokio::spawn(server.clone().control_loop(commands_rx));
+        Pbx { server, store, tenant, addr }
+    }
+
+    async fn commit(&self, tx: Tx) {
+        self.store.commit(tx).await.unwrap();
+        self.server.svc.table.invalidate();
+    }
+
+    async fn extension(&self, number: &str, dest: &str) {
+        let route = Route::new(self.tenant, dest);
+        let ext = Extension::new(self.tenant, number, route.base.id);
+        self.commit(Tx { routes: vec![route], extensions: vec![ext], ..Default::default() }).await;
+    }
+
+    async fn did(&self, number: &str, dest: &str) {
+        let did = Did::new(self.tenant, number, Uuid::now_v7(), dest);
+        self.commit(Tx { dids: vec![did], ..Default::default() }).await;
+    }
+
+    async fn trunk(&self, to: &Phone, login: bool) {
+        let carrier = Uuid::now_v7();
+        let gw = Gateway::new_sip(self.tenant, carrier, to.sip.local_addr().unwrap().to_string());
+        let mut trunk = Trunk::new(self.tenant, carrier);
+        if login {
+            trunk.auth = Some(serde_json::json!({"username": "acct", "password": "pw"}));
+        }
+        self.commit(Tx { gateways: vec![gw], trunks: vec![trunk], ..Default::default() }).await;
+    }
+
+    async fn phone(&self, user: &str) -> Phone {
+        let p = Phone::new(user, self.addr).await;
+        p.register().await;
+        p
+    }
+
+    async fn calls(&self) -> Vec<CallRecord> {
+        self.store.list_calls(self.tenant, 50, None).await.unwrap().items
+    }
+
+    /// Wait for the only call to reach `state`.
+    async fn call_becomes(&self, state: CallState) -> CallRecord {
+        for _ in 0..200 {
+            let calls = self.calls().await;
+            assert!(calls.len() <= 1, "one call was made, but {} are recorded", calls.len());
+            if let Some(c) = calls.into_iter().find(|c| c.state == state) {
+                return c;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the call never became {state:?}: {:?}", self.calls().await);
+    }
+}
+
+/// A phone, or a carrier.
+struct Phone {
+    user: String,
+    sip: UdpSocket,
+    rtp: UdpSocket,
+    server: SocketAddr,
+}
+
+/// A phone's side of a call.
+#[derive(Clone)]
+struct Line {
+    call_id: String,
+    /// `From` and `To` of requests this phone sends.
+    local: String,
+    remote: String,
+    target: String,
+    cseq: u32,
+    audio: SocketAddr,
+    /// The INVITE as sent, or the 200 as answered.
+    said: String,
+    branch: String,
+}
+
+const PATIENCE: Duration = Duration::from_secs(3);
+
+impl Phone {
+    async fn new(user: &str, server: SocketAddr) -> Phone {
+        Phone {
+            user: user.into(),
+            sip: UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+            rtp: UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+            server,
+        }
+    }
+
+    fn contact(&self) -> String {
+        format!("<sip:{}@{}>", self.user, self.sip.local_addr().unwrap())
+    }
+
+    fn sdp(&self, extra: &str) -> String {
+        format!(
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n\
+             m=audio {} RTP/AVP 0 8 101\r\na=rtpmap:101 telephone-event/8000\r\n{extra}",
+            self.rtp.local_addr().unwrap().port()
+        )
+    }
+
+    async fn send(&self, m: &str) {
+        self.sip.send_to(m.as_bytes(), self.server).await.unwrap();
+    }
+
+    async fn try_recv(&self, wait: Duration) -> Option<SipMessage> {
+        let mut buf = [0u8; 8192];
+        let (n, _) = tokio::time::timeout(wait, self.sip.recv_from(&mut buf)).await.ok()?.unwrap();
+        Some(message::parse(&buf[..n]).unwrap())
+    }
+
+    /// The next message that is not a repeat, or housekeeping.
+    async fn recv(&self) -> SipMessage {
+        self.try_recv(PATIENCE).await.unwrap_or_else(|| panic!("{} was sent nothing", self.user))
+    }
+
+    async fn expect(&self, method: &str) -> SipMessage {
+        loop {
+            let m = self.recv().await;
+            if m.method() == Some(method) {
+                return m;
+            }
+        }
+    }
+
+    async fn expect_status(&self, status: u16) -> SipMessage {
+        loop {
+            let m = self.recv().await;
+            match m.status() {
+                Some(s) if s == status => return m,
+                Some(s) if s >= 200 && m.cseq_parts().unwrap().1 != "CANCEL" => {
+                    panic!("{} expected {status}, got {s}", self.user)
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn register(&self) {
+        let via = message::via("UDP", self.sip.local_addr().unwrap(), &message::branch());
+        self.send(&message::request(
+            "REGISTER",
+            "sip:127.0.0.1",
+            &[
+                ("Via", via),
+                ("From", format!("<sip:{}@127.0.0.1>;tag=r", self.user)),
+                ("To", format!("<sip:{}@127.0.0.1>", self.user)),
+                ("Call-ID", message::rand_tag()),
+                ("CSeq", "1 REGISTER".into()),
+                ("Contact", self.contact()),
+                ("Expires", "300".into()),
+            ],
+            None,
+        ))
+        .await;
+        self.expect_status(200).await;
+    }
+
+    async fn dial(&self, number: &str) -> Line {
+        self.dial_with(number, &self.sdp("")).await
+    }
+
+    async fn dial_with(&self, number: &str, sdp: &str) -> Line {
+        let mut line = Line {
+            call_id: message::rand_tag(),
+            local: format!("\"Phone {0}\" <sip:{0}@127.0.0.1>;tag={1}", self.user, message::rand_tag()),
+            remote: format!("<sip:{number}@127.0.0.1>"),
+            target: format!("sip:{number}@{}", self.server),
+            cseq: 0,
+            audio: self.server,
+            said: String::new(),
+            branch: String::new(),
+        };
+        self.request(&mut line, "INVITE", Some(("application/sdp", sdp))).await;
+        line
+    }
+
+    async fn request(&self, line: &mut Line, method: &str, body: Option<(&str, &str)>) {
+        if !matches!(method, "ACK" | "CANCEL") {
+            line.cseq += 1;
+        }
+        if method != "CANCEL" {
+            line.branch = message::branch();
+        }
+        let m = message::request(
+            method,
+            &line.target,
+            &[
+                ("Via", message::via("UDP", self.sip.local_addr().unwrap(), &line.branch)),
+                ("From", line.local.clone()),
+                ("To", line.remote.clone()),
+                ("Call-ID", line.call_id.clone()),
+                ("CSeq", format!("{} {method}", line.cseq)),
+                ("Contact", self.contact()),
+            ],
+            body,
+        );
+        if method == "INVITE" {
+            line.said = m.clone();
+        }
+        self.send(&m).await;
+    }
+
+    /// Wait to be answered, and acknowledge it.
+    async fn connected(&self, line: &mut Line) {
+        let ok = self.expect_status(200).await;
+        line.remote = ok.header("To").unwrap().into();
+        line.target = ok.contact_uri().unwrap();
+        line.audio = sdp::media_address(std::str::from_utf8(ok.body()).unwrap()).unwrap();
+        self.request(line, "ACK", None).await;
+    }
+
+    /// Wait to be refused with `status`, and acknowledge it.
+    async fn refused(&self, line: &mut Line, status: u16) {
+        let r = self.expect_status(status).await;
+        line.remote = r.header("To").unwrap().into();
+        self.request(line, "ACK", None).await;
+    }
+
+    async fn rings(&self) -> SipMessage {
+        let invite = self.expect("INVITE").await;
+        self.respond(&invite, 180, "").await;
+        invite
+    }
+
+    async fn respond(&self, req: &SipMessage, status: u16, sdp: &str) -> String {
+        let to = req.header("To").unwrap();
+        let to = if to.contains("tag=") { to.to_string() } else { format!("{to};tag={}", self.user) };
+        let mut r = format!("SIP/2.0 {status} X\r\n");
+        for h in ["Via", "From", "Call-ID", "CSeq"] {
+            r += &format!("{h}: {}\r\n", req.header(h).unwrap());
+        }
+        r += &format!("To: {to}\r\nContact: {}\r\nContent-Length: {}\r\n\r\n{sdp}", self.contact(), sdp.len());
+        self.send(&r).await;
+        r
+    }
+
+    /// Answer a call that is ringing.
+    async fn pick_up(&self, invite: &SipMessage) -> Line {
+        let said = self.respond(invite, 200, &self.sdp("")).await;
+        self.expect("ACK").await;
+        Line {
+            call_id: invite.call_id().unwrap().into(),
+            local: format!("{};tag={}", invite.header("To").unwrap(), self.user),
+            remote: invite.header("From").unwrap().into(),
+            target: invite.contact_uri().unwrap(),
+            cseq: 100,
+            audio: sdp::media_address(std::str::from_utf8(invite.body()).unwrap()).unwrap(),
+            said,
+            branch: String::new(),
+        }
+    }
+
+    async fn hang_up(&self, line: &mut Line) {
+        self.request(line, "BYE", None).await;
+        self.expect_status(200).await;
+    }
+
+    async fn is_hung_up_on(&self) {
+        let bye = self.expect("BYE").await;
+        self.respond(&bye, 200, "").await;
+    }
+
+    async fn stays_quiet(&self) {
+        if let Some(m) = self.try_recv(Duration::from_millis(700)).await {
+            panic!("{} was sent {:?}", self.user, m.start_line());
+        }
+    }
+
+    fn rtp_packet(seq: u16, pt: u8, payload: &[u8]) -> Vec<u8> {
+        let mut p = vec![0x80, pt];
+        p.extend(seq.to_be_bytes());
+        p.extend((seq as u32 * 160).to_be_bytes());
+        p.extend(7u32.to_be_bytes());
+        p.extend(payload);
+        p
+    }
+
+    async fn say(&self, line: &Line, byte: u8, packets: u16) {
+        for seq in 0..packets {
+            self.rtp.send_to(&Self::rtp_packet(seq + 1, 0, &[byte; 160]), line.audio).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn press(&self, line: &Line, key: u8) {
+        for (seq, end) in [(900u16, 0u8), (901, 0x80), (902, 0x80)] {
+            let mut p = Self::rtp_packet(seq, 101, &[key, end | 10, 1, 64]);
+            p[4..8].copy_from_slice(&42u32.to_be_bytes());
+            self.rtp.send_to(&p, line.audio).await.unwrap();
+        }
+    }
+
+    /// Whether audio like `want` arrives within a second.
+    async fn hears(&self, want: impl Fn(&[u8]) -> bool) -> bool {
+        let listen = async {
+            let mut buf = [0u8; 2048];
+            loop {
+                let (n, _) = self.rtp.recv_from(&mut buf).await.unwrap();
+                if n > 12 && want(&buf[12..n]) {
+                    return;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(1), listen).await.is_ok()
+    }
+
+    async fn drain_audio(&self) {
+        let mut buf = [0u8; 2048];
+        while self.rtp.try_recv_from(&mut buf).is_ok() {}
+    }
+}
+
+async fn can_talk(a: &Phone, la: &Line, b: &Phone, lb: &Line) {
+    a.drain_audio().await;
+    b.drain_audio().await;
+    tokio::join!(a.say(la, 0x11, 10), b.say(lb, 0x22, 10));
+    assert!(b.hears(|p| p == [0x11; 160]).await, "{} hears {}", b.user, a.user);
+    assert!(a.hears(|p| p == [0x22; 160]).await, "{} hears {}", a.user, b.user);
+}
+
+/// Two phones on a call with each other.
+async fn on_a_call(a: &Phone, b: &Phone) -> (Line, Line) {
+    let mut la = a.dial(&b.user).await;
+    let invite = b.rings().await;
+    a.expect_status(180).await;
+    let lb = b.pick_up(&invite).await;
+    a.connected(&mut la).await;
+    (la, lb)
+}
+
+// --- between extensions ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn two_phones_talk_until_one_hangs_up() {
+    let pbx = Pbx::new(Options::default()).await;
+    let (a, b) = (pbx.phone("200").await, pbx.phone("201").await);
+    let mut la = a.dial("201").await;
+    let invite = b.rings().await;
+    assert!(invite.header("From").unwrap().contains("200"), "shows who is calling");
+    assert!(invite.header("From").unwrap().contains("Phone 200"));
+    let via = invite.header("Via").unwrap();
+    assert!(via.contains(&pbx.addr.to_string()), "replies must come back to the SIP port: {via}");
+    a.expect_status(180).await;
+    let lb = b.pick_up(&invite).await;
+    a.connected(&mut la).await;
+    pbx.call_becomes(CallState::Answered).await;
+    can_talk(&a, &la, &b, &lb).await;
+    assert!(pbx.server.on_a_call("200") && pbx.server.on_a_call("201"));
+
+    a.hang_up(&mut la).await;
+    b.is_hung_up_on().await;
+    pbx.call_becomes(CallState::Ended).await;
+    assert!(!pbx.server.on_a_call("200") && !pbx.server.on_a_call("201"));
+    assert!(pbx.server.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_called_party_can_hang_up_first() {
+    let pbx = Pbx::new(Options::default()).await;
+    let (a, b) = (pbx.phone("200").await, pbx.phone("201").await);
+    let (_, mut lb) = on_a_call(&a, &b).await;
+    b.hang_up(&mut lb).await;
+    a.is_hung_up_on().await;
+    pbx.call_becomes(CallState::Ended).await;
+}
+
+#[tokio::test]
+async fn giving_up_while_it_rings_stops_the_ringing() {
+    let pbx = Pbx::new(Options { no_answer: PATIENCE * 3, ..Default::default() }).await;
+    let (a, b) = (pbx.phone("200").await, pbx.phone("201").await);
+    let mut la = a.dial("201").await;
+    let invite = b.rings().await;
+    a.expect_status(180).await;
+    a.request(&mut la, "CANCEL", None).await;
+    a.refused(&mut la, 487).await;
+
+    let cancel = b.expect("CANCEL").await;
+    assert_eq!(cancel.via_branch(), invite.via_branch(), "a CANCEL must match its INVITE");
+    b.respond(&cancel, 200, "").await;
+    b.respond(&invite, 487, "").await;
+    b.expect("ACK").await;
+    let ended = pbx.call_becomes(CallState::Ended).await;
+    assert!(ended.ended_at.is_some());
+}
+
+#[tokio::test]
+async fn picking_up_as_the_caller_gives_up_hangs_up_cleanly() {
+    let pbx = Pbx::new(Options { no_answer: PATIENCE * 3, ..Default::default() }).await;
+    let (a, b) = (pbx.phone("200").await, pbx.phone("201").await);
+    let mut la = a.dial("201").await;
+    let invite = b.rings().await;
+    a.expect_status(180).await;
+    a.request(&mut la, "CANCEL", None).await;
+    b.expect("CANCEL").await;
+    b.respond(&invite, 200, &b.sdp("")).await;
+    b.expect("ACK").await;
+    b.is_hung_up_on().await;
+}
+
+#[tokio::test]
+async fn repeated_messages_do_not_make_a_second_call() {
+    let pbx = Pbx::new(Options { no_answer: PATIENCE * 3, ..Default::default() }).await;
+    let (a, b) = (pbx.phone("200").await, pbx.phone("201").await);
+    let mut la = a.dial("201").await;
+    a.send(&la.said.clone()).await; // the 100 was lost
+    let invite = b.rings().await;
+    a.send(&la.said.clone()).await;
+    a.expect_status(180).await;
+    let lb = b.pick_up(&invite).await;
+    b.send(&lb.said).await; // the ACK was lost
+    b.expect("ACK").await;
+
+    // Our 200 is repeated until it is acknowledged.
+    a.expect_status(200).await;
+    a.connected(&mut la).await;
+    a.stays_quiet().await;
+    assert_eq!(pbx.calls().await.len(), 1);
+}
+
+#[tokio::test]
+async fn hold_from_either_end_plays_music_and_resumes() {
+    let pbx = Pbx::new(Options::default()).await;
+    let (a, b) = (pbx.phone("200").await, pbx.phone("201").await);
+    let (mut la, mut lb) = on_a_call(&a, &b).await;
+    pbx.call_becomes(CallState::Answered).await;
+
+    for (holder, line, other) in [(&a, &mut la, &b), (&b, &mut lb, &a)] {
+        let hold = holder.sdp("a=sendonly\r\n");
+        holder.request(line, "INVITE", Some(("application/sdp", &hold))).await;
+        let ok = holder.expect_status(200).await;
+        assert!(String::from_utf8_lossy(ok.body()).contains("a=recvonly"));
+        holder.request(line, "ACK", None).await;
+        pbx.call_becomes(CallState::Held).await;
+        other.drain_audio().await;
+        let is_music = |p: &[u8]| p.len() == 160 && p.iter().any(|b| *b != p[0]);
+        assert!(other.hears(is_music).await, "{} hears music", other.user);
+
+        let resume = holder.sdp("a=sendrecv\r\n");
+        holder.request(line, "INVITE", Some(("application/sdp", &resume))).await;
+        holder.expect_status(200).await;
+        holder.request(line, "ACK", None).await;
+        pbx.call_becomes(CallState::Answered).await;
+    }
+    can_talk(&a, &la, &b, &lb).await;
+}
+
+#[tokio::test]
+async fn busy_and_unknown_numbers_are_refused() {
+    let pbx = Pbx::new(Options::default()).await;
+    let (a, b) = (pbx.phone("200").await, pbx.phone("201").await);
+    let mut la = a.dial("201").await;
+    let invite = b.rings().await;
+    b.respond(&invite, 486, "").await;
+    b.expect("ACK").await;
+    a.refused(&mut la, 486).await;
+    pbx.call_becomes(CallState::Busy).await;
+
+    let mut la = a.dial("299").await;
+    a.refused(&mut la, 404).await;
+    a.stays_quiet().await;
+}
+
+#[tokio::test]
+async fn a_stranger_cannot_end_somebody_elses_call() {
+    let pbx = Pbx::new(Options::default()).await;
+    let (a, b) = (pbx.phone("200").await, pbx.phone("201").await);
+    let (la, _) = on_a_call(&a, &b).await;
+    let mut forged = la.clone();
+    forged.remote = "<sip:201@127.0.0.1>;tag=guess".into();
+    a.request(&mut forged, "BYE", None).await;
+    a.expect_status(481).await;
+    b.stays_quiet().await;
+}
+
+// --- voicemail, groups, menus and queues ----------------------------------------------------------
+
+#[tokio::test]
+async fn an_unanswered_call_leaves_a_message_that_can_be_heard() {
+    let pbx = Pbx::new(Options::default()).await;
+    pbx.extension("201", "sip:201@pbx").await;
+    let (a, b) = (pbx.phone("200").await, pbx.phone("201").await);
+    let mut la = a.dial("201").await;
+    let invite = b.rings().await;
+    let cancel = b.expect("CANCEL").await; // gave up on them
+    b.respond(&cancel, 200, "").await;
+    b.respond(&invite, 487, "").await;
+    a.connected(&mut la).await;
+    tokio::time::sleep(Duration::from_millis(500)).await; // the tone
+    a.say(&la, 0x33, 30).await;
+    a.hang_up(&mut la).await;
+
+    let lamp = b.expect("NOTIFY").await;
+    assert!(String::from_utf8_lossy(lamp.body()).contains("Voice-Message: 1/0"));
+    b.respond(&lamp, 200, "").await;
+
+    let mut lb = b.dial("*97").await;
+    b.connected(&mut lb).await;
+    assert!(b.hears(|p| p.starts_with(&[0x33; 100])).await, "the message is played back");
+    b.press(&lb, 7).await;
+    let lamp = b.expect("NOTIFY").await;
+    assert!(String::from_utf8_lossy(lamp.body()).contains("Voice-Message: 0/0"), "deleted");
+    b.respond(&lamp, 200, "").await;
+    b.is_hung_up_on().await;
+}
+
+#[tokio::test]
+async fn declining_offers_the_caller_voicemail() {
+    let pbx = Pbx::new(Options { on_decline: OnDecline::Announce, ..Default::default() }).await;
+    let (a, b) = (pbx.phone("200").await, pbx.phone("201").await);
+    let mut la = a.dial("201").await;
+    let invite = b.rings().await;
+    b.respond(&invite, 603, "").await;
+    b.expect("ACK").await;
+    a.connected(&mut la).await;
+    a.press(&la, 1).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    a.say(&la, 0x33, 20).await;
+    a.hang_up(&mut la).await;
+    b.expect("NOTIFY").await;
+}
+
+#[tokio::test]
+async fn everybody_in_a_group_rings_and_the_first_wins() {
+    let pbx = Pbx::new(Options { no_answer: PATIENCE * 3, ..Default::default() }).await;
+    let phones = [pbx.phone("201").await, pbx.phone("202").await, pbx.phone("203").await];
+    let mut group = RingGroup::create(pbx.tenant, RingStrategy::RingAll);
+    group.members = phones.iter().map(|p| format!("sip:{}@pbx", p.user)).collect();
+    pbx.extension("600", &format!("ringgroup:{}", group.base.id)).await;
+    pbx.commit(Tx { ring_groups: vec![group], ..Default::default() }).await;
+    let a = pbx.phone("200").await;
+    let mut la = a.dial("600").await;
+    let mut invites = Vec::new();
+    for p in &phones {
+        invites.push(p.rings().await);
+    }
+    assert_ne!(invites[0].call_id(), invites[1].call_id());
+    let l1 = phones[1].pick_up(&invites[1]).await;
+    a.connected(&mut la).await;
+    phones[0].expect("CANCEL").await;
+    phones[2].expect("CANCEL").await;
+    can_talk(&a, &la, &phones[1], &l1).await;
+}
+
+#[tokio::test]
+async fn a_menu_choice_leads_to_a_phone() {
+    let pbx = Pbx::new(Options::default()).await;
+    let b = pbx.phone("201").await;
+    let menu = pbx
+        .server
+        .svc
+        .ivrs
+        .create(pbx.tenant, serde_json::json!({"1": "sip:201@pbx"}), None, Some(3000), None)
+        .await
+        .unwrap();
+    pbx.did("+14155550100", &format!("ivr:{}", menu.base.id)).await;
+    let caller = Phone::new("+14155559999", pbx.addr).await;
+    let mut lc = caller.dial("+14155550100").await;
+    caller.connected(&mut lc).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    caller.press(&lc, 1).await;
+    let invite = b.rings().await;
+    assert!(caller.hears(|p| p.iter().any(|b| *b != 0xff)).await, "hears it ringing");
+    let lb = b.pick_up(&invite).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    can_talk(&caller, &lc, &b, &lb).await;
+    caller.hang_up(&mut lc).await;
+    b.is_hung_up_on().await;
+}
+
+#[tokio::test]
+async fn a_queue_plays_music_until_a_member_answers() {
+    let pbx = Pbx::new(Options { no_answer: PATIENCE * 3, ..Default::default() }).await;
+    let mut queue = commos_core::entities::queue::Queue::create(
+        pbx.tenant,
+        commos_core::entities::queue::QueueStrategy::Ringall,
+    );
+    queue.members = vec!["sip:201@pbx".into()];
+    pbx.extension("700", &format!("queue:{}", queue.base.id)).await;
+    pbx.commit(Tx { queues: vec![queue], ..Default::default() }).await;
+    let (a, b) = (pbx.phone("200").await, pbx.phone("201").await);
+    let mut la = a.dial("700").await;
+    a.connected(&mut la).await;
+    let invite = b.rings().await;
+    a.drain_audio().await;
+    assert!(a.hears(|p| p.iter().any(|b| *b != p[0])).await, "music");
+    let lb = b.pick_up(&invite).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    can_talk(&a, &la, &b, &lb).await;
+}
+
+// --- outside calls --------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn outside_calls_log_in_to_the_trunk_and_show_our_number() {
+    let pbx = Pbx::new(Options::default()).await;
+    let (a, carrier) = (pbx.phone("200").await, Phone::new("carrier", pbx.addr).await);
+    pbx.trunk(&carrier, true).await;
+    pbx.did("+14155550100", "sip:200@pbx").await;
+    let mut la = a.dial("4155551234").await; // ten digits, as people dial
+
+    let first = carrier.expect("INVITE").await;
+    assert_eq!(first.request_uri().unwrap().split('@').next(), Some("sip:+14155551234"));
+    assert!(first.header("From").unwrap().contains("+14155550100"));
+    let challenge = format!(
+        "SIP/2.0 407 X\r\nVia: {}\r\nFrom: {}\r\nTo: {};tag=c\r\nCall-ID: {}\r\nCSeq: {}\r\n\
+         Proxy-Authenticate: Digest realm=\"c\", nonce=\"n\"\r\nContent-Length: 0\r\n\r\n",
+        first.header("Via").unwrap(),
+        first.header("From").unwrap(),
+        first.header("To").unwrap(),
+        first.call_id().unwrap(),
+        first.header("CSeq").unwrap()
+    );
+    carrier.send(&challenge).await;
+    carrier.expect("ACK").await;
+    let second = carrier.rings().await;
+    assert!(second.header("Proxy-Authorization").unwrap().contains("username=\"acct\""));
+    assert!(second.cseq_parts().unwrap().0 > first.cseq_parts().unwrap().0);
+    let lc = carrier.pick_up(&second).await;
+    a.connected(&mut la).await;
+    can_talk(&a, &la, &carrier, &lc).await;
+    a.hang_up(&mut la).await;
+    carrier.is_hung_up_on().await;
+}
+
+#[tokio::test]
+async fn emergency_calls_always_go_out() {
+    // Denied international, a carrier that is down, and an extension with the same number: none
+    // of it may stand in the way.
+    for (dialled, sent) in [("911", "911"), ("9911", "911"), ("777", "777")] {
+        let pbx = Pbx::new(Options::default()).await;
+        pbx.extension("911", "sip:911@pbx").await;
+        let (a, carrier) = (pbx.phone("200").await, Phone::new("carrier", pbx.addr).await);
+        pbx.trunk(&carrier, false).await;
+        let mut gw = pbx.store.list_gateways(pbx.tenant, 1, None).await.unwrap().items.remove(0);
+        gw.base.version += 1;
+        gw.health = commos_core::entities::gateway::GatewayHealth::Offline;
+        pbx.commit(Tx { gateways: vec![gw], ..Default::default() }).await;
+        a.dial(dialled).await;
+        let invite = carrier.expect("INVITE").await;
+        assert!(invite.request_uri().unwrap().starts_with(&format!("sip:{sent}@")), "{dialled}");
+    }
+}
+
+#[tokio::test]
+async fn policy_applies_to_dialled_and_forwarded_calls() {
+    let pbx = Pbx::new(Options { voicemail: false, ..Default::default() }).await;
+    let (a, carrier) = (pbx.phone("200").await, Phone::new("carrier", pbx.addr).await);
+    pbx.trunk(&carrier, false).await;
+    let mut la = a.dial("011442079460000").await;
+    a.refused(&mut la, 403).await;
+    pbx.call_becomes(CallState::Rejected).await;
+
+    let mut rule = Forwarding::create(pbx.tenant, "201", ForwardMode::Always);
+    rule.targets = vec!["external:+442079460000".into()];
+    pbx.extension("201", "sip:201@pbx").await;
+    pbx.commit(Tx { forwardings: vec![rule], ..Default::default() }).await;
+    let mut la = a.dial("201").await;
+    a.refused(&mut la, 480).await;
+    carrier.stays_quiet().await;
+}
+
+#[tokio::test]
+async fn a_trunk_that_is_down_is_skipped_and_none_at_all_is_an_error() {
+    let pbx = Pbx::new(Options::default()).await;
+    let a = pbx.phone("200").await;
+    let mut la = a.dial("+14155551234").await;
+    a.refused(&mut la, 503).await; // not an echo of their own voice
+    pbx.call_becomes(CallState::Failed).await;
+
+    let (bad, good) = (Phone::new("bad", pbx.addr).await, Phone::new("good", pbx.addr).await);
+    pbx.trunk(&bad, false).await;
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    pbx.trunk(&good, false).await;
+    let mut la = a.dial("+14155551234").await;
+    let first = tokio::select! {
+        i = bad.expect("INVITE") => (&bad, &good, i),
+        i = good.expect("INVITE") => (&good, &bad, i),
+    };
+    first.0.respond(&first.2, 503, "").await;
+    let invite = first.1.rings().await;
+    first.1.pick_up(&invite).await;
+    a.connected(&mut la).await;
+}
+
+// --- calls controlled through the API -------------------------------------------------------------
+
+fn from_200_to_201() -> OriginateRequest {
+    OriginateRequest {
+        direction: Direction::Internal,
+        from_ref: "sip:200@pbx".into(),
+        to_ref: "sip:201@pbx".into(),
+        idempotency_key: None,
+    }
+}
+
+#[tokio::test]
+async fn the_api_places_holds_transfers_and_ends_calls() {
+    let pbx = Pbx::new(Options::default()).await;
+    let (a, b, c) = (pbx.phone("200").await, pbx.phone("201").await, pbx.phone("202").await);
+    let routing = &pbx.server.svc.routing;
+    let id = routing.originate(pbx.tenant, from_200_to_201()).await.unwrap().base.id;
+    let la = a.pick_up(&a.rings().await).await; // the person who clicked picks up first
+    let lb = b.pick_up(&b.rings().await).await;
+    pbx.call_becomes(CallState::Answered).await;
+    can_talk(&a, &la, &b, &lb).await;
+
+    routing.hold(pbx.tenant, id).await.unwrap();
+    a.drain_audio().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(a.hears(|p| p.iter().any(|x| *x != p[0])).await, "music on hold");
+    routing.resume(pbx.tenant, id).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    can_talk(&a, &la, &b, &lb).await;
+
+    routing
+        .transfer(pbx.tenant, id, "sip:202@pbx".into(), TransferType::Blind, Some("sip:201@pbx".into()))
+        .await
+        .unwrap();
+    b.is_hung_up_on().await;
+    let lc = c.pick_up(&c.rings().await).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    can_talk(&a, &la, &c, &lc).await;
+
+    routing.hangup(pbx.tenant, id, None).await.unwrap();
+    a.is_hung_up_on().await;
+    c.is_hung_up_on().await;
+    pbx.call_becomes(CallState::Ended).await;
+}
+
+#[tokio::test]
+async fn a_call_placed_for_an_absent_phone_fails() {
+    let pbx = Pbx::new(Options::default()).await;
+    let routing = &pbx.server.svc.routing;
+    routing.originate(pbx.tenant, from_200_to_201()).await.unwrap();
+    pbx.call_becomes(CallState::Failed).await;
+}

@@ -68,6 +68,8 @@ pub struct AppState {
     /// SIP registrar address advertised to phones (for auto-provisioning configs).
     pub media_ip: std::net::IpAddr,
     pub sip_port: u16,
+    /// The SIP plane's copy of the routing configuration, dropped when the API changes anything.
+    pub dial_table: Arc<crate::control::dialtable::DialTable>,
     /// NTP time server written into provisioned phone configs. `None` → phones are pointed at
     /// the CommOS host (`media_ip`); set to a dedicated internal NTP appliance to override.
     pub ntp_server: Option<String>,
@@ -118,6 +120,7 @@ impl AppState {
         admin: AdminAuth,
         media_ip: std::net::IpAddr,
         sip_port: u16,
+        dial_table: Arc<crate::control::dialtable::DialTable>,
         ntp_server: Option<String>,
         timezone: Option<String>,
         phone_admin_password: Option<String>,
@@ -148,6 +151,7 @@ impl AppState {
             admin,
             media_ip,
             sip_port,
+            dial_table,
             ntp_server,
             timezone,
             phone_admin_password,

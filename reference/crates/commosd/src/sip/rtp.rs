@@ -1,331 +1,180 @@
-//! Minimal RTP media path (Volume 7).
+//! The RTP relay between the two parties of a call (Volume 7).
 //!
-//! A real media plane relays RTP between call legs, transcodes, and mixes conferences off
-//! the hot path (CMOS-03-ARCH-021). This first cut proves the RTP path end-to-end with an
-//! **echo test**: a UDP socket that reflects received packets back to their sender, so a
-//! caller placing an inbound call hears themselves. Each Call gets its own socket + task;
-//! aborting the task on BYE tears the media down.
+//! Relays packets untouched — no transcoding — terminating SRTP separately on each leg, so an
+//! encrypted party can talk to a plain one and the two never share keys. Hold, transfer and
+//! recording all happen here because this is the one place both parties' audio passes through.
 
-use std::borrow::Cow;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::net::UdpSocket;
-use tokio::sync::watch;
-use tokio::task::JoinHandle;
-
-use super::srtp::SrtpSession;
+use super::leg::{LegMedia, MAX_RTP};
 use crate::recorder::Recorder;
 
-/// One side of a [`Bridge`]. Leg A faces the caller (the original INVITE sender), leg B the
-/// callee.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// One side of a call: A is normally whoever placed it, B whoever it was placed to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Leg {
     A,
-    /// The relay handles holding either leg symmetrically, but only caller-side hold
-    /// (`Held(Leg::A)`) is SIP-wired today — a *callee*-initiated hold re-INVITE arrives on the
-    /// leg-B dialog, which the in-dialog handler does not yet route. Wiring that is a documented
-    /// follow-up; the media path is already ready for it.
-    #[allow(dead_code)]
     B,
 }
 
-/// Whether the bridge is relaying normally or one leg's phone has put the call on hold. While
-/// held, the relay stops forwarding between the legs and streams music-on-hold to the leg that
-/// is *not* holding, so the held party hears music instead of silence (the TODO.md gap).
+/// Whether the two parties hear each other or somebody is on hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HoldState {
-    /// Normal two-way relay.
     Active,
-    /// The named leg's phone initiated hold → play MoH to the *other* leg, stop relaying.
+    /// The named leg put the call on hold: the *other* leg hears music.
     Held(Leg),
+    /// The platform put the call on hold: both legs hear music.
+    Both,
 }
 
-/// Fixed RTP header length (no CSRC/extension — the common case for G.711 desk phones).
+/// Fixed RTP header length (no CSRC/extension — the common case for desk phones).
 const RTP_HEADER_LEN: usize = 12;
+/// 20 ms of 8 kHz G.711.
+const FRAME_BYTES: usize = 160;
 
-/// Record one RTP packet's **payload** (header stripped), as-negotiated — no transcoding (Volume 7:
-/// store audio as-is; the consumer decodes).
+/// A hold-music loop already in the call's codec, plus the payload type to send it as.
+pub struct MohLoop {
+    pub audio: Arc<[u8]>,
+    pub payload_type: u8,
+}
+
+/// How two parties are connected right now.
+pub struct Relay {
+    pub hold: HoldState,
+    pub recorder: Option<Recorder>,
+    pub moh: Option<MohLoop>,
+    /// Where in the hold music we are, so it carries on rather than starting over.
+    moh_pos: usize,
+}
+
+impl Relay {
+    pub fn new(recorder: Option<Recorder>, moh: Option<MohLoop>) -> Self {
+        let moh = moh.filter(|m| !m.audio.is_empty());
+        Relay { hold: HoldState::Active, recorder, moh, moh_pos: 0 }
+    }
+
+    /// Pass audio between the two parties. Runs until dropped (or a socket fails), and can be
+    /// dropped at any time to change something and then run again.
+    pub async fn run(&mut self, a: &mut LegMedia, b: &mut LegMedia) {
+        let mut buf_a = [0u8; MAX_RTP];
+        let mut buf_b = [0u8; MAX_RTP];
+        let hold = self.hold;
+        let mut ticker = tokio::time::interval(Duration::from_millis(20));
+        loop {
+            tokio::select! {
+                r = a.recv(&mut buf_a) => match r {
+                    Ok(Some(n)) => {
+                        if let Some(rec) = &self.recorder {
+                            record_payload(rec, &buf_a[..n]);
+                        }
+                        if hold == HoldState::Active {
+                            b.send(&buf_a[..n]).await;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => return,
+                },
+                r = b.recv(&mut buf_b) => match r {
+                    Ok(Some(n)) => {
+                        if hold == HoldState::Active {
+                            a.send(&buf_b[..n]).await;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => return,
+                },
+                // Disabled unless somebody is on hold, so an ordinary call has no timer wakeups.
+                _ = ticker.tick(), if hold != HoldState::Active && self.moh.is_some() => {
+                    let Some(m) = &self.moh else { continue };
+                    let end = (self.moh_pos + FRAME_BYTES).min(m.audio.len());
+                    let frame = &m.audio[self.moh_pos..end];
+                    if hold != HoldState::Held(Leg::A) {
+                        a.send_audio(m.payload_type, frame, self.moh_pos == 0).await;
+                    }
+                    if hold != HoldState::Held(Leg::B) {
+                        b.send_audio(m.payload_type, frame, self.moh_pos == 0).await;
+                    }
+                    self.moh_pos = if end == m.audio.len() { 0 } else { end };
+                }
+            }
+        }
+    }
+}
+
+/// Record one RTP packet's **payload**, as negotiated — no transcoding (Volume 7: store audio
+/// as-is; the consumer decodes).
 fn record_payload(rec: &Recorder, packet: &[u8]) {
     if packet.len() > RTP_HEADER_LEN {
         rec.write(&packet[RTP_HEADER_LEN..]);
     }
 }
 
-/// A two-leg RTP relay bridging two call legs (CMOS-03-ARCH-021).
-///
-/// Leg A faces the caller, leg B faces the callee. Each leg discovers its remote peer's
-/// address from the FIRST datagram it receives (symmetric RTP / "latching", RFC 7362) so we
-/// never need the phones' actual RTP source ports up front — whatever address a packet
-/// arrives from becomes that leg's peer. Thereafter every datagram received on A is
-/// forwarded to B's learned peer and vice-versa.
-///
-/// The caller-facing port is advertised in the SDP answer to the caller (the callee-facing port
-/// was advertised from [`PendingBridge`] before the relay started).
-/// Dropping/[`abort`](Self::abort)ing tears the relay task down — so a `Bridge` displaced from the
-/// dialog map cannot leave a relay running.
-pub struct Bridge {
-    /// UDP port facing the caller — advertise this in the SDP answer sent to the caller.
-    pub leg_a_port: u16,
-    task: JoinHandle<()>,
-    /// Hold control: a re-INVITE handler flips this to start/stop music-on-hold.
-    hold: watch::Sender<HoldState>,
-}
-
-impl Bridge {
-    /// Tear the relay down (aborts the background task; sockets are then dropped).
-    pub fn abort(self) {
-        drop(self);
-    }
-
-    /// Signal the relay to enter/leave hold. A no-op once the relay task has ended (the caller
-    /// need not care whether the bridge is still live).
-    pub fn set_hold(&self, state: HoldState) {
-        let _ = self.hold.send(state);
-    }
-}
-
-impl Drop for Bridge {
-    /// Dropping a tokio `JoinHandle` only detaches its task, so abort explicitly.
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-/// Two ephemeral UDP sockets bound for a bridge, before the relay starts. The ports are known (so
-/// they can be advertised in the leg-B offer and leg-A answer), but the SRTP keys — the callee's
-/// leg-B key in particular — aren't settled until the callee answers, so binding and relaying are
-/// split: bind now, [`start`](PendingBridge::start) the relay once both legs' keys are known.
-pub struct PendingBridge {
-    leg_a: UdpSocket,
-    leg_b: UdpSocket,
-    /// UDP port facing the caller — advertise this in the SDP answer sent to the caller.
-    pub leg_a_port: u16,
-    /// UDP port facing the callee — advertise this in the SDP offer sent to the callee.
-    pub leg_b_port: u16,
-}
-
-/// Bind the two ephemeral UDP sockets for a bridge (OS-assigned ports on all interfaces; SDP
-/// advertises the media IP), returning them before the relay is wired up.
-pub async fn bind_bridge_sockets() -> std::io::Result<PendingBridge> {
-    let leg_a = UdpSocket::bind("0.0.0.0:0").await?;
-    let leg_b = UdpSocket::bind("0.0.0.0:0").await?;
-    let leg_a_port = leg_a.local_addr()?.port();
-    let leg_b_port = leg_b.local_addr()?.port();
-    Ok(PendingBridge { leg_a, leg_b, leg_a_port, leg_b_port })
-}
-
-impl PendingBridge {
-    /// Start relaying RTP between the two legs once each latches onto its peer.
-    ///
-    /// SRTP is terminated **independently per leg** (a B2BUA decrypts the sending leg and
-    /// re-encrypts for the receiving leg — media is only ever plaintext inside CommOS): `srtp_a`
-    /// keys the caller leg, `srtp_b` the callee leg, and either may be `None` for a plaintext leg,
-    /// so an encrypted caller can bridge to a plaintext callee and vice-versa. Each direction
-    /// decrypts with the source leg's `inbound` context and re-encrypts with the destination leg's
-    /// `outbound` context; a packet that fails authentication is dropped. Recording captures the
-    /// plaintext.
-    pub fn start(
-        self,
-        recorder: Option<Recorder>,
-        srtp_a: Option<SrtpSession>,
-        srtp_b: Option<SrtpSession>,
-        moh: Option<MohLoop>,
-    ) -> Bridge {
-        let PendingBridge { leg_a, leg_b, leg_a_port, leg_b_port: _ } = self;
-        let (hold_tx, mut hold_rx) = watch::channel(HoldState::Active);
-        let task = tokio::spawn(async move {
-            // Each leg's peer address, learned from the first datagram it receives (latching).
-            let mut peer_a: Option<SocketAddr> = None;
-            let mut peer_b: Option<SocketAddr> = None;
-            let mut buf_a = [0u8; 2048];
-            let mut buf_b = [0u8; 2048];
-            let mut srtp_a = srtp_a;
-            let mut srtp_b = srtp_b;
-            let mut hold = HoldState::Active;
-
-            // Music-on-hold state: the shared loop, walked in 20 ms frames, + an RTP cursor. When a
-            // leg is held, the 20 ms ticker streams these frames to the *other* leg.
-            let moh = moh.filter(|m| !m.audio.is_empty());
-            let mut moh_pos = 0usize;
-            let mut moh_seq: u16 = 0;
-            let mut moh_ts: u32 = 0;
-            let mut ticker = tokio::time::interval(Duration::from_millis(20));
-
-            loop {
-                tokio::select! {
-                    // A hold/resume signal from the re-INVITE handler.
-                    changed = hold_rx.changed() => {
-                        if changed.is_err() {
-                            break; // the `Bridge` is gone; nothing can control this relay
-                        }
-                        let was = std::mem::replace(&mut hold, *hold_rx.borrow());
-                        if was == HoldState::Active {
-                            // The ticker is not polled while active; without a reset it would
-                            // replay every tick missed since the call began as one burst.
-                            ticker.reset_immediately();
-                        }
-                    }
-                    // Packet from the caller side → decrypt (leg A), re-encrypt (leg B), forward.
-                    r = leg_a.recv_from(&mut buf_a) => match r {
-                        Ok((n, from)) => {
-                            if peer_a != Some(from) {
-                                tracing::debug!(leg = "A", %from, "RTP bridge latched caller peer");
-                                peer_a = Some(from);
-                            }
-                            // Decrypt the caller leg (or pass through when it is plaintext).
-                            let plain = match srtp_a.as_mut() {
-                                Some(s) => match s.inbound.unprotect(&buf_a[..n]) {
-                                    Some(p) => Cow::Owned(p),
-                                    None => continue, // drop a forged/corrupt packet
-                                },
-                                None => Cow::Borrowed(&buf_a[..n]),
-                            };
-                            // Record the caller's plaintext leg (mono G.711 as-is; full
-                            // dual-channel/mixed recording is future media-plane work).
-                            if let Some(rec) = &recorder {
-                                record_payload(rec, &plain);
-                            }
-                            // While held, do not relay between the legs (the held party hears MoH).
-                            if matches!(hold, HoldState::Active) {
-                                if let Some(dst) = peer_b {
-                                    forward(&leg_b, dst, &plain, srtp_b.as_mut()).await;
-                                }
-                            }
-                        }
-                        Err(_) => break,
-                    },
-                    // Packet from the callee side → decrypt (leg B), re-encrypt (leg A), forward.
-                    r = leg_b.recv_from(&mut buf_b) => match r {
-                        Ok((n, from)) => {
-                            if peer_b != Some(from) {
-                                tracing::debug!(leg = "B", %from, "RTP bridge latched callee peer");
-                                peer_b = Some(from);
-                            }
-                            let plain = match srtp_b.as_mut() {
-                                Some(s) => match s.inbound.unprotect(&buf_b[..n]) {
-                                    Some(p) => Cow::Owned(p),
-                                    None => continue,
-                                },
-                                None => Cow::Borrowed(&buf_b[..n]),
-                            };
-                            if matches!(hold, HoldState::Active) {
-                                if let Some(dst) = peer_a {
-                                    forward(&leg_a, dst, &plain, srtp_a.as_mut()).await;
-                                }
-                            }
-                        }
-                        Err(_) => break,
-                    },
-                    // 20 ms tick: while a leg is held, stream one MoH frame to the *other* leg. The
-                    // arm is disabled unless a leg is held and there is a MoH loop, so a call that
-                    // never holds pays no timer wakeups.
-                    _ = ticker.tick(), if hold != HoldState::Active && moh.is_some() => {
-                        let target = match hold {
-                            HoldState::Held(Leg::A) => peer_b.map(|dst| (&leg_b, dst, srtp_b.as_mut())),
-                            HoldState::Held(Leg::B) => peer_a.map(|dst| (&leg_a, dst, srtp_a.as_mut())),
-                            HoldState::Active => None,
-                        };
-                        if let (Some((sock, dst, srtp)), Some(m)) = (target, &moh) {
-                            let end = (moh_pos + FRAME_BYTES).min(m.audio.len());
-                            let payload = &m.audio[moh_pos..end];
-                            let pkt = super::ivr::rtp_frame(m.payload_type, moh_seq, moh_ts, payload, moh_seq == 0);
-                            forward(sock, dst, &pkt, srtp).await;
-                            moh_seq = moh_seq.wrapping_add(1);
-                            moh_ts = moh_ts.wrapping_add(FRAME_BYTES as u32);
-                            moh_pos = if end == m.audio.len() { 0 } else { end };
-                        }
-                    }
-                }
-            }
-        });
-        Bridge { leg_a_port, task, hold: hold_tx }
-    }
-}
-
-/// A music-on-hold loop for a [`Bridge`]: G.711 audio already transcoded to the bridge's
-/// negotiated codec, plus the RTP payload type to packetise it with.
-pub struct MohLoop {
-    pub audio: Arc<[u8]>,
-    pub payload_type: u8,
-}
-
-/// 20 ms of 8 kHz G.711 = 160 bytes — the frame size used for MoH packetisation.
-const FRAME_BYTES: usize = 160;
-
-/// Send `plain` (a plaintext RTP packet) to `dst` on `sock`, encrypting it with the destination
-/// leg's `outbound` SRTP context first when that leg is secure.
-async fn forward(sock: &UdpSocket, dst: SocketAddr, plain: &[u8], srtp: Option<&mut SrtpSession>) {
-    match srtp {
-        Some(s) => {
-            if let Some(enc) = s.outbound.protect(plain) {
-                let _ = sock.send_to(&enc, dst).await;
-            }
+/// Send a party's audio back to them (the echo test) until the future is dropped.
+pub async fn echo(leg: &mut LegMedia, recorder: Option<&Recorder>) {
+    let mut buf = [0u8; MAX_RTP];
+    while let Ok(r) = leg.recv(&mut buf).await {
+        let Some(n) = r else { continue };
+        if let Some(rec) = recorder {
+            record_payload(rec, &buf[..n]);
         }
-        None => {
-            let _ = sock.send_to(plain, dst).await;
-        }
+        leg.send(&buf[..n]).await;
     }
-}
-
-/// Bind an ephemeral UDP socket for a Call's RTP and echo datagrams back to their sender.
-/// Returns the bound port (to advertise in SDP) and the task handle (abort on hangup).
-///
-/// When `srtp` is `Some`, CommOS is the SRTP endpoint: each inbound packet is authenticated and
-/// decrypted with the caller's key before it is captured/echoed, and each outbound packet is
-/// re-encrypted with CommOS's key. Capture therefore always stores plaintext G.711 (as before);
-/// only the wire is protected. A packet that fails authentication is dropped.
-pub async fn bind_echo(
-    recorder: Option<Recorder>,
-    srtp: Option<super::srtp::SrtpSession>,
-) -> std::io::Result<(u16, JoinHandle<()>)> {
-    // Bind all interfaces on an OS-assigned port; SDP advertises the configured media IP.
-    let sock = UdpSocket::bind("0.0.0.0:0").await?;
-    let port = sock.local_addr()?.port();
-    let handle = tokio::spawn(async move {
-        let mut buf = [0u8; 2048];
-        let mut srtp = srtp;
-        // Reflect each RTP packet straight back to the caller (echo) until the socket errors,
-        // capturing the caller's payload when recording is on.
-        while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
-            match &mut srtp {
-                Some(s) => {
-                    // Drop packets that don't authenticate (forged/corrupt).
-                    let Some(plain) = s.inbound.unprotect(&buf[..n]) else { continue };
-                    if let Some(rec) = &recorder {
-                        record_payload(rec, &plain);
-                    }
-                    if let Some(enc) = s.outbound.protect(&plain) {
-                        let _ = sock.send_to(&enc, peer).await;
-                    }
-                }
-                None => {
-                    if let Some(rec) = &recorder {
-                        record_payload(rec, &buf[..n]);
-                    }
-                    let _ = sock.send_to(&buf[..n], peer).await;
-                }
-            }
-        }
-    });
-    Ok((port, handle))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use std::net::SocketAddr;
+    use tokio::net::UdpSocket;
+    use super::super::srtp::{random_key_salt, split_key_salt, SrtpContext, SrtpSession};
     use tokio::time::timeout;
+
+    /// A relay on a task of its own, whose hold state can be changed.
+    struct Bridge(tokio::task::JoinHandle<()>, tokio::sync::mpsc::UnboundedSender<HoldState>);
+
+    impl Bridge {
+        fn set_hold(&self, h: HoldState) {
+            self.1.send(h).unwrap();
+        }
+    }
+    impl Drop for Bridge {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    /// A bridge between two fresh loopback legs, and the addresses their phones send to.
+    async fn bridge(
+        srtp_a: Option<SrtpSession>,
+        srtp_b: Option<SrtpSession>,
+        moh: Option<MohLoop>,
+    ) -> (Bridge, SocketAddr, SocketAddr) {
+        let mut a = LegMedia::bind().await.unwrap();
+        let mut b = LegMedia::bind().await.unwrap();
+        (a.srtp, b.srtp) = (srtp_a, srtp_b);
+        let addr = |port| SocketAddr::from(([127, 0, 0, 1], port));
+        let (pa, pb) = (addr(a.port), addr(b.port));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            let mut relay = Relay::new(None, moh);
+            loop {
+                tokio::select! {
+                    h = rx.recv() => match h {
+                        Some(h) => relay.hold = h,
+                        None => return,
+                    },
+                    _ = relay.run(&mut a, &mut b) => return,
+                }
+            }
+        });
+        (Bridge(task, tx), pa, pb)
+    }
 
     /// Drive two local UDP "phones" through a [`bind_bridge`] and assert the relay carries a
     /// packet A→B and B→A once each leg has latched onto its peer.
     #[tokio::test]
     async fn bridge_relays_both_directions() {
-        let pending = bind_bridge_sockets().await.expect("bind bridge sockets");
-        let leg_a: SocketAddr = format!("127.0.0.1:{}", pending.leg_a_port).parse().unwrap();
-        let leg_b: SocketAddr = format!("127.0.0.1:{}", pending.leg_b_port).parse().unwrap();
-        let bridge = pending.start(None, None, None, None);
+        let (bridge, leg_a, leg_b) = bridge(None, None, None).await;
 
         // Two "phones", each bound to its own local port.
         let phone_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -358,7 +207,7 @@ mod tests {
             .expect("recv B→A");
         assert_eq!(&buf[..n], b"hello-a");
 
-        bridge.abort();
+        drop(bridge);
     }
 
     /// A B2BUA terminates SRTP per leg: a packet phone-A encrypts with its key must arrive at
@@ -366,8 +215,6 @@ mod tests {
     /// leg B, so the two legs never share key material and the media is only plaintext in between.
     #[tokio::test]
     async fn bridge_reencrypts_srtp_across_legs() {
-        use super::super::srtp::{random_key_salt, split_key_salt, SrtpContext, SrtpSession};
-
         // Key A: phone A ↔ the caller leg. Key B: the callee leg ↔ phone B. Distinct keys.
         let ka = random_key_salt();
         let kb = random_key_salt();
@@ -380,10 +227,7 @@ mod tests {
         let srtp_a = SrtpSession { inbound: ctx(&ka), outbound: ctx(&random_key_salt()) };
         let srtp_b = SrtpSession { inbound: ctx(&random_key_salt()), outbound: ctx(&kb) };
 
-        let pending = bind_bridge_sockets().await.expect("bind sockets");
-        let leg_a: SocketAddr = format!("127.0.0.1:{}", pending.leg_a_port).parse().unwrap();
-        let leg_b: SocketAddr = format!("127.0.0.1:{}", pending.leg_b_port).parse().unwrap();
-        let bridge = pending.start(None, Some(srtp_a), Some(srtp_b), None);
+        let (bridge, leg_a, leg_b) = bridge(Some(srtp_a), Some(srtp_b), None).await;
 
         let phone_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let phone_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -416,19 +260,16 @@ mod tests {
         let recovered = b_in.unprotect(&buf[..n]).expect("phone B decrypts with key B");
         assert_eq!(recovered, rtp);
 
-        bridge.abort();
+        drop(bridge);
     }
 
     /// While a leg is held the other leg hears music-on-hold (not silence), and relaying is
     /// suspended; on resume the two-way relay comes back.
     #[tokio::test]
     async fn hold_streams_moh_to_other_leg_then_resume_relays() {
-        let pending = bind_bridge_sockets().await.expect("bind sockets");
-        let leg_a: SocketAddr = format!("127.0.0.1:{}", pending.leg_a_port).parse().unwrap();
-        let leg_b: SocketAddr = format!("127.0.0.1:{}", pending.leg_b_port).parse().unwrap();
         // A one-frame MoH loop with a recognisable payload (0xAB × 160), PCMU payload type.
         let moh = MohLoop { audio: vec![0xAB; FRAME_BYTES].into(), payload_type: 0 };
-        let bridge = pending.start(None, None, None, Some(moh));
+        let (bridge, leg_a, leg_b) = bridge(None, None, Some(moh)).await;
 
         let phone_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let phone_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -470,17 +311,15 @@ mod tests {
         .await;
         assert!(relayed.is_ok(), "two-way relay resumes once hold ends");
 
-        bridge.abort();
+        drop(bridge);
     }
 
     /// Hold music starts at the 20 ms cadence however long the call was active beforehand: the
     /// ticks that passed while nothing was held must not be replayed as a burst.
     #[tokio::test]
     async fn hold_after_long_active_period_does_not_burst() {
-        let pending = bind_bridge_sockets().await.expect("bind sockets");
-        let leg_b: SocketAddr = format!("127.0.0.1:{}", pending.leg_b_port).parse().unwrap();
         let moh = MohLoop { audio: vec![0xAB; FRAME_BYTES].into(), payload_type: 0 };
-        let bridge = pending.start(None, None, None, Some(moh));
+        let (bridge, _leg_a, leg_b) = bridge(None, None, Some(moh)).await;
         let phone_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         phone_b.send_to(b"latch-b", leg_b).await.unwrap();
 
@@ -500,22 +339,6 @@ mod tests {
         assert!((1..=25).contains(&frames), "expected ~10 paced frames, got {frames}");
     }
 
-    /// Dropping a `Bridge` without calling `abort` (e.g. a dialog-map entry being replaced) must
-    /// stop the relay and release its sockets.
-    #[tokio::test]
-    async fn dropping_the_bridge_stops_the_relay() {
-        let pending = bind_bridge_sockets().await.expect("bind sockets");
-        let port = pending.leg_a_port;
-        drop(pending.start(None, None, None, None));
-        let released = timeout(Duration::from_secs(1), async {
-            while UdpSocket::bind(("0.0.0.0", port)).await.is_err() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await;
-        assert!(released.is_ok(), "relay socket still bound after the bridge was dropped");
-    }
-
     /// The echo path records the caller's payload (RTP header stripped, runts ignored), and tearing
     /// the media down is what finishes the recording.
     #[tokio::test]
@@ -526,7 +349,9 @@ mod tests {
         let (tx, mut done) = tokio::sync::mpsc::unbounded_channel();
         let writer = RecordingWriter::start(vec![root(&dir, false)], "n".into(), tx).unwrap();
         let rec = writer.recorder(Uuid::now_v7(), Uuid::now_v7());
-        let (port, task) = bind_echo(Some(rec), None).await.unwrap();
+        let mut leg = LegMedia::bind().await.unwrap();
+        let port = leg.port;
+        let task = tokio::spawn(async move { echo(&mut leg, Some(&rec)).await });
         let phone = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let echo: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
         let mut buf = [0u8; 2048];
@@ -544,5 +369,50 @@ mod tests {
         let f = timeout(Duration::from_secs(5), done.recv()).await.expect("not finished").unwrap();
         assert_eq!(std::fs::read(&f.path).unwrap(), b"AUDIO");
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Hold music to an encrypted party must be decryptable and must not disturb the call's own
+    /// stream when it resumes.
+    #[tokio::test]
+    async fn srtp_survives_hold_music_and_resume() {
+        let (ka, kb) = (random_key_salt(), random_key_salt());
+        let ctx = |ks: &[u8; 30]| {
+            let (k, s) = split_key_salt(ks);
+            SrtpContext::new(&k, &s)
+        };
+        let session = SrtpSession { inbound: ctx(&ka), outbound: ctx(&kb) };
+        let moh = MohLoop { audio: vec![0xAB; FRAME_BYTES].into(), payload_type: 0 };
+        let (bridge, leg_a, leg_b) = bridge(None, Some(session), Some(moh)).await;
+        let phone_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let phone_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        phone_b.send_to(b"latch", leg_b).await.unwrap();
+        let mut b_in = ctx(&kb);
+        let packet = |seq: u16| {
+            let mut p = vec![0x80, 0];
+            p.extend_from_slice(&seq.to_be_bytes());
+            p.extend_from_slice(&[0, 0, 0, 0, 9, 9, 9, 9]);
+            p.extend_from_slice(&[seq as u8; 20]);
+            p
+        };
+        let mut buf = [0u8; 2048];
+        for round in 0..3u16 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            phone_a.send_to(&packet(60000 + round), leg_a).await.unwrap();
+            let got = timeout(Duration::from_secs(1), async {
+                loop {
+                    let (n, _) = phone_b.recv_from(&mut buf).await.unwrap();
+                    let n = b_in.unprotect_in_place(&mut buf[..n]).expect("must authenticate");
+                    if buf[8..12] == [9, 9, 9, 9] {
+                        break buf[..n].to_vec();
+                    }
+                }
+            })
+            .await
+            .expect("relayed packet");
+            assert_eq!(got, packet(60000 + round));
+            bridge.set_hold(HoldState::Held(Leg::A));
+            tokio::time::sleep(Duration::from_millis(70)).await;
+            bridge.set_hold(HoldState::Active);
+        }
     }
 }

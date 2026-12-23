@@ -12,6 +12,10 @@ use commos_core::common::Uuid;
 use commos_core::entities::call::{Call, CallState, Direction};
 use commos_core::event::{Correlation, Envelope, EventPayload};
 use commos_core::events::call_answered::CallAnswered;
+use commos_core::events::call_busy::CallBusy;
+use commos_core::events::call_failed::CallFailed;
+use commos_core::events::call_no_answer::CallNoAnswer;
+use commos_core::events::call_rejected::CallRejected;
 use commos_core::events::call_ended::CallEnded;
 use commos_core::events::call_held::CallHeld;
 use commos_core::events::call_resumed::CallResumed;
@@ -46,6 +50,19 @@ pub enum RoutingError {
     PolicyDenied(String),
     #[error(transparent)]
     Store(#[from] StoreError),
+}
+
+/// How a call that a phone took part in came to an end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// It was connected, or the caller gave up while it rang.
+    Ended(&'static str),
+    Busy,
+    NoAnswer,
+    /// Refused: by policy, or by whoever was called.
+    Rejected(&'static str),
+    /// It could not be connected.
+    Failed(&'static str),
 }
 
 /// The Routing service. Stateless between requests — all state lives in the [`Store`]
@@ -228,17 +245,18 @@ impl Routing {
         Ok(call)
     }
 
-    /// Create an **inbound** Call from a SIP INVITE and emit `CallStarted`. Unlike
+    /// Create the Call for a SIP INVITE and emit `CallStarted`. Unlike
     /// [`Self::originate`], this does NOT dispatch to the loopback media plane — the SIP/RTP
     /// plane *is* the media here, and it reports ring/answer as media facts
     /// ([`Self::apply_fact`]) itself. Returns the created Call (state `INITIATED`).
-    pub async fn create_inbound_call(
+    pub async fn create_call(
         &self,
         tenant: Uuid,
+        direction: Direction,
         from_ref: impl Into<String>,
         to_ref: impl Into<String>,
     ) -> Result<Call, RoutingError> {
-        let call = Call::originate(tenant, Direction::Inbound, from_ref, to_ref);
+        let call = Call::originate(tenant, direction, from_ref, to_ref);
         let ctx = Correlation {
             tenant_id: tenant,
             correlation_id: call.correlation_id,
@@ -297,24 +315,71 @@ impl Routing {
         }
     }
 
-    /// Resolve a dialled `number` to its route's `destination_ref` via the Extension→Route
-    /// mapping (Volume 3: an Extension maps a short number onto a routing target). Returns
-    /// `None` when no extension carries that number or its route is missing.
-    ///
-    /// The fleet of extensions is small configuration, so a paged scan is fine here (there is
-    /// no per-number index in this reference store).
-    pub async fn resolve_extension(&self, tenant: Uuid, number: &str) -> Option<String> {
-        let mut cursor = None;
-        loop {
-            let page = self.store.list_extensions(tenant, 200, cursor).await.ok()?;
-            if let Some(ext) = page.items.iter().find(|e| e.number == number) {
-                let route = self.store.get_route(tenant, ext.route_id).await.ok()??;
-                return Some(route.destination_ref);
+    /// Whether policy lets a call already in progress dial `number` out through a trunk. Every
+    /// outside call passes through here, whether it was dialled, forwarded, transferred or chosen
+    /// from a menu — a forward is as good a way to run up a bill as a phone.
+    pub fn check_egress(&self, tenant: Uuid, number: &str) -> Result<(), String> {
+        let decision = policy::evaluate(
+            &PolicyRequest {
+                to_ref: number,
+                caller_has_identity: true,
+                caller_capabilities: &[],
+                // The call asking is itself counted.
+                active_calls: self.active_count(tenant).saturating_sub(1),
+            },
+            &self.policy,
+            &self.default_cc,
+        );
+        if decision.allowed() { Ok(()) } else { Err(decision.reason) }
+    }
+
+    /// Record how a call ended, unless it already has (the API may have ended it first).
+    pub async fn finish(&self, tenant: Uuid, call_id: Uuid, outcome: Outcome) -> Result<(), RoutingError> {
+        let (state, cause) = match outcome {
+            Outcome::Ended(cause) => {
+                return match self.end(tenant, call_id, Some(cause.into())).await {
+                    Ok(_) | Err(RoutingError::IllegalState(_)) => Ok(()),
+                    Err(e) => Err(e),
+                };
             }
-            match page.next_cursor {
-                Some(c) => cursor = Some(c),
-                None => return None,
+            Outcome::Busy => (CallState::Busy, "BUSY"),
+            Outcome::NoAnswer => (CallState::NoAnswer, "NO_ANSWER"),
+            Outcome::Rejected(c) => (CallState::Rejected, c),
+            Outcome::Failed(c) => (CallState::Failed, c),
+        };
+        let mut call = self.load(tenant, call_id).await?;
+        if call.transition(state).is_err() {
+            // Already over, or it was answered (by a menu, say) before this last leg failed.
+            return Box::pin(self.finish(tenant, call_id, Outcome::Ended(cause))).await;
+        }
+        call.hangup_cause = Some(cause.into());
+        match state {
+            CallState::Busy => self.commit_event(tenant, &call, true, CallBusy { call_id }).await?,
+            CallState::NoAnswer => {
+                self.commit_event(tenant, &call, true, CallNoAnswer { call_id }).await?
             }
+            CallState::Rejected => {
+                let ev = CallRejected { call_id, cause: Some(cause.into()) };
+                self.commit_event(tenant, &call, true, ev).await?
+            }
+            _ => self.commit_event(tenant, &call, true, CallFailed { call_id, cause: cause.into() }).await?,
+        }
+        self.active_dec(tenant);
+        Ok(())
+    }
+
+    /// Record that a phone put the call on hold or took it back off. (The API's own
+    /// [`Self::hold`] also commands the media plane; here the media has already changed.)
+    pub async fn held_by_phone(&self, tenant: Uuid, call_id: Uuid, held: bool) -> Result<(), RoutingError> {
+        let mut call = self.load(tenant, call_id).await?;
+        let state = if held { CallState::Held } else { CallState::Answered };
+        if call.state == state || call.transition(state).is_err() {
+            return Ok(());
+        }
+        if held {
+            self.commit_event(tenant, &call, true, CallHeld { call_id }).await
+        } else {
+            self.commit_event(tenant, &call, true, CallResumed { call_id }).await
         }
     }
 
@@ -390,9 +455,28 @@ impl Routing {
         call_id: Uuid,
         cause: Option<String>,
     ) -> Result<Call, RoutingError> {
+        let state = self.load(tenant, call_id).await?.state;
+        let call = if state == CallState::Initiated {
+            // Not ringing yet, so there is no call to end: it is called off.
+            self.finish(tenant, call_id, Outcome::Rejected("CANCELLED")).await?;
+            self.load(tenant, call_id).await?
+        } else {
+            self.end(tenant, call_id, cause).await?
+        };
+        self.media.dispatch(MediaCommand::Hangup { call_id });
+        Ok(call)
+    }
+
+    async fn end(
+        &self,
+        tenant: Uuid,
+        call_id: Uuid,
+        cause: Option<String>,
+    ) -> Result<Call, RoutingError> {
         let mut call = self.load(tenant, call_id).await?;
         call.transition(CallState::Ended)
             .map_err(|e| RoutingError::IllegalState(e.to_string()))?;
+        call.hangup_cause = cause.clone();
         let ended_at = call.ended_at.expect("ended_at set on transition to ENDED");
 
         // Assemble the CDR from the completed Call (organisation = tenant for now).
@@ -431,8 +515,6 @@ impl Routing {
             .await?;
         self.signal.wake();
         self.active_dec(tenant);
-
-        self.media.dispatch(MediaCommand::Hangup { call_id: call.base.id });
         Ok(call)
     }
 
@@ -447,6 +529,10 @@ impl Routing {
         from_ref: Option<String>,
     ) -> Result<Call, RoutingError> {
         let call = self.load(tenant, call_id).await?;
+        if call.state.is_terminal() {
+            return Err(RoutingError::IllegalState("the call is over".into()));
+        }
+        let call_by = from_ref.clone();
         self.commit_event(
             tenant,
             &call,
@@ -460,7 +546,7 @@ impl Routing {
         )
         .await?;
         self.media
-            .dispatch(MediaCommand::Transfer { call_id: call.base.id, to_ref });
+            .dispatch(MediaCommand::Transfer { call_id: call.base.id, to_ref, by: call_by });
         Ok(call)
     }
 }

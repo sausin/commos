@@ -55,6 +55,7 @@ pub async fn create_registration(
         body.contact,
         body.user_agent,
         expires_secs,
+        None,
     );
 
     Ok((StatusCode::CREATED, Json(registration)))
