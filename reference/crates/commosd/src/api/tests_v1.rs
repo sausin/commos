@@ -82,6 +82,7 @@ fn state() -> AppState {
             tenant,
         ),
         restart: Default::default(),
+        settings: crate::control::settings::Settings::over(&format!("data_dir: \"{data}\"\nhttps_listen: null"), &mut Vec::new()).unwrap().1,
         phone_encryption: false,
         sips_port: None,
         https_port: Some(8443),
@@ -422,4 +423,46 @@ async fn blocked_addresses_can_be_let_back_in() {
 
     // This one keeps nothing on disk.
     assert_eq!(admin.status(Method::POST, "/v1/backups", None).await, 409);
+}
+
+#[tokio::test]
+async fn settings_are_changed_by_whoever_runs_the_box() {
+    let st = state();
+    let admin = Client::admin(&st).await;
+    let all = admin.get("/v1/settings").await;
+    assert_eq!(all["settings"]["no_answer_rings"], json!({"value": 5, "otherwise": 5, "default": 5, "from": "default"}));
+    assert_eq!((&all["restart_needed"], &all["found"]["emergency"]["44"]), (&json!(false), &json!(["999", "112"])));
+
+    // Only looked at.
+    let change = json!({"set": {"no_answer_rings": 7, "admin_password": "much better"}});
+    assert_eq!(admin.status(Method::POST, "/v1/settings/check", Some(change)).await, 204);
+    assert_eq!(admin.get("/v1/settings").await["restart_needed"], false);
+    // All or nothing, and it says what is wrong.
+    let bad = json!({"set": {"no_answer_rings": 7, "on_decline": "shout"}});
+    let (status, said) = admin.send(Method::PATCH, "/v1/settings", Some(bad)).await;
+    assert_eq!(status, 400);
+    assert!(said["detail"].as_str().unwrap().starts_with("on_decline: "), "{said}");
+
+    let change = json!({"set": {"no_answer_rings": 7, "admin_password": "much better"}});
+    let (status, all) = admin.send(Method::PATCH, "/v1/settings", Some(change)).await;
+    assert_eq!((status, &all["settings"]["no_answer_rings"]["value"], &all["restart_needed"]), (StatusCode::OK, &json!(7), &json!(true)));
+    let log = admin.get("/v1/audit?limit=100").await;
+    let entry = log["items"].as_array().unwrap().iter().find(|d| d["action"] == "settings.change").unwrap();
+    assert_eq!(entry["target_name"], "admin_password, no_answer_rings");
+    assert!(!format!("{log}{all}").contains("much better"));
+
+    // With nobody on the phone it is at once.
+    let (_, r) = admin.send(Method::POST, "/v1/settings/apply", Some(json!({"when": "quiet"}))).await;
+    assert_eq!(r, json!({"restarting": true, "waiting": false}));
+    tokio::time::timeout(std::time::Duration::from_secs(5), st.restart.requested()).await.unwrap();
+
+    // An organisation on the box has no say, nor has a user without the capability.
+    let org = admin.post("/v1/organisations", json!({"name": "Acme", "slug": "acme"})).await;
+    let user = admin.post("/v1/users", json!({"display_name": "Ada"})).await;
+    let theirs = Client { token: format!("tenant:{}", id(&org)), ..admin.clone() };
+    let ada = Client::token(&st, Some(id(&user)));
+    for who in [theirs, ada] {
+        assert!([401, 403].contains(&who.status(Method::GET, "/v1/settings", None).await));
+        assert!([401, 403].contains(&who.status(Method::PATCH, "/v1/settings", Some(json!({"set": {}}))).await));
+    }
 }

@@ -110,7 +110,7 @@ impl Pbx {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = socket.local_addr().unwrap();
         let exchange = Exchange::new(door, server.clone());
-        tokio::spawn(exchange.clone().serve(socket));
+        tokio::spawn(exchange.clone().serve(Arc::new(socket)));
         tokio::spawn(exchange.clone().control_loop(commands_rx));
         Pbx { exchange, server, store, tenant, addr }
     }

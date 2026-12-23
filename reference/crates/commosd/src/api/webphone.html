@@ -61,6 +61,14 @@
   li button { display: flex; width: 100%; gap: 10px; background: none; border: 0; border-radius: 8px; padding: 9px 6px; font-weight: 500; text-align: left; }
   li .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   li .missed { color: var(--err); }
+  .small { font-size: 13px; margin: 2px 0 8px; }
+  .set { padding: 14px 0; border-top: 1px solid var(--border); margin: 0; }
+  .set label:not(.tick), .set b { margin: 0; font-size: 15px; display: block; }
+  .tick { display: flex; gap: 10px; align-items: flex-start; font-size: 15px; }
+  .tick input { width: 18px; height: 18px; margin: 2px 0 0; flex: none; }
+  .tick small { display: block; font-weight: 400; font-size: 13px; }
+  summary { cursor: pointer; font-weight: 600; font-size: 15px; }
+  select { font: inherit; font-size: 15px; color: var(--text); background: var(--panel-2); border: 1px solid var(--border); border-radius: 12px; padding: 10px; width: 100%; min-width: 0; }
   h2 { font-size: 14px; margin: 0 0 6px; }
 </style>
 </head>
@@ -68,7 +76,7 @@
 <main>
   <header>
     <span class="dot" id="dot"></span><b id="me">Phone</b><span class="muted" id="line" role="status"></span>
-    <button class="plain" id="out" hidden>Sign out</button>
+    <button class="plain" id="gear" aria-expanded="false" hidden>Settings</button><button class="plain" id="out" hidden>Sign out</button>
   </header>
   <div class="card notice" id="notice" role="alert" hidden></div>
 
@@ -95,6 +103,23 @@
     <div class="keys" id="keys"></div>
     <button class="go wide" id="callbutton">Call</button>
     <button class="wide" id="voicemail" style="margin-top:8px">Voicemail</button>
+  </section>
+
+  <section class="card" id="settings" hidden>
+    <h2 style="font-size:17px">Settings</h2>
+    <p class="muted small">They are kept in this browser. What is chosen suits most people.</p>
+    <div class="set"><label for="mic">Microphone</label><p class="muted small">What others hear you through. Choose your headset if the computer picks something else.</p><select id="mic"></select></div>
+    <div class="set" id="speakerbox"><label for="speaker">Speaker</label><p class="muted small">What you hear others through. A headset keeps them from hearing themselves.</p><select id="speaker"></select></div>
+    <div class="set"><label for="volume">Ringing</label><p class="muted small">How loud a call for you rings. Normal suits most rooms.</p>
+      <div class="pair" style="margin:0"><select id="volume"><option value="0">Silent</option><option value="0.4">Quiet</option><option value="1">Normal</option><option value="3">Loud</option></select><button type="button" id="tryring">Try it</button></div></div>
+    <div class="set" id="noticebox"><b>Show calls while you do something else</b><p class="muted small" id="noticestate"></p><button type="button" id="allow">Allow it</button></div>
+    <details class="set"><summary>More options</summary>
+      <div class="set" id="ringerbox"><label for="ringer">Ring through</label><p class="muted small">With a headset, let calls ring through the computer's speakers instead, so that you hear them when it is off your head.</p><select id="ringer"></select></div>
+      <label class="set tick"><input type="checkbox" id="clean"><span>Clean up my sound<small class="muted">Removes echo and background noise, and evens out how loud you are. Recommended. Turn it off only if your headset does this itself and you sound choppy.</small></span></label>
+      <label class="set tick"><input type="checkbox" id="intercom"><span>Let colleagues talk to me at once<small class="muted">Intercom calls (*80 and your number) are put through without ringing, with your microphone on. Turn it off and they ring like any other call.</small></span></label>
+      <button type="button" class="plain" id="defaults">Back to what is recommended</button>
+    </details>
+    <button class="wide" id="closesettings">Done</button>
   </section>
 
   <section class="card" id="recent" hidden><h2>Recent calls</h2><ul id="log"></ul></section>

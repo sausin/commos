@@ -86,6 +86,30 @@ pub enum SmtpError {
     BadReply(String),
 }
 
+/// A password that cannot be read turns logging in off, rather than keeping the phones from working.
+impl From<&crate::config::SmtpConfig> for SmtpTransport {
+    fn from(smtp: &crate::config::SmtpConfig) -> SmtpTransport {
+        let auth = match (&smtp.username, &smtp.password) {
+            (Some(user), Some(secret)) => match secret.resolve() {
+                Ok(password) => Some((user.clone(), password)),
+                Err(e) => {
+                    tracing::error!(error = %e, "smtp.password could not be resolved; SMTP AUTH disabled");
+                    None
+                }
+            },
+            _ => None,
+        };
+        SmtpTransport {
+            host: smtp.host.clone(),
+            port: smtp.port,
+            from: smtp.from.clone(),
+            helo: smtp.helo.clone(),
+            auth,
+            encryption: smtp.encryption,
+        }
+    }
+}
+
 /// Send `email` through the relay described by `transport`.
 ///
 /// Every step checks the reply code and fails fast on an unexpected one, so a

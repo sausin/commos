@@ -6,7 +6,6 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -98,7 +97,8 @@ pub struct Config {
     pub no_answer_rings: u32,
 
     /// IP address advertised to callers in SDP for RTP media. Default `127.0.0.1` (loopback
-    /// echo test); set to the server's LAN/public address for real phones.
+    /// echo test); set to the server's LAN/public address for real phones. If it is not set, the address
+    /// this computer uses towards the internet is taken when CommOS starts.
     #[serde(default = "default_media_ip")]
     pub media_ip: IpAddr,
 
@@ -118,7 +118,7 @@ pub struct Config {
 
     /// Timezone written into provisioned phone configs so handsets show the correct *local*
     /// time (NTP only supplies UTC). A POSIX TZ string, e.g. `PST8PDT`, `GMT-5`, `CET-1CEST`.
-    /// `None` (the default) emits no timezone directive — phones keep their own/UTC setting.
+    /// If it is not set, this computer's is used. `null` emits none — phones keep their own/UTC setting.
     /// On an isolated network this is usually the real fix for a wrong clock display.
     #[serde(default)]
     pub timezone: Option<String>,
@@ -172,9 +172,9 @@ pub struct Config {
     #[serde(default)]
     pub sip_tls_key: Option<SecretRef>,
 
-    /// Address to serve the API and dashboard on over HTTPS, besides `listen`. `null` (the default)
-    /// disables it. Uses the same certificate as `sips_listen`. Browsers only allow a page to use the
-    /// microphone if it came over HTTPS.
+    /// Address to serve the API and dashboard on over HTTPS, besides `listen`. `null` disables it. Uses
+    /// the same certificate as `sips_listen`. Browsers only allow a page to use the microphone if it
+    /// came over HTTPS, so if it is not set, port 8443 is used if it is free.
     #[serde(default)]
     pub https_listen: Option<SocketAddr>,
 
@@ -628,21 +628,8 @@ pub enum ConfigError {
 }
 
 impl Config {
-    /// Load and validate `pbx.yaml`. A missing file yields defaults (single-binary,
-    /// zero-dependency boot), which keeps the primary artifact runnable out of the box.
-    pub fn load(path: &Path) -> Result<Config, ConfigError> {
-        if !path.exists() {
-            tracing::warn!(path = %path.display(), "no pbx.yaml found; booting with defaults");
-            return Ok(Config::default());
-        }
-        let raw = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
-            path: path.display().to_string(),
-            source,
-        })?;
-        Self::from_yaml(&raw)
-    }
-
-    /// Parse + validate from a YAML string (also the unit-test entry point).
+    /// Parse and validate `pbx.yaml`. [`crate::control::settings`] reads it, and puts on top of it what
+    /// was chosen in the dashboard.
     pub fn from_yaml(raw: &str) -> Result<Config, ConfigError> {
         reject_inline_secrets(raw)?;
         let cfg: Config =

@@ -202,11 +202,17 @@ header and the SDES SRTP keys. `https_listen` does the same for the API and dash
 over TLS (and TCP) when their address says `;transport=tls`; webhooks may be `https://`, and email is
 encrypted. All of this is in the `tls` feature, on by default.
 
+**Settings** can be changed in the dashboard (`GET|PATCH /v1/settings`, `POST /v1/settings/{check,apply}`). They
+are kept in `{data_dir}/settings.yaml` and win over `pbx.yaml`, which is never written to; delete that file to
+go by `pbx.yaml` alone. They come into force after a restart, at once or when nobody is on the phone, and
+phones on UDP stay registered across it. Where the data and the dashboard itself are is only in `pbx.yaml`.
+If a lost dashboard password was set there, remove the `admin_password` line from `settings.yaml`.
+
 **Browsers** can call and be called too. `/phone` is a softphone in a page; it, or any other SIP client in
 a browser, speaks SIP over a WebSocket at `/sip` (RFC 7118) and always signs in with its extension's
 password. Its audio is encrypted with keys agreed on by DTLS-SRTP, and is ICE-lite: the browser has to be
 able to reach `media_ip` (or `external_ip`) on UDP, as phones do. An extension's browser and desk phone ring
-together. Browsers allow the microphone only over HTTPS, so set `https_listen`.
+together. Browsers allow the microphone only over HTTPS, which is served on port 8443 unless `https_listen` says otherwise.
 
 All `/v1` routes are bearer-authenticated and tenant-scoped. Auth verifies **HS256 JWTs** when a
 `jwt_secret` is configured (tenant from the `tenant_id` claim); with none configured it accepts the

@@ -30,6 +30,10 @@ pub fn routes() -> Router<AppState> {
         .route("/certificates/:id", get(documents::read::<Certificate>))
         .route("/certificates/:id/renew", post(renew))
         .route("/certificates/:id/revoke", post(revoke))
+        .route("/settings", get(settings).patch(choose))
+        .route("/settings/check", post(check))
+        .route("/settings/apply", post(apply))
+        .route("/settings/test-email", post(test_email))
         .route("/backups", get(backups).post(back_up).put(upload).layer(axum::extract::DefaultBodyLimit::disable()))
         .route("/backups/:name", delete(delete_backup))
         .route("/backups/:name/content", get(download))
@@ -226,6 +230,130 @@ async fn restore(
         restart.request();
     });
     Ok((StatusCode::ACCEPTED, Json(json!({ "restarting": true }))))
+}
+
+// --- settings ------------------------------------------------------------------------------------
+
+async fn settings(State(st): State<AppState>, a: AdminContext) -> Result<Json<Value>, Problem> {
+    a.owns_the_box()?;
+    Ok(Json(about_settings(&st)))
+}
+
+fn about_settings(st: &AppState) -> Value {
+    let mut all = st.settings.describe();
+    let emergency = (1..1000).map(|c| c.to_string()).map(|c| (c.clone(), crate::control::policy::national_emergency_numbers(&c)));
+    all["found"] = json!({
+        "interfaces": crate::control::onboarding::list_interfaces(),
+        "emergency": emergency.filter(|(_, n)| *n != ["112"]).collect::<std::collections::BTreeMap<_, _>>(),
+        "encryption": cfg!(feature = "tls"),
+        "calls": st.exchange.as_ref().is_some_and(|x| x.is_busy()),
+    });
+    all
+}
+
+#[derive(Deserialize)]
+struct Choice {
+    #[serde(default)]
+    set: std::collections::BTreeMap<String, Value>,
+    /// Go by `pbx.yaml`, or the default, again.
+    #[serde(default)]
+    forget: Vec<String>,
+}
+
+/// Only say whether these choices would do.
+async fn check(State(st): State<AppState>, a: AdminContext, Json(c): Json<Choice>) -> Result<StatusCode, Problem> {
+    a.owns_the_box()?;
+    st.settings.look_ahead(&c.set, &c.forget).map_err(Problem::bad_request)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn choose(State(st): State<AppState>, a: AdminContext, Json(c): Json<Choice>) -> Result<Json<Value>, Problem> {
+    a.owns_the_box()?;
+    let mut keys: Vec<&str> = c.set.keys().chain(&c.forget).map(String::as_str).collect();
+    keys.sort_unstable();
+    let keys = keys.join(", ");
+    st.settings.choose(&c.set, &c.forget).map_err(Problem::bad_request)?;
+    let mut all = about_settings(&st);
+    all["name"] = json!(keys); // for the activity log
+    Ok(Json(all))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum When {
+    Now,
+    /// As soon as nobody is on the phone.
+    Quiet,
+    /// Not after all.
+    Later,
+}
+
+#[derive(Deserialize)]
+struct Apply {
+    when: When,
+}
+
+/// Start again with the settings as they are now.
+async fn apply(State(st): State<AppState>, a: AdminContext, Json(w): Json<Apply>) -> Result<(StatusCode, Json<Value>), Problem> {
+    a.owns_the_box()?;
+    let was_waiting = st.settings.is_waiting();
+    st.settings.wait_for_quiet(matches!(w.when, When::Quiet));
+    let says = |what: Value| Ok((StatusCode::ACCEPTED, Json(what)));
+    match w.when {
+        When::Later => return says(json!({ "restarting": false })),
+        When::Quiet if was_waiting => return says(json!({ "restarting": false, "waiting": true })),
+        _ => {}
+    }
+    let busy = move |st: &AppState| st.exchange.as_ref().is_some_and(|x| x.is_busy());
+    let wait = matches!(w.when, When::Quiet) && busy(&st);
+    tokio::spawn(async move {
+        // Once this has been answered, and put in the activity log.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        while matches!(w.when, When::Quiet) && busy(&st) {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            if !st.settings.is_waiting() {
+                return;
+            }
+        }
+        st.restart.request();
+    });
+    says(json!({ "restarting": !wait, "waiting": wait }))
+}
+
+#[derive(Deserialize)]
+struct TestEmail {
+    to: String,
+    #[serde(flatten)]
+    with: Choice,
+}
+
+/// Send an email with the settings as they would be with these choices, without keeping them.
+async fn test_email(State(st): State<AppState>, a: AdminContext, Json(t): Json<TestEmail>) -> Result<Json<Value>, Problem> {
+    use crate::control::smtp;
+    a.owns_the_box()?;
+    let cfg = st.settings.look_ahead(&t.with.set, &t.with.forget).map_err(Problem::bad_request)?;
+    let smtp = cfg.smtp.as_ref().ok_or_else(|| Problem::bad_request("no email server is set"))?;
+    let new_password = t.with.set.get("smtp.password").and_then(Value::as_str);
+    let mut relay = smtp::SmtpTransport::from(&crate::config::SmtpConfig {
+        password: smtp.password.clone().filter(|_| new_password.is_none()),
+        ..smtp.clone()
+    });
+    if let (Some(user), Some(password)) = (&smtp.username, new_password) {
+        relay.auth = Some((user.clone(), password.to_string()));
+    }
+    let to = crate::control::voicemail_email::VoicemailEmailer::parse_recipients(&t.to);
+    let email = smtp::Email {
+        to,
+        subject: "Your phone system can send email".into(),
+        text_body: "This is a test. New voicemail and alerts will arrive the same way.".into(),
+        attachment: None,
+    };
+    let sent = tokio::time::timeout(std::time::Duration::from_secs(20), smtp::send(&relay, &email)).await;
+    match sent {
+        Ok(Ok(())) => Ok(Json(json!({ "sent": true }))),
+        Ok(Err(e)) => Err(Problem::bad_request(e.to_string())),
+        Err(_) => Err(Problem::bad_request("the email server did not answer in time")),
+    }
 }
 
 // --- who is kept out -----------------------------------------------------------------------------

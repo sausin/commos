@@ -49,6 +49,8 @@ All runtime state hangs off **`data_dir`** (default `.`; the installer sets it, 
   when set and mounted); `{data_dir}/node_id` names `<node>`
 - `{data_dir}/secrets/jwt.key`, `pin.key` — auto-generated secrets; `secrets/certificates/` — CommOS's own
   authority and certificate
+- `{data_dir}/settings.yaml` — what was chosen in the dashboard, on top of `pbx.yaml` (passwords:
+  `secrets/chosen-*`); `phones.json` — who was registered at the last clean stop
 - `{data_dir}/backups` — backups (`Config::backup_dir`); `restore/` holds one that is put in place at the
   next start, `before-restore/` what it replaced
 - `{data_dir}/sounds/en/*.ulaw` — audio prompts (`Config::sounds_dir`; voicemail greeting +
@@ -88,9 +90,12 @@ Config file itself is found via `default_config_path()` in `main.rs` (`$COMMOS_C
   change), `control/dest.rs` (`extension:`, `ringgroup:`, `callflow:`… references), `control/flow.rs` (runs
   call flows), `control/ringplan.rs` (pure `DialPlan` builder), `control/rules.rs` (who may call whom),
   `control/housekeeping.rs` (hourly rounds), `control/backup.rs` (backup, restore in `main.rs` at start).
+- **Settings** — `control/settings.rs` puts dashboard choices over `pbx.yaml` at start (never rewriting it, and
+  ignoring them rather than failing to boot). A new option needs a line in its `KNOWN` and an entry, with
+  explanation and recommendation, in `STEPS` of `api/settings.js`. Both come into force by a restart.
 - **API** — `api/guard.rs` holds the table of capabilities each route needs, and audits changes. Simple
   entities are declared with `documents!` (`commos-core/src/entities/document.rs`) and served by
-  `api/documents.rs`; their events with `events!`. `api/dashboard.{html,js}` is the dashboard and
+  `api/documents.rs`; their events with `events!`. `api/dashboard.{html,js}` + `settings.js` is the dashboard and
   `api/webphone.{html,js}` the browser phone: self-contained, no build step.
 - **Voicemail-to-email** — `control/smtp.rs` (hand-rolled pure-Rust SMTP submission client, like
   `webhook_delivery.rs`) + `control/voicemail_email.rs` (a `VoicemailReceived` bus subscriber that

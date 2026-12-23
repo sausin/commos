@@ -101,6 +101,8 @@ list:
   lifecycle (`INITIATED → RINGING → ANSWERED → …`); hold / resume / transfer / hangup; a two-leg
   RTP bridge between registered phones (symmetric-RTP latching); SDP **codec negotiation**
   (transparent pass-through of any codec for bridged/trunked calls; PCMU/PCMA for prompts).
+- **Settings in the dashboard** — “Choose for me” asks what kind of place it is and fills in the rest;
+  “Every option” goes through all of them step by step, each with what it does, what is recommended and why.
 - **Calling from a web browser** — `/phone` is a softphone in a page, with hold, transfer, keypad and
   voicemail. The dashboard has a link for each extension that signs its user in. It needs `https_listen`.
 - **PSTN / SIP trunking** — outbound calls to a carrier gateway (with digest auth) and inbound

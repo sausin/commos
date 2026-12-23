@@ -34,6 +34,7 @@ pub mod webhooks;
 pub mod flow; // call flows as they run: opening hours, announcements, branches
 pub mod rules; // who may call whom, as written by an administrator
 pub mod parking; // parked calls
+pub mod settings; // what was chosen in the dashboard, on top of pbx.yaml
 pub mod audit; // who changed what
 pub mod automations; // whenever this happens, do that
 pub mod cache; // what an administrator has set up, in memory

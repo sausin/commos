@@ -65,7 +65,8 @@ fn main() {
         Err(code) => std::process::exit(code),
     };
 
-    let cfg = match Config::load(&config_path) {
+    let load = || control::settings::Settings::load(&config_path);
+    let (mut cfg, mut settings, mut said) = match load() {
         Ok(c) => c,
         Err(e) => {
             // Logging may not be up yet; write plainly to stderr.
@@ -107,12 +108,21 @@ fn main() {
     let data_dir = PathBuf::from(&cfg.data_dir);
     match control::backup::finish_restore(&data_dir, Path::new(&cfg.sqlite_path())) {
         Ok(false) => {}
-        Ok(true) => tracing::warn!("backup restored; what it replaced is in {}/before-restore", data_dir.display()),
+        Ok(true) => {
+            tracing::warn!("backup restored; what it replaced is in {}/before-restore", data_dir.display());
+            // What was chosen in the dashboard then has come with it.
+            if let Ok(again) = load() {
+                (cfg, settings, said) = again;
+            }
+        }
         Err(e) => tracing::error!("cannot put the restored backup in place: {e}"),
+    }
+    for s in said {
+        tracing::warn!("{s}");
     }
 
     let restart = state::Restart::default();
-    let code = runtime.block_on(run(cfg, config_path, restart.clone()));
+    let code = runtime.block_on(run(cfg, settings, config_path, restart.clone()));
     drop(runtime);
     if restart.is_requested() && code == exit::OK {
         start_again();
@@ -218,7 +228,7 @@ fn start_again() {
     std::process::exit(exit::UNAVAILABLE);
 }
 
-async fn run(cfg: Config, config_path: PathBuf, restart: state::Restart) -> i32 {
+async fn run(cfg: Config, chosen: control::settings::Settings, config_path: PathBuf, restart: state::Restart) -> i32 {
     // --- wire the subsystems ---------------------------------------------------------
     let recent = RecentEvents::new();
     let bus = EventBus::new(recent.clone());
@@ -429,7 +439,7 @@ async fn run(cfg: Config, config_path: PathBuf, restart: state::Restart) -> i32 
         store.clone(),
         default_tenant,
     );
-    let mailer = cfg.smtp.as_ref().map(|smtp| Arc::new(mail_transport(smtp)));
+    let mailer = cfg.smtp.as_ref().map(|smtp| Arc::new(control::smtp::SmtpTransport::from(smtp)));
     let automations = control::automations::Automations::new(store.clone(), routing.clone(), mailer.clone());
 
     // SIP signalling ingress (Volume 7): phones and carriers, of every organisation on this box.
@@ -552,8 +562,9 @@ async fn run(cfg: Config, config_path: PathBuf, restart: state::Restart) -> i32 
                 );
             }
             let udp = server.clone();
+            let known = phones_file(&cfg);
             tokio::spawn(async move {
-                if let Err(e) = udp.run(sip_addr).await {
+                if let Err(e) = udp.run(sip_addr, &known).await {
                     tracing::error!("SIP ingress stopped: {e}");
                 }
             });
@@ -628,6 +639,7 @@ async fn run(cfg: Config, config_path: PathBuf, restart: state::Restart) -> i32 
         certificates: certificates.clone(),
         backups: backups.clone(),
         restart: restart.clone(),
+        settings: chosen,
         phone_encryption: cfg.phone_encryption && cfg.sips_listen.is_some() && cfg!(feature = "tls"),
         sips_port: cfg.sips_listen.map(|a| a.port()),
         https_port: cfg.https_listen.filter(|_| cfg!(feature = "tls")).map(|a| a.port()),
@@ -782,10 +794,20 @@ async fn run(cfg: Config, config_path: PathBuf, restart: state::Restart) -> i32 
         _ = enough => {}
     }
 
+    // Phones do not sign in again just because we were away.
+    if let Err(e) = app_state.registrations.save(&phones_file(&cfg)) {
+        tracing::warn!("cannot note which phones are connected; they are back once they sign in again: {e}");
+    }
+
     // Let the relay finish its final drain.
     let _ = relay_handle.await;
     tracing::info!("commosd stopped cleanly");
     exit::OK
+}
+
+/// Which phones were connected when we stopped, for when we start again.
+fn phones_file(cfg: &Config) -> PathBuf {
+    PathBuf::from(format!("{}/phones.json", cfg.data_dir.trim_end_matches('/')))
 }
 
 /// This box's certificates: the operator's own if they named one.
@@ -811,29 +833,6 @@ fn certificates(
         names.push(host);
     }
     control::certificates::Certificates::new(&cfg.data_dir, owner, names, files, store, routing)
-}
-
-/// How to send email. A password that cannot be read turns logging in off rather than keeping the
-/// phones from working.
-fn mail_transport(smtp: &config::SmtpConfig) -> control::smtp::SmtpTransport {
-    let auth = match (&smtp.username, &smtp.password) {
-        (Some(user), Some(secret)) => match secret.resolve() {
-            Ok(password) => Some((user.clone(), password)),
-            Err(e) => {
-                tracing::error!(error = %e, "smtp.password could not be resolved; SMTP AUTH disabled");
-                None
-            }
-        },
-        _ => None,
-    };
-    control::smtp::SmtpTransport {
-        host: smtp.host.clone(),
-        port: smtp.port,
-        from: smtp.from.clone(),
-        helo: smtp.helo.clone(),
-        auth,
-        encryption: smtp.encryption,
-    }
 }
 
 /// Where each secret in the configuration is kept.

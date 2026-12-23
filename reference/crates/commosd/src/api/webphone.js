@@ -193,8 +193,60 @@ function received(m) {
   }
 }
 
+// --- settings, of this browser ---
+const RECOMMENDED = { mic: "", speaker: "", ringer: "", volume: 1, clean: true, intercom: true };
+let prefs = { ...RECOMMENDED, ...saved.get("prefs", {}) };
+/** Open the chosen microphone or, if it has been unplugged, whichever there is. */
+async function listen() {
+  const how = { echoCancellation: prefs.clean, noiseSuppression: prefs.clean, autoGainControl: prefs.clean };
+  const open = (more) => navigator.mediaDevices.getUserMedia({ audio: { ...how, ...more } });
+  if (!prefs.mic) return open();
+  try { return await open({ deviceId: { exact: prefs.mic } }); }
+  catch (e) { if (!["OverconstrainedError", "NotFoundError"].includes(e.name)) throw e; }
+  return open();
+}
+/** Play through the chosen speaker, or the computer's if that is gone. */
+const through = (player, id) => player?.setSinkId?.(id).catch(() => player.setSinkId("").catch(() => {}));
+
+async function openSettings() {
+  settingsOpen = true;
+  paint();
+  let all = [];
+  if (microphone()) {
+    all = await navigator.mediaDevices.enumerateDevices().catch(() => []);
+    // Devices have no names until the microphone has been allowed.
+    if (all.some((d) => d.kind === "audioinput" && !d.label)) {
+      const s = await navigator.mediaDevices.getUserMedia({ audio: true }).catch(() => null);
+      s?.getTracks().forEach((t) => t.stop());
+      all = await navigator.mediaDevices.enumerateDevices().catch(() => all);
+    }
+  }
+  for (const [id, kind] of [["mic", "audioinput"], ["speaker", "audiooutput"], ["ringer", "audiooutput"]]) {
+    const those = all.filter((d) => d.kind === kind && d.deviceId && !["default", "communications"].includes(d.deviceId));
+    $(id).replaceChildren(new Option("Automatic (recommended)", ""), ...those.map((d, i) => new Option(d.label || `Number ${i + 1}`, d.deviceId)));
+    if (prefs[id] && !those.some((d) => d.deviceId === prefs[id])) $(id).append(new Option("Not connected at the moment", prefs[id]));
+  }
+  showPrefs();
+}
+function showPrefs() {
+  for (const id of ["mic", "speaker", "ringer", "volume"]) $(id).value = prefs[id];
+  for (const id of ["clean", "intercom"]) $(id).checked = prefs[id];
+  show("speakerbox", !!HTMLMediaElement.prototype.setSinkId);
+  show("ringerbox", !!window.AudioContext?.prototype.setSinkId);
+  const may = window.Notification?.permission;
+  show("noticebox", !!may);
+  show("allow", may === "default");
+  $("noticestate").textContent = { granted: "It is on: when this page is not in front, a message on your screen tells you who is calling.",
+    denied: "It was refused. To change that, click the icon to the left of this page's address and allow notifications." }[may]
+    ?? "A message on your screen tells you who is calling when this page is not in front. Recommended: otherwise you only hear it ring.";
+}
+function prefer(id, value) {
+  prefs = { ...prefs, [id]: value };
+  saved.set("prefs", prefs);
+}
+
 // --- one call ---
-let call = null, clearing = 0;
+let call = null, clearing = 0, settingsOpen = false;
 const NO_MICROPHONE = "The browser only allows calls on a secure page. Open this page with https:// at the beginning, or ask your administrator to turn HTTPS on.";
 const microphone = () => !!navigator.mediaDevices?.getUserMedia;
 
@@ -202,13 +254,14 @@ const microphone = () => !!navigator.mediaDevices?.getUserMedia;
 async function wire(c) {
   if (!microphone()) throw new Error(NO_MICROPHONE);
   try {
-    c.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+    c.stream = await listen();
   } catch (e) {
     throw new Error(e.name === "NotFoundError" ? "There is no microphone on this computer." : "Allow this page to use the microphone, then try again.");
   }
   // They have gone in the meantime.
   if (c.over) return close(c);
   c.pc = new RTCPeerConnection({ bundlePolicy: "max-bundle" });
+  through($("audio"), prefs.speaker);
   c.pc.ontrack = (e) => { $("audio").srcObject = e.streams[0] ?? new MediaStream([e.track]); };
   c.pc.onconnectionstatechange = () => {
     if (c === call && c.pc.connectionState === "failed") complain("No audio is getting through between this browser and the phone system.");
@@ -302,7 +355,7 @@ function ringing(m) {
   respond(m, 180, "Ringing", [], null, tag);
   complain("");
   paint();
-  if (/answer-after=0/i.test(m.get("Call-Info"))) return answer();
+  if (prefs.intercom && /answer-after=0/i.test(m.get("Call-Info"))) return answer();
   ring("in");
   if (document.hidden && window.Notification?.permission === "granted") {
     const n = call.notice = new Notification("Call from " + (call.name || call.number), { tag: "call", requireInteraction: true });
@@ -447,6 +500,8 @@ function ring(kind) {
   sounds.resume().catch(() => {});
   const gain = sounds.createGain();
   gain.connect(sounds.destination);
+  gain.gain.value = kind === "in" ? prefs.volume : 1;
+  through(sounds, kind === "in" ? prefs.ringer : prefs.speaker);
   const [tones, on, every] = kind === "in" ? [[660, 880], 1, 3] : [[400, 450], 2, 5];
   const once = () => tones.forEach((f) => tone(f, on, gain, 0.08));
   noise = { kind, gain, timer: setInterval(once, every * 1000) };
@@ -463,6 +518,7 @@ function tone(frequency, seconds, to, volume) {
 }
 function beep(key) {
   sounds ??= new AudioContext();
+  through(sounds, prefs.speaker);
   const i = "123456789*0#".indexOf(key);
   [[697, 770, 852, 941][Math.floor(i / 3)], [1209, 1336, 1477][i % 3]].forEach((f) => tone(f, 0.12, sounds.destination, 0.05));
 }
@@ -475,10 +531,13 @@ function paint() {
   $("me").textContent = account ? account.name || account.number : "Phone";
   document.title = c ? `${c.state === "incoming" ? "Call from" : "On a call with"} ${c.name || c.number}` : "Phone";
   show("call", !!c);
-  show("dial", !!account && (!c || $("keypad").getAttribute("aria-expanded") === "true"));
+  show("gear", !!account && !c);
+  show("settings", !!account && !c && settingsOpen);
+  $("gear").setAttribute("aria-expanded", settingsOpen);
+  show("dial", !!account && !(settingsOpen && !c) && (!c || $("keypad").getAttribute("aria-expanded") === "true"));
   show("callbutton", !c);
   show("voicemail", !c);
-  show("recent", !!account && !c && calls.length > 0);
+  show("recent", !!account && !c && !settingsOpen && calls.length > 0);
   if (!c) return;
   $("who").textContent = c.name || c.number || "Unknown caller";
   $("whonumber").textContent = c.name ? c.number : "";
@@ -527,6 +586,7 @@ function signIn(a) {
 function signOut() {
   if (registered) register(0);
   account = null;
+  settingsOpen = false;
   registered = false;
   calls = [];
   saved.set("account", null);
@@ -565,6 +625,15 @@ $("keypad").onclick = () => { $("keypad").setAttribute("aria-expanded", $("keypa
 $("transfer").onclick = () => { show("to", $("to").hidden); $("tonumber").value = ""; $("tonumber").focus(); };
 $("to").onsubmit = (e) => { e.preventDefault(); transfer($("tonumber").value); };
 $("out").onclick = signOut;
+const closeSettings = () => { settingsOpen = false; ring(); paint(); };
+$("gear").onclick = () => settingsOpen ? closeSettings() : openSettings();
+$("closesettings").onclick = closeSettings;
+for (const id of ["mic", "speaker", "ringer"]) $(id).onchange = () => prefer(id, $(id).value);
+$("volume").onchange = () => prefer("volume", Number($("volume").value));
+for (const id of ["clean", "intercom"]) $(id).onchange = () => prefer(id, $(id).checked);
+$("tryring").onclick = () => { ring(); ring("in"); setTimeout(() => { if (!call) ring(); }, 1500); };
+$("allow").onclick = async () => { await Notification.requestPermission(); showPrefs(); };
+$("defaults").onclick = () => { prefs = { ...RECOMMENDED }; saved.set("prefs", prefs); showPrefs(); };
 $("number").addEventListener("keydown", (e) => {
   // During a call the keys are heard at the other end.
   if (call && /^[0-9*#]$/.test(e.key)) { e.preventDefault(); press(e.key); }

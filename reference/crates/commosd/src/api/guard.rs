@@ -56,14 +56,15 @@ fn capability(method: &Method, path: &[&str]) -> Option<&'static str> {
         ("secrets", _) => "secrets.manage",
         ("certificates", _) => "certs.manage",
         // The box's own affairs, which no organisation on it can be given a say in.
-        ("backups" | "blocked-addresses" | "system", _) => "system.manage",
+        ("backups" | "blocked-addresses" | "settings" | "system", _) => "system.manage",
         _ => return None,
     })
 }
 
 /// Things that happen all the time, or have a record of their own.
 fn is_routine(path: &[&str]) -> bool {
-    matches!(
+    // Changes nothing.
+    path == ["settings", "check"] || matches!(
         path.first(),
         Some(&("messages" | "presence" | "agents" | "registrations" | "channels" | "threads" | "voicemails" | "identities"))
     )

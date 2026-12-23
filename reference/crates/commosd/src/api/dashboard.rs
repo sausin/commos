@@ -2,7 +2,8 @@
 //!
 //! One self-contained page (no external scripts, fonts or images, so it works with no internet)
 //! that uses the same `/v1` API as everybody else. The page, `dashboard.html`, is markup and
-//! style; `dashboard.js` is a small set of helpers followed by one section per tab.
+//! style; `dashboard.js` is a small set of helpers followed by one section per tab, of which Settings has a
+//! file of its own, `settings.js`.
 //!
 //! Whoever can load the page has already given the admin password (or is on the local network of
 //! a system that has none), so it comes with a session of its own and never asks for a token.
@@ -31,6 +32,6 @@ fn page() -> &'static str {
     static PAGE: OnceLock<String> = OnceLock::new();
     PAGE.get_or_init(|| {
         let html = include_str!("dashboard.html").replacen("__OWNER__", ADMIN_DEV_TENANT, 1);
-        html.replacen("__JS__", include_str!("dashboard.js"), 1)
+        html.replacen("__JS__", include_str!("dashboard.js"), 1).replacen("__SETTINGS__", include_str!("settings.js"), 1)
     })
 }

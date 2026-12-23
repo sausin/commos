@@ -174,6 +174,48 @@
   .kv { display: grid; grid-template-columns: auto 1fr; gap: 8px 16px; font-size: 14px; }
   .kv span { color: var(--muted); } .kv code { font-family: var(--mono); user-select: all; overflow-wrap: anywhere; }
 
+  .wizard { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 18px; align-items: start; }
+  .steps { list-style: none; margin: 0; padding: 0; counter-reset: step; }
+  .steps button { width: 100%; text-align: left; background: none; border-color: transparent; color: var(--muted); padding: 8px 10px; white-space: normal; }
+  .steps button::before { counter-increment: step; content: counter(step) ". "; }
+  .steps .done button { color: var(--text); }
+  .steps .on button { color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
+  .page { padding: 20px 22px; }
+  .page h2 { font-size: 20px; margin: 2px 0 0; outline: none; }
+  .page .answers { margin-top: 14px; }
+  .option { padding: 18px 0; border-top: 1px solid var(--border); max-width: 68ch; }
+  .page .hint + .option, .page h2 + .option { border-top: 0; }
+  .option > label { font-weight: 600; font-size: 15px; }
+  .option p { margin: 2px 0 10px; font-size: 14px; }
+  .option .answers { margin: 0; }
+  .option.wrong { box-shadow: -12px 0 0 var(--panel), -15px 0 0 var(--err); }
+  .why { color: var(--muted); font-size: 13px; margin-top: 8px; }
+  .why b { color: var(--text); }
+  button.link { background: none; border: 0; padding: 0; margin-left: 5px; color: var(--accent); font-size: inherit; text-decoration: underline; white-space: normal; }
+  .answers { display: flex; flex-wrap: wrap; gap: 8px; }
+  .answers label { display: flex; gap: 9px; align-items: flex-start; flex: 1 1 100%; border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px; cursor: pointer; font-size: 14px; background: var(--panel-2); }
+  .answers label:not(:has(small)) { flex: 0 1 auto; min-width: 100px; }
+  .answers label.on { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, var(--panel-2)); }
+  .answers input { width: 16px; height: 16px; margin: 2px 0 0; flex: none; accent-color: var(--accent); }
+  .answers em { font-style: normal; font-size: 12px; font-weight: 600; color: var(--ok); margin-left: 8px; }
+  .answers small { display: block; color: var(--muted); font-size: 13px; margin-top: 1px; }
+  .short { display: flex; gap: 10px 14px; align-items: center; flex-wrap: wrap; font-size: 14px; }
+  .short > input { width: 110px; }
+  .answers + .short, .answers + input { margin-top: 10px; }
+  .short.wide > input { flex: 1 1 220px; }
+  .mailbox { display: grid; grid-template-columns: minmax(90px, 1fr) 2fr; gap: 10px; align-items: center; padding: 4px 0; font-size: 14px; }
+  .changes { margin-top: 14px; border: 1px solid var(--border); border-radius: 9px; }
+  .changes:empty { display: none; }
+  .way { padding: 18px; } .way h2 { font-size: 17px; } .way .hint { margin: 4px 0 14px; } .way button { font-size: 14px; padding: 9px 18px; }
+  .notice.row { align-items: center; }
+  .notice.row .s { white-space: normal; }
+  @media (max-width: 760px) {
+    .wizard { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+    .steps { display: flex; overflow-x: auto; gap: 4px; } .steps button { white-space: nowrap; }
+    .page { padding: 16px; }
+    .short > input { width: 96px; }
+  }
+
   .toast {
     position: fixed; left: 50%; bottom: 22px; transform: translate(-50%, 20px); background: var(--text); color: var(--bg);
     font-size: 14px; font-weight: 600; padding: 11px 18px; border-radius: 10px; opacity: 0; pointer-events: none;

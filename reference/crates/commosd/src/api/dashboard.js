@@ -20,7 +20,7 @@ function h(tag, attrs, ...kids) {
 /** The organisation being looked after, or "" for the box's owner's own. */
 let org = sessionStorage.getItem("org") || "";
 // What is about the box, whichever organisation is being looked after.
-const BOX = /^\/(backups|blocked-addresses|certificates|organisations)\b/;
+const BOX = /^\/(backups|blocked-addresses|certificates|organisations|settings)\b/;
 
 async function api(method, path, body, type) {
   // The console's own addresses take the login the browser already has; the API takes our session.
@@ -923,6 +923,8 @@ function deedRow(d) {
   const about = d.action.startsWith("backups.") ? "" : d.target_name || (D.users.find((u) => "users/" + u.id === d.target_ref) || {}).display_name, cut = d.action.lastIndexOf("."), thing = d.action.slice(0, cut), verb = d.action.slice(cut + 1);
   const title = d.action === "admin.login" ? "Signed in" : d.action === "admin.login-refused" ? "Wrong administrator password"
     : d.action === "billing.exports.create" ? "Downloaded the list of calls"
+    : d.action === "settings.change" ? "Settings changed: " + about.split(", ").map((k) => (OPTIONS.find((o) => o.key === k) || { label: k }).label).join(", ")
+    : d.action === "settings.apply.create" ? "Restarted the phone system" : d.action === "settings.test-email.create" ? "Sent a test email"
     : ((THINGS[thing] || thing) + " " + (about ? "“" + (thing === "calls" ? user(about) : about) + "” " : "") + (DID[verb] || verb.replace(/-/g, " "))).replace(/^./, (c) => c.toUpperCase());
   const [who, ip] = d.actor_ref.split("@"), person = (D.users.find((u) => "user:" + u.id === who) || {}).display_name;
   return row({ title, sub: time(d.at) + " · " + (person || { admin: "Administrator", service: "Another program" }[who] || who) + (ip ? " · from " + ip : ""), badges: verb === "login-refused" && badge("Refused", "err") });
@@ -1007,7 +1009,7 @@ async function boxCards() {
   return [
     card("Backups", (backups.nightly ? `One is made every night, and the latest ${backups.nightly} are kept` : "None are made by themselves") + (backups.directory ? " in " + backups.directory : "") + ". Download one now and then: it helps you only if it is not on this box when this box breaks.",
       [opens("Upload", uploadBackup), opens("Back up now", backUp, "primary")], list(backups.items, backupRow, "No backups yet.")),
-    card("Encrypted connections", !certs.in_use ? "Phones and browsers connect unencrypted. Set https_listen and sips_listen in the configuration to change that."
+    card("Encrypted connections", !certs.in_use ? "Phones and browsers connect unencrypted. You can change that under Settings."
       : certs.own_files ? "Phones and browsers can connect encrypted, with the certificate you gave." : "Phones and browsers can connect encrypted. They warn about it until they have been given this file; open it on a computer to install it.",
       certs.in_use && !certs.own_files && button("Download the file", async () => { keep(await api("GET", "/certificates/authority"), "commos-authority.crt"); return "Downloaded"; }),
       certs.in_use && !certs.own_files && cert && row({ title: "Certificate for " + cert.names.join(", "), sub: "Good until " + new Date(cert.not_after).toLocaleDateString() + ", and renewed by itself before then", badges: badge("Active", "ok") })),
@@ -1044,6 +1046,8 @@ async function systemTab() {
 }
 let opened = false;
 
+// ---- (settings.js goes here) ----
+__SETTINGS__
 // ---- the page --------------------------------------------------------------------------------
 
 /** [address, title, what to show, seconds between refreshes] */
@@ -1053,6 +1057,7 @@ const TABS = [
   ["answering", "Answering", answeringTab, 0],
   ["lines", "Outside lines", linesTab, 5],
   ["messages", "Messages", messagesTab, 0],
+  ["settings", "Settings", settingsTab, 5],
   ["system", "System", systemTab, 5],
 ];
 const tab = () => TABS.find(([id]) => "#" + id === location.hash) || TABS[0];

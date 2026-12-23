@@ -127,13 +127,20 @@ impl Exchange {
         }
     }
 
-    /// Bind `bind` and serve SIP over UDP forever. Returns only if the socket cannot be bound.
-    pub async fn run(self: Arc<Self>, bind: SocketAddr) -> std::io::Result<()> {
-        self.serve(UdpSocket::bind(bind).await?).await
+    /// Bind `bind` and serve SIP over UDP forever. Returns only if the socket cannot be bound. Phones
+    /// noted in `known` were connected when we last stopped.
+    pub async fn run(self: Arc<Self>, bind: SocketAddr, known: &std::path::Path) -> std::io::Result<()> {
+        let socket = Arc::new(UdpSocket::bind(bind).await?);
+        self.owner().svc.registrations.bring_back(known, &socket);
+        self.serve(socket).await
     }
 
-    pub(super) async fn serve(self: Arc<Self>, socket: UdpSocket) -> std::io::Result<()> {
-        let socket = Arc::new(socket);
+    /// Whether anybody is on the phone, or about to be.
+    pub fn is_busy(&self) -> bool {
+        self.members().iter().any(|m| !m.server.calls.lock().expect("calls").is_empty())
+    }
+
+    pub(super) async fn serve(self: Arc<Self>, socket: Arc<UdpSocket>) -> std::io::Result<()> {
         if let Ok(local) = socket.local_addr() {
             tracing::info!(addr = %local, "SIP signalling listening (UDP)");
         }

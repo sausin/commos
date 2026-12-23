@@ -126,6 +126,8 @@ pub struct AppState {
     pub certificates: Certificates,
     pub backups: Backups,
     pub restart: Restart,
+    /// What can be changed in the dashboard.
+    pub settings: crate::control::settings::Settings,
     /// Give phones settings that encrypt their calls, if this box takes encrypted connections.
     pub phone_encryption: bool,
     pub sips_port: Option<u16>,

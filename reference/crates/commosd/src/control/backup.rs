@@ -25,7 +25,7 @@ use crate::files::create_private;
 use crate::store::Store;
 
 /// What is backed up besides the database and stored files. All under `data_dir`.
-const SMALL: [&str; 5] = ["secrets", "moh", "provision", "display_name.txt", "node_id"];
+const SMALL: [&str; 6] = ["secrets", "moh", "provision", "display_name.txt", "node_id", "settings.yaml"];
 /// Leave this much of the disk free.
 const SPARE: u64 = 200 * 1024 * 1024;
 const FORMAT: u32 = 1;
@@ -425,6 +425,7 @@ pub fn finish_restore(data_dir: &Path, database: &Path) -> io::Result<bool> {
             std::fs::rename(&from, &to)?;
         }
     }
+    super::settings::keep_own(data_dir, &old)?;
     // This box has a configuration of its own, with its own addresses in it.
     if new.join("pbx.yaml").is_file() {
         std::fs::rename(new.join("pbx.yaml"), data_dir.join("pbx.from-backup.yaml"))?;
