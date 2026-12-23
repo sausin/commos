@@ -98,14 +98,10 @@ impl SipServer {
         };
         let call_id = call.base.id;
 
-        // When recording is on, all RTP payload for this call accumulates in this shared buffer
-        // (caller leg, header-stripped, as-is). It is threaded into whichever media path is set
-        // up below and drained into a Recording on hangup.
-        let capture: Option<rtp::Capture> = if self.record_calls {
-            Some(Arc::new(Mutex::new(Vec::new())))
-        } else {
-            None
-        };
+        // When recording is on, whichever media path is set up below streams the caller leg to
+        // storage through this handle. The recording is finished when that path is torn down.
+        let recorder =
+            self.record_calls.then(|| self.recordings.recorder(self.default_tenant, call_id)).flatten();
 
         // SIP is the media plane here: report the ring now. The Call goes to RINGING (a fast BYE
         // while ringing is still a legal hang-up: Ringing → Ended). The ANSWERED fact is applied
@@ -282,7 +278,7 @@ impl SipServer {
                     .execute_ring_plan(
                         &plan,
                         call_id,
-                        capture.clone(),
+                        recorder.clone(),
                         &offer,
                         caller_crypto.as_ref(),
                         caller_id,
@@ -302,8 +298,6 @@ impl SipServer {
                                     media: Media::Bridge(bridge),
                                     callee: Some(callee_leg),
                                     caller: Some(self.caller_leg(msg, call_id, src)),
-                                    capture: capture.clone(),
-                                    voicemail: None,
                                     info_tx: None,
                                     answer_sdp: sdp.clone(),
                                 },
@@ -373,7 +367,7 @@ impl SipServer {
                     .try_bridge(
                         &callee_reg,
                         call_id,
-                        capture.clone(),
+                        recorder.clone(),
                         &offer,
                         caller_crypto.as_ref(),
                         caller_id,
@@ -402,8 +396,6 @@ impl SipServer {
                                     media: Media::Bridge(bridge),
                                     callee: Some(callee_leg),
                                     caller: Some(self.caller_leg(msg, call_id, src)),
-                                    capture: capture.clone(),
-                                    voicemail: None,
                                     info_tx: None,
                                     answer_sdp: sdp.clone(),
                                 },
@@ -512,7 +504,7 @@ impl SipServer {
                         &gateway,
                         &e164,
                         call_id,
-                        capture.clone(),
+                        recorder.clone(),
                         &offer,
                         caller_crypto.as_ref(),
                     )
@@ -531,8 +523,6 @@ impl SipServer {
                                 media: Media::Bridge(bridge),
                                 callee: Some(leg),
                                 caller: Some(self.caller_leg(msg, call_id, src)),
-                                capture: capture.clone(),
-                                voicemail: None,
                                 info_tx: None,
                                 answer_sdp: sdp.clone(),
                             },
@@ -603,8 +593,6 @@ impl SipServer {
                         },
                         callee: None,
                         caller: None,
-                        capture: None,
-                        voicemail: None,
                         info_tx: None,
                         answer_sdp: sdp.clone(),
                     },
@@ -625,7 +613,7 @@ impl SipServer {
             Some((c, s)) => (Some(c), Some(s)),
             None => (None, None),
         };
-        let (rtp_port, task) = match rtp::bind_echo(capture.clone(), echo_srtp).await {
+        let (rtp_port, task) = match rtp::bind_echo(recorder.clone(), echo_srtp).await {
             Ok((port, task)) => (port, Some(task)),
             Err(e) => {
                 tracing::warn!(error = %e, "could not bind RTP; answering without media");
@@ -644,8 +632,6 @@ impl SipServer {
                         media: Media::Echo(task),
                         callee: None,
                         caller: None,
-                        capture: capture.clone(),
-                        voicemail: None,
                         info_tx: None,
                         answer_sdp: sdp.clone(),
                     },

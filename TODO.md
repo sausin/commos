@@ -145,10 +145,6 @@ branch/Call-ID is not implemented — acceptable for now, but the natural next h
 
 ### Memory
 
-- **Recording capture holds the whole call in RAM, capped 16 MB/call (~35 min)** (`sip/rtp.rs`
-  `MAX_CAPTURE_BYTES`). 100 concurrent *recorded* long calls ≈ 1.6 GB. If heavy recording is
-  expected, stream the capture to the object store in chunks instead of one growing `Vec`.
-  Voicemail is already capped at 120 s.
 - Per-call fixed overhead (buffers + task + dialog entry) is tens of KB — not the binding limit.
 
 ### Algorithmic / suboptimal choices

@@ -28,6 +28,8 @@ All commands run from `reference/`:
 
 - Build: `cargo build --release --bin commosd`  (features: `tls` for SIPS, `s3` for S3 objects)
 - Test:  `cargo test --bin commosd`  ·  Lint: `cargo clippy --bin commosd`
+- Bench: `cargo run --release --example hotpath [srtp|sip|all] [n]` (finite per-packet workload;
+  its checksums must not change across an optimisation)
 - Run:   `./target/release/commosd --config <pbx.yaml>`  (or `scripts/install.sh --build --systemd`)
 
 The binary's reported version (`--version`, `/metrics`, dashboard) comes from `crates/commosd/build.rs`
@@ -42,6 +44,8 @@ All runtime state hangs off **`data_dir`** (default `.`; the installer sets it, 
 
 - `{data_dir}/commos.db` — SQLite (`Config::default_sqlite_path`)
 - `{data_dir}/objects` — local object store (recordings, voicemail, exports)
+- `{data_dir}/objects/.partial/<node>/<run>/` — recordings in progress (or under `recordings_dir`
+  when set and mounted); `{data_dir}/node_id` names `<node>`
 - `{data_dir}/secrets/jwt.key` — auto-generated JWT secret
 - `{data_dir}/sounds/en/*.ulaw` — audio prompts (`Config::sounds_dir`; voicemail greeting +
   `*97` menu). Downloaded from the Asterisk Project by the installer (best-effort; a 404 or dead
@@ -100,6 +104,9 @@ Config file itself is found via `default_config_path()` in `main.rs` (`$COMMOS_C
 - **Voicemail-to-email** — `control/smtp.rs` (hand-rolled pure-Rust SMTP submission client, like
   `webhook_delivery.rs`) + `control/voicemail_email.rs` (a `VoicemailReceived` bus subscriber that
   resolves the mailbox → `smtp.mailboxes` recipient and emails a WAV). Config: `smtp:` section.
+- **Call recording** — `recorder.rs` (per-call chunks → bounded queue → one writer thread → spool
+  file; the relay never blocks on storage, and dropping the last `Recorder` finishes the file) +
+  `control/recordings.rs` (moves it to object storage or `recordings_dir`, indexes it, retries).
 - **Provisioning** — `api/provision.rs` (per-vendor phone configs: Yealink/Grandstream/generic,
   incl. NTP + timezone, voicemail Message-key code `*97`, Grandstream TR-069 off (`P1409=0`, kills
   the "CPE connection failed" warning), and optional web-UI lockdown via `phone_admin_password`

@@ -31,6 +31,12 @@ pub struct ObjectService {
     signal: RelaySignal,
 }
 
+/// A blob's content: an open file to stream where the backend has one, else its bytes.
+pub enum Blob {
+    File(tokio::fs::File),
+    Bytes(Vec<u8>),
+}
+
 /// Lowercase hex of a byte slice.
 fn hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
@@ -78,6 +84,16 @@ impl ObjectService {
         let obj = self.get(tenant, id).await?;
         let bytes = self.blob.get(tenant, &obj.uri).await?;
         Ok((obj, bytes))
+    }
+
+    /// Fetch an Object's metadata and its content, streamable when the backend allows it.
+    pub async fn open(&self, tenant: Uuid, id: Uuid) -> Result<(Object, Blob), ObjectError> {
+        let obj = self.get(tenant, id).await?;
+        let blob = match self.blob.open(tenant, &obj.uri).await? {
+            Some(file) => Blob::File(file),
+            None => Blob::Bytes(self.blob.get(tenant, &obj.uri).await?),
+        };
+        Ok((obj, blob))
     }
 
     pub async fn list(

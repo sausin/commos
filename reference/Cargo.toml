@@ -44,3 +44,9 @@ lto = "thin"
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# The SRTP primitives run on every encrypted media packet, and a Raspberry Pi 4 has no AES/SHA
+# instructions to fall back on. Optimising just these two for speed costs no measurable size.
+[profile.release.package]
+aes = { opt-level = 3 }
+sha1 = { opt-level = 3 }

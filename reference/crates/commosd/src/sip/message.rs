@@ -11,7 +11,6 @@
 //! arbitrary header-name casing, the RFC 3261 §7.3.3 compact header forms, and folded
 //! (continuation) header lines.
 
-use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -228,19 +227,17 @@ impl SipMessage {
     /// First value for a header, matched case-insensitively and across compact forms
     /// (`header("Via")` also matches a `v:` line).
     pub fn header(&self, name: &str) -> Option<&str> {
-        let want = canonical_header(name);
         self.headers
             .iter()
-            .find(|(n, _)| canonical_header(n) == want)
+            .find(|(n, _)| same_header(n, name))
             .map(|(_, v)| v.as_str())
     }
 
     /// Every value for a (possibly repeated) header, in wire order — e.g. the Via stack.
     pub fn header_all(&self, name: &str) -> Vec<&str> {
-        let want = canonical_header(name);
         self.headers
             .iter()
-            .filter(|(n, _)| canonical_header(n) == want)
+            .filter(|(n, _)| same_header(n, name))
             .map(|(_, v)| v.as_str())
             .collect()
     }
@@ -381,10 +378,7 @@ pub fn request(
     out.push_str(&format!("{method} {request_uri} SIP/2.0\r\n"));
 
     // Track which mandatory headers the caller already supplied (case-insensitive).
-    let has = |name: &str| {
-        let want = canonical_header(name);
-        headers.iter().any(|(n, _)| canonical_header(n) == want)
-    };
+    let has = |name: &str| headers.iter().any(|(n, _)| same_header(n, name));
     let has_via = has("Via");
     let has_from = has("From");
     let has_to = has("To");
@@ -495,33 +489,31 @@ fn build_response(
 
 // --- URI / parameter helpers ---------------------------------------------------------
 
-/// Normalise a header name to a canonical lowercase long form, expanding the RFC 3261
-/// §7.3.3 / §20 compact forms so `Via`, `via` and `v` all compare equal. Known names return
-/// a `'static` literal (no allocation); anything else returns an owned lowercase copy.
-fn canonical_header(name: &str) -> Cow<'static, str> {
-    let lower = name.trim().to_ascii_lowercase();
-    let literal: Option<&'static str> = match lower.as_str() {
-        "via" | "v" => Some("via"),
-        "from" | "f" => Some("from"),
-        "to" | "t" => Some("to"),
-        "call-id" | "i" => Some("call-id"),
-        "contact" | "m" => Some("contact"),
-        "content-length" | "l" => Some("content-length"),
-        "content-type" | "c" => Some("content-type"),
-        "content-encoding" | "e" => Some("content-encoding"),
-        "subject" | "s" => Some("subject"),
-        "supported" | "k" => Some("supported"),
-        "cseq" => Some("cseq"),
-        "expires" => Some("expires"),
-        "user-agent" => Some("user-agent"),
-        "max-forwards" => Some("max-forwards"),
-        "allow" => Some("allow"),
-        _ => None,
-    };
-    match literal {
-        Some(s) => Cow::Borrowed(s),
-        None => Cow::Owned(lower),
+/// Expand a compact header name (RFC 3261 §7.3.3 / §20) to its lowercase long form; any other
+/// name is returned trimmed, in its original case. Borrow-only: this runs once per header on
+/// every lookup, so it must not allocate.
+fn long_header(name: &str) -> &str {
+    let name = name.trim();
+    let &[compact] = name.as_bytes() else { return name };
+    match compact.to_ascii_lowercase() {
+        b'v' => "via",
+        b'f' => "from",
+        b't' => "to",
+        b'i' => "call-id",
+        b'm' => "contact",
+        b'l' => "content-length",
+        b'c' => "content-type",
+        b'e' => "content-encoding",
+        b's' => "subject",
+        b'k' => "supported",
+        _ => name,
     }
+}
+
+/// Whether two header names denote the same header, ignoring case and compact/long form, so
+/// `Via`, `via` and `v` all compare equal.
+fn same_header(a: &str, b: &str) -> bool {
+    long_header(a).eq_ignore_ascii_case(long_header(b))
 }
 
 /// Extract the addr-spec (bare URI) from a name-addr or addr-spec header value.

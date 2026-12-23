@@ -15,14 +15,17 @@
 //! session key per master key, as SDES always uses). The 48-bit packet index is tracked per
 //! stream with the RFC 3711 Appendix roll-over-counter estimation.
 
-use aes::cipher::{KeyIvInit, StreamCipher};
-use hmac::{Mac, SimpleHmac};
+use aes::cipher::{InnerIvInit, KeyInit, KeyIvInit, StreamCipher, StreamCipherCoreWrapper};
+use hmac::{Hmac, Mac};
 
 /// AES-CM in counter mode with a 128-bit big-endian counter block (RFC 3711 §4.1.1).
 type Aes128Ctr = ctr::Ctr128BE<aes::Aes128>;
-/// HMAC-SHA1 (RFC 3711 §4.2). `SimpleHmac` avoids the `Mac`-key-length precomputation of `Hmac`
-/// and matches the plain HMAC construction phones use.
-type HmacSha1 = SimpleHmac<sha1::Sha1>;
+/// The core of [`Aes128Ctr`], borrowing an already-expanded AES key so that the per-packet path
+/// only sets an IV.
+type Aes128CtrCore<'k> = ctr::CtrCore<&'k aes::Aes128, ctr::flavors::Ctr128BE>;
+/// HMAC-SHA1 (RFC 3711 §4.2). `Hmac` (unlike `SimpleHmac`) holds the already-hashed key pads, so a
+/// keyed instance can be cloned per packet instead of re-hashing the key each time.
+type HmacSha1 = Hmac<sha1::Sha1>;
 
 /// SDES master key length for `AES_CM_128_HMAC_SHA1_80` (128-bit AES key).
 pub const MASTER_KEY_LEN: usize = 16;
@@ -59,6 +62,25 @@ fn kdf_iv(master_salt: &[u8; MASTER_SALT_LEN], label: u8) -> [u8; 16] {
     iv
 }
 
+/// The three session keys derived from one SDES master key + salt (RFC 3711 §4.3).
+struct SessionKeys {
+    session_key: [u8; MASTER_KEY_LEN],
+    session_salt: [u8; MASTER_SALT_LEN],
+    auth_key: [u8; AUTH_KEY_LEN],
+}
+
+impl SessionKeys {
+    fn derive(master_key: &[u8; MASTER_KEY_LEN], master_salt: &[u8; MASTER_SALT_LEN]) -> Self {
+        let mut session_key = [0u8; MASTER_KEY_LEN];
+        prf_fill(master_key, kdf_iv(master_salt, LABEL_ENC), &mut session_key);
+        let mut session_salt = [0u8; MASTER_SALT_LEN];
+        prf_fill(master_key, kdf_iv(master_salt, LABEL_SALT), &mut session_salt);
+        let mut auth_key = [0u8; AUTH_KEY_LEN];
+        prf_fill(master_key, kdf_iv(master_salt, LABEL_AUTH), &mut auth_key);
+        SessionKeys { session_key, session_salt, auth_key }
+    }
+}
+
 /// One SRTP stream's cryptographic context: the derived session keys plus the roll-over counter
 /// state used to reconstruct the 48-bit packet index from the 16-bit RTP sequence number.
 ///
@@ -67,9 +89,11 @@ fn kdf_iv(master_salt: &[u8; MASTER_SALT_LEN], label: u8) -> [u8; 16] {
 /// end's advertised key). [`protect`](Self::protect) and [`unprotect`](Self::unprotect) each
 /// advance this stream's index state.
 pub struct SrtpContext {
-    session_key: [u8; MASTER_KEY_LEN],
+    /// AES with the session encryption key already expanded.
+    cipher: aes::Aes128,
     session_salt: [u8; MASTER_SALT_LEN],
-    auth_key: [u8; AUTH_KEY_LEN],
+    /// HMAC-SHA1 already keyed with the session authentication key; cloned per packet.
+    mac: HmacSha1,
     /// Roll-over counter: the high 32 bits of the 48-bit packet index.
     roc: u32,
     /// Highest sequence number seen so far (for the RFC 3711 Appendix index estimation).
@@ -87,16 +111,12 @@ pub struct SrtpContext {
 impl SrtpContext {
     /// Derive the session keys for a stream from its SDES master key + salt (RFC 3711 §4.3).
     pub fn new(master_key: &[u8; MASTER_KEY_LEN], master_salt: &[u8; MASTER_SALT_LEN]) -> Self {
-        let mut session_key = [0u8; MASTER_KEY_LEN];
-        prf_fill(master_key, kdf_iv(master_salt, LABEL_ENC), &mut session_key);
-        let mut session_salt = [0u8; MASTER_SALT_LEN];
-        prf_fill(master_key, kdf_iv(master_salt, LABEL_SALT), &mut session_salt);
-        let mut auth_key = [0u8; AUTH_KEY_LEN];
-        prf_fill(master_key, kdf_iv(master_salt, LABEL_AUTH), &mut auth_key);
+        let SessionKeys { session_key, session_salt, auth_key } =
+            SessionKeys::derive(master_key, master_salt);
         SrtpContext {
-            session_key,
+            cipher: aes::Aes128::new(&session_key.into()),
             session_salt,
-            auth_key,
+            mac: <HmacSha1 as Mac>::new_from_slice(&auth_key).expect("hmac key"),
             roc: 0,
             s_l: 0,
             started: false,
@@ -122,10 +142,17 @@ impl SrtpContext {
         iv
     }
 
+    /// XOR one packet's keystream over `payload` (encrypts and decrypts alike).
+    fn apply_keystream(&self, ssrc: [u8; 4], index: u64, payload: &mut [u8]) {
+        let iv = self.keystream_iv(ssrc, index);
+        let core = Aes128CtrCore::inner_iv_init(&self.cipher, &iv.into());
+        StreamCipherCoreWrapper::from_core(core).apply_keystream(payload);
+    }
+
     /// The authentication tag over `portion` (header || encrypted payload) with the roll-over
     /// counter appended, truncated to [`AUTH_TAG_LEN`] (RFC 3711 §4.2).
     fn auth_tag(&self, portion: &[u8], roc: u32) -> [u8; AUTH_TAG_LEN] {
-        let mut mac = <HmacSha1 as Mac>::new_from_slice(&self.auth_key).expect("hmac key");
+        let mut mac = self.mac.clone();
         mac.update(portion);
         mac.update(&roc.to_be_bytes());
         let full = mac.finalize().into_bytes();
@@ -216,11 +243,10 @@ impl SrtpContext {
         let seq = u16::from_be_bytes([rtp[2], rtp[3]]);
         let (index, v) = self.estimate_index(seq);
 
-        let mut out = rtp.to_vec();
-        // Encrypt the payload in place with the per-packet keystream.
-        let iv = self.keystream_iv(ssrc, index);
-        let mut cipher = Aes128Ctr::new((&self.session_key).into(), &iv.into());
-        cipher.apply_keystream(&mut out[header_len..]);
+        // Sized for the tag up front so appending it never reallocates.
+        let mut out = Vec::with_capacity(rtp.len() + AUTH_TAG_LEN);
+        out.extend_from_slice(rtp);
+        self.apply_keystream(ssrc, index, &mut out[header_len..]);
         // Authenticate header || ciphertext (with ROC), append the 80-bit tag.
         let tag = self.auth_tag(&out, (index >> 16) as u32);
         out.extend_from_slice(&tag);
@@ -257,9 +283,7 @@ impl SrtpContext {
         }
 
         let mut out = body.to_vec();
-        let iv = self.keystream_iv(ssrc, index);
-        let mut cipher = Aes128Ctr::new((&self.session_key).into(), &iv.into());
-        cipher.apply_keystream(&mut out[header_len..]);
+        self.apply_keystream(ssrc, index, &mut out[header_len..]);
 
         self.commit(seq, v);
         Some(out)
@@ -356,7 +380,7 @@ mod tests {
         // RFC 3711 Appendix B.3 key-derivation test vectors.
         let master_key: [u8; 16] = hex("E1F97A0D3E018BE0D64FA32C06DE4139").try_into().unwrap();
         let master_salt: [u8; 14] = hex("0EC675AD498AFEEBB6960B3AABE6").try_into().unwrap();
-        let ctx = SrtpContext::new(&master_key, &master_salt);
+        let ctx = SessionKeys::derive(&master_key, &master_salt);
         assert_eq!(ctx.session_key.to_vec(), hex("C61E7A93744F39EE10734AFE3FF7A087"), "cipher key");
         assert_eq!(ctx.session_salt.to_vec(), hex("30CBBC08863D8C85D49DB34A9AE1"), "cipher salt");
         assert_eq!(

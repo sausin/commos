@@ -145,20 +145,8 @@ impl SipServer {
                             self.send_bye_to_leg(callee).await;
                         }
                     }
+                    // This also finishes the call's recording, which the media path owns.
                     d.media.abort();
-                    // Drain the captured audio and persist it (as-is, no transcode), off the BYE
-                    // path so the caller's 200 OK isn't delayed by the object write. A voicemail
-                    // dialog stores a Voicemail and pushes MWI; otherwise, when call recording is
-                    // on, it stores a Recording.
-                    if let Some(cap) = &d.capture {
-                        let bytes = std::mem::take(&mut *cap.lock().expect("capture mutex"));
-                        if !bytes.is_empty() {
-                            match d.voicemail {
-                                Some(vmbox) => self.spawn_save_voicemail(d.call_id, vmbox, bytes),
-                                None => self.spawn_save_recording(d.call_id, bytes),
-                            }
-                        }
-                    }
                     if let Err(e) = self
                         .routing
                         .hangup(self.default_tenant, d.call_id, Some(method.clone()))

@@ -8,7 +8,7 @@
 
 use std::borrow::Cow;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::UdpSocket;
@@ -16,6 +16,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use super::srtp::SrtpSession;
+use crate::recorder::Recorder;
 
 /// One side of a [`Bridge`]. Leg A faces the caller (the original INVITE sender), leg B the
 /// callee.
@@ -41,26 +42,14 @@ pub enum HoldState {
     Held(Leg),
 }
 
-/// A shared capture buffer for call recording. The RTP task appends the **payload** of each
-/// received packet (RTP header stripped) so the buffer is the raw audio bytes as-negotiated —
-/// no transcoding (Volume 7: store audio as-is; the consumer decodes). For G.711 (PCMU/PCMA)
-/// that is an 8 kHz mono stream a browser can decode client-side.
-pub type Capture = Arc<Mutex<Vec<u8>>>;
-
 /// Fixed RTP header length (no CSRC/extension — the common case for G.711 desk phones).
 const RTP_HEADER_LEN: usize = 12;
-/// Cap a single recording so a long/abandoned call can't exhaust memory (~35 min of G.711).
-const MAX_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
 
-/// Append one RTP packet's payload to the capture buffer, bounded by [`MAX_CAPTURE_BYTES`].
-fn capture_payload(cap: &Capture, packet: &[u8]) {
-    if packet.len() <= RTP_HEADER_LEN {
-        return;
-    }
-    let payload = &packet[RTP_HEADER_LEN..];
-    let mut buf = cap.lock().expect("capture mutex not poisoned");
-    if buf.len() + payload.len() <= MAX_CAPTURE_BYTES {
-        buf.extend_from_slice(payload);
+/// Record one RTP packet's **payload** (header stripped), as-negotiated — no transcoding (Volume 7:
+/// store audio as-is; the consumer decodes).
+fn record_payload(rec: &Recorder, packet: &[u8]) {
+    if packet.len() > RTP_HEADER_LEN {
+        rec.write(&packet[RTP_HEADER_LEN..]);
     }
 }
 
@@ -74,7 +63,8 @@ fn capture_payload(cap: &Capture, packet: &[u8]) {
 ///
 /// The caller-facing port is advertised in the SDP answer to the caller (the callee-facing port
 /// was advertised from [`PendingBridge`] before the relay started).
-/// Dropping/[`abort`](Self::abort)ing tears the relay task down.
+/// Dropping/[`abort`](Self::abort)ing tears the relay task down — so a `Bridge` displaced from the
+/// dialog map cannot leave a relay running.
 pub struct Bridge {
     /// UDP port facing the caller — advertise this in the SDP answer sent to the caller.
     pub leg_a_port: u16,
@@ -86,13 +76,20 @@ pub struct Bridge {
 impl Bridge {
     /// Tear the relay down (aborts the background task; sockets are then dropped).
     pub fn abort(self) {
-        self.task.abort();
+        drop(self);
     }
 
     /// Signal the relay to enter/leave hold. A no-op once the relay task has ended (the caller
     /// need not care whether the bridge is still live).
     pub fn set_hold(&self, state: HoldState) {
         let _ = self.hold.send(state);
+    }
+}
+
+impl Drop for Bridge {
+    /// Dropping a tokio `JoinHandle` only detaches its task, so abort explicitly.
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 
@@ -131,7 +128,7 @@ impl PendingBridge {
     /// plaintext.
     pub fn start(
         self,
-        capture: Option<Capture>,
+        recorder: Option<Recorder>,
         srtp_a: Option<SrtpSession>,
         srtp_b: Option<SrtpSession>,
         moh: Option<MohLoop>,
@@ -148,14 +145,10 @@ impl PendingBridge {
             let mut srtp_b = srtp_b;
             let mut hold = HoldState::Active;
 
-            // Music-on-hold state: the loop pre-chunked into 20 ms frames + an RTP cursor. When a
+            // Music-on-hold state: the shared loop, walked in 20 ms frames, + an RTP cursor. When a
             // leg is held, the 20 ms ticker streams these frames to the *other* leg.
-            let moh_frames: Vec<Vec<u8>> = moh
-                .as_ref()
-                .map(|m| m.audio.chunks(FRAME_BYTES).map(|c| c.to_vec()).collect())
-                .unwrap_or_default();
-            let moh_pt = moh.as_ref().map(|m| m.payload_type).unwrap_or(0);
-            let mut moh_idx = 0usize;
+            let moh = moh.filter(|m| !m.audio.is_empty());
+            let mut moh_pos = 0usize;
             let mut moh_seq: u16 = 0;
             let mut moh_ts: u32 = 0;
             let mut ticker = tokio::time::interval(Duration::from_millis(20));
@@ -164,8 +157,14 @@ impl PendingBridge {
                 tokio::select! {
                     // A hold/resume signal from the re-INVITE handler.
                     changed = hold_rx.changed() => {
-                        if changed.is_ok() {
-                            hold = *hold_rx.borrow();
+                        if changed.is_err() {
+                            break; // the `Bridge` is gone; nothing can control this relay
+                        }
+                        let was = std::mem::replace(&mut hold, *hold_rx.borrow());
+                        if was == HoldState::Active {
+                            // The ticker is not polled while active; without a reset it would
+                            // replay every tick missed since the call began as one burst.
+                            ticker.reset_immediately();
                         }
                     }
                     // Packet from the caller side → decrypt (leg A), re-encrypt (leg B), forward.
@@ -185,8 +184,8 @@ impl PendingBridge {
                             };
                             // Record the caller's plaintext leg (mono G.711 as-is; full
                             // dual-channel/mixed recording is future media-plane work).
-                            if let Some(cap) = &capture {
-                                capture_payload(cap, &plain);
+                            if let Some(rec) = &recorder {
+                                record_payload(rec, &plain);
                             }
                             // While held, do not relay between the legs (the held party hears MoH).
                             if matches!(hold, HoldState::Active) {
@@ -220,21 +219,22 @@ impl PendingBridge {
                         Err(_) => break,
                     },
                     // 20 ms tick: while a leg is held, stream one MoH frame to the *other* leg. The
-                    // arm is disabled entirely when there is no MoH loop, so a call that never holds
-                    // pays nothing.
-                    _ = ticker.tick(), if !moh_frames.is_empty() => {
+                    // arm is disabled unless a leg is held and there is a MoH loop, so a call that
+                    // never holds pays no timer wakeups.
+                    _ = ticker.tick(), if hold != HoldState::Active && moh.is_some() => {
                         let target = match hold {
                             HoldState::Held(Leg::A) => peer_b.map(|dst| (&leg_b, dst, srtp_b.as_mut())),
                             HoldState::Held(Leg::B) => peer_a.map(|dst| (&leg_a, dst, srtp_a.as_mut())),
                             HoldState::Active => None,
                         };
-                        if let Some((sock, dst, srtp)) = target {
-                            let payload = &moh_frames[moh_idx % moh_frames.len()];
-                            let pkt = super::ivr::rtp_frame(moh_pt, moh_seq, moh_ts, payload, moh_seq == 0);
+                        if let (Some((sock, dst, srtp)), Some(m)) = (target, &moh) {
+                            let end = (moh_pos + FRAME_BYTES).min(m.audio.len());
+                            let payload = &m.audio[moh_pos..end];
+                            let pkt = super::ivr::rtp_frame(m.payload_type, moh_seq, moh_ts, payload, moh_seq == 0);
                             forward(sock, dst, &pkt, srtp).await;
                             moh_seq = moh_seq.wrapping_add(1);
                             moh_ts = moh_ts.wrapping_add(FRAME_BYTES as u32);
-                            moh_idx += 1;
+                            moh_pos = if end == m.audio.len() { 0 } else { end };
                         }
                     }
                 }
@@ -247,7 +247,7 @@ impl PendingBridge {
 /// A music-on-hold loop for a [`Bridge`]: G.711 audio already transcoded to the bridge's
 /// negotiated codec, plus the RTP payload type to packetise it with.
 pub struct MohLoop {
-    pub audio: Vec<u8>,
+    pub audio: Arc<[u8]>,
     pub payload_type: u8,
 }
 
@@ -277,7 +277,7 @@ async fn forward(sock: &UdpSocket, dst: SocketAddr, plain: &[u8], srtp: Option<&
 /// re-encrypted with CommOS's key. Capture therefore always stores plaintext G.711 (as before);
 /// only the wire is protected. A packet that fails authentication is dropped.
 pub async fn bind_echo(
-    capture: Option<Capture>,
+    recorder: Option<Recorder>,
     srtp: Option<super::srtp::SrtpSession>,
 ) -> std::io::Result<(u16, JoinHandle<()>)> {
     // Bind all interfaces on an OS-assigned port; SDP advertises the configured media IP.
@@ -293,16 +293,16 @@ pub async fn bind_echo(
                 Some(s) => {
                     // Drop packets that don't authenticate (forged/corrupt).
                     let Some(plain) = s.inbound.unprotect(&buf[..n]) else { continue };
-                    if let Some(cap) = &capture {
-                        capture_payload(cap, &plain);
+                    if let Some(rec) = &recorder {
+                        record_payload(rec, &plain);
                     }
                     if let Some(enc) = s.outbound.protect(&plain) {
                         let _ = sock.send_to(&enc, peer).await;
                     }
                 }
                 None => {
-                    if let Some(cap) = &capture {
-                        capture_payload(cap, &buf[..n]);
+                    if let Some(rec) = &recorder {
+                        record_payload(rec, &buf[..n]);
                     }
                     let _ = sock.send_to(&buf[..n], peer).await;
                 }
@@ -427,7 +427,7 @@ mod tests {
         let leg_a: SocketAddr = format!("127.0.0.1:{}", pending.leg_a_port).parse().unwrap();
         let leg_b: SocketAddr = format!("127.0.0.1:{}", pending.leg_b_port).parse().unwrap();
         // A one-frame MoH loop with a recognisable payload (0xAB × 160), PCMU payload type.
-        let moh = MohLoop { audio: vec![0xAB; FRAME_BYTES], payload_type: 0 };
+        let moh = MohLoop { audio: vec![0xAB; FRAME_BYTES].into(), payload_type: 0 };
         let bridge = pending.start(None, None, None, Some(moh));
 
         let phone_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -473,37 +473,76 @@ mod tests {
         bridge.abort();
     }
 
-    #[test]
-    fn capture_strips_rtp_header_and_caps() {
-        let cap: Capture = Arc::new(Mutex::new(Vec::new()));
-        // 12-byte header + 3-byte payload → only the payload is captured.
-        let mut pkt = vec![0u8; RTP_HEADER_LEN];
-        pkt.extend_from_slice(b"\x01\x02\x03");
-        capture_payload(&cap, &pkt);
-        assert_eq!(cap.lock().unwrap().as_slice(), b"\x01\x02\x03");
-        // A runt packet (header only, no payload) adds nothing.
-        capture_payload(&cap, &[0u8; RTP_HEADER_LEN]);
-        assert_eq!(cap.lock().unwrap().len(), 3);
+    /// Hold music starts at the 20 ms cadence however long the call was active beforehand: the
+    /// ticks that passed while nothing was held must not be replayed as a burst.
+    #[tokio::test]
+    async fn hold_after_long_active_period_does_not_burst() {
+        let pending = bind_bridge_sockets().await.expect("bind sockets");
+        let leg_b: SocketAddr = format!("127.0.0.1:{}", pending.leg_b_port).parse().unwrap();
+        let moh = MohLoop { audio: vec![0xAB; FRAME_BYTES].into(), payload_type: 0 };
+        let bridge = pending.start(None, None, None, Some(moh));
+        let phone_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        phone_b.send_to(b"latch-b", leg_b).await.unwrap();
+
+        // 1 s of active call = 50 ticks that a burst would replay at once.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        bridge.set_hold(HoldState::Held(Leg::A));
+        let mut buf = [0u8; 2048];
+        let mut frames = 0;
+        let _ = timeout(Duration::from_millis(200), async {
+            loop {
+                phone_b.recv_from(&mut buf).await.unwrap();
+                frames += 1;
+            }
+        })
+        .await;
+        // ~10 frames are due in 200 ms; leave slack for a loaded machine.
+        assert!((1..=25).contains(&frames), "expected ~10 paced frames, got {frames}");
     }
 
+    /// Dropping a `Bridge` without calling `abort` (e.g. a dialog-map entry being replaced) must
+    /// stop the relay and release its sockets.
     #[tokio::test]
-    async fn echo_captures_caller_payload() {
-        let cap: Capture = Arc::new(Mutex::new(Vec::new()));
-        let (port, task) = bind_echo(Some(cap.clone()), None).await.unwrap();
+    async fn dropping_the_bridge_stops_the_relay() {
+        let pending = bind_bridge_sockets().await.expect("bind sockets");
+        let port = pending.leg_a_port;
+        drop(pending.start(None, None, None, None));
+        let released = timeout(Duration::from_secs(1), async {
+            while UdpSocket::bind(("0.0.0.0", port)).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(released.is_ok(), "relay socket still bound after the bridge was dropped");
+    }
+
+    /// The echo path records the caller's payload (RTP header stripped, runts ignored), and tearing
+    /// the media down is what finishes the recording.
+    #[tokio::test]
+    async fn echo_records_caller_payload_until_torn_down() {
+        use crate::recorder::{tests::{root, tmp}, RecordingWriter};
+        use commos_core::common::Uuid;
+        let dir = tmp("echo");
+        let (tx, mut done) = tokio::sync::mpsc::unbounded_channel();
+        let writer = RecordingWriter::start(vec![root(&dir, false)], "n".into(), tx).unwrap();
+        let rec = writer.recorder(Uuid::now_v7(), Uuid::now_v7());
+        let (port, task) = bind_echo(Some(rec), None).await.unwrap();
         let phone = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let echo: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-        // Send an RTP-shaped packet (12B header + payload); expect it echoed + captured.
-        let mut pkt = vec![0u8; RTP_HEADER_LEN];
-        pkt.extend_from_slice(b"AUDIO");
-        phone.send_to(&pkt, echo).await.unwrap();
         let mut buf = [0u8; 2048];
-        let (n, _) = timeout(Duration::from_secs(1), phone.recv_from(&mut buf))
-            .await
-            .expect("echo timed out")
-            .expect("recv echo");
-        assert_eq!(&buf[..n], &pkt[..]);
-        // The captured buffer holds only the payload, header stripped.
-        assert_eq!(cap.lock().unwrap().as_slice(), b"AUDIO");
+        for payload in [&b""[..], b"AUDIO"] {
+            let mut pkt = vec![0u8; RTP_HEADER_LEN];
+            pkt.extend_from_slice(payload);
+            phone.send_to(&pkt, echo).await.unwrap();
+            let (n, _) = timeout(Duration::from_secs(1), phone.recv_from(&mut buf))
+                .await
+                .expect("echo timed out")
+                .expect("recv echo");
+            assert_eq!(&buf[..n], &pkt[..]);
+        }
         task.abort();
+        let f = timeout(Duration::from_secs(5), done.recv()).await.expect("not finished").unwrap();
+        assert_eq!(std::fs::read(&f.path).unwrap(), b"AUDIO");
+        std::fs::remove_dir_all(dir).ok();
     }
 }

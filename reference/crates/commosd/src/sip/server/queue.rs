@@ -89,8 +89,6 @@ impl SipServer {
                     },
                     callee: None,
                     caller: None,
-                    capture: None,
-                    voicemail: None,
                     info_tx: None,
                     answer_sdp: sdp.clone(),
                 },

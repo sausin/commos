@@ -35,8 +35,6 @@ impl SipServer {
                         media: Media::Echo(task),
                         callee: None,
                         caller: None,
-                        capture: None,
-                        voicemail: None,
                         info_tx: None,
                         answer_sdp: sdp.clone(),
                     },
@@ -65,7 +63,7 @@ impl SipServer {
         &self,
         plan: &crate::control::ringplan::DialPlan,
         call_id: Uuid,
-        capture: Option<rtp::Capture>,
+        recorder: Option<Recorder>,
         offer: &codec::AudioMedia,
         caller_crypto: Option<&sdes::CryptoAttr>,
         caller_id: CallerId<'_>,
@@ -97,7 +95,7 @@ impl SipServer {
                     .fork_bridge(
                         &regs,
                         call_id,
-                        capture.clone(),
+                        recorder.clone(),
                         offer,
                         caller_crypto,
                         caller_id,
@@ -110,7 +108,7 @@ impl SipServer {
             for e164 in &externals {
                 if let Some((gw, num)) = self.select_outbound_gateway(e164).await {
                     if let Some(won) = self
-                        .try_trunk(&gw, &num, call_id, capture.clone(), offer, caller_crypto)
+                        .try_trunk(&gw, &num, call_id, recorder.clone(), offer, caller_crypto)
                         .await
                     {
                         return Some(won);
@@ -135,7 +133,7 @@ impl SipServer {
         &self,
         regs: &[Registration],
         call_id: Uuid,
-        capture: Option<rtp::Capture>,
+        recorder: Option<Recorder>,
         offer: &codec::AudioMedia,
         caller_crypto: Option<&sdes::CryptoAttr>,
         caller_id: CallerId<'_>,
@@ -153,7 +151,7 @@ impl SipServer {
                 .try_bridge(
                     &regs[0],
                     call_id,
-                    capture,
+                    recorder,
                     offer,
                     caller_crypto,
                     caller_id,
@@ -176,11 +174,11 @@ impl SipServer {
             .iter()
             .map(|reg| {
                 let rx = cancel_rx.clone();
-                let cap = capture.clone();
+                let rec = recorder.clone();
                 Box::pin(self.try_bridge(
                     reg,
                     call_id,
-                    cap,
+                    rec,
                     offer,
                     caller_crypto,
                     caller_id,
@@ -266,7 +264,7 @@ impl SipServer {
         &self,
         callee: &Registration,
         call_id: Uuid,
-        capture: Option<rtp::Capture>,
+        recorder: Option<Recorder>,
         offer: &codec::AudioMedia,
         caller_crypto: Option<&sdes::CryptoAttr>,
         caller_id: CallerId<'_>,
@@ -464,7 +462,7 @@ impl SipServer {
                 "SRTP bridge: caller leg encrypted; callee leg {}",
                 if srtp_b.is_some() { "encrypted" } else { "plaintext (callee declined)" });
         }
-        let bridge = pending.start(capture, srtp_a, srtp_b, self.moh_loop_for(&sel_codec));
+        let bridge = pending.start(recorder, srtp_a, srtp_b, self.moh_loop_for(&sel_codec));
 
         let leg = CalleeLeg {
             addr,
@@ -492,7 +490,7 @@ impl SipServer {
         gateway: &Gateway,
         e164: &str,
         call_id: Uuid,
-        capture: Option<rtp::Capture>,
+        recorder: Option<Recorder>,
         offer: &codec::AudioMedia,
         caller_crypto: Option<&sdes::CryptoAttr>,
     ) -> Option<(
@@ -678,7 +676,7 @@ impl SipServer {
         tracing::info!(%call_id, gateway = %gw_address, %e164, leg_b_port = pending.leg_b_port,
             codec = %sel_codec.name, srtp = leg_a_crypto.is_some(), carrier_srtp = srtp_b.is_some(),
             "outbound trunk: call placed to carrier");
-        let bridge = pending.start(capture, srtp_a, srtp_b, self.moh_loop_for(&sel_codec));
+        let bridge = pending.start(recorder, srtp_a, srtp_b, self.moh_loop_for(&sel_codec));
 
         let leg = CalleeLeg {
             addr,
@@ -700,19 +698,6 @@ impl SipServer {
     /// mid-dialog correctness (route sets, contact refresh) is still out of scope.
     pub(super) async fn send_bye_to_leg(&self, leg: &CalleeLeg) {
         bye_leg(self.media_ip, leg).await;
-    }
-
-    /// Persist captured caller audio as a call [`Recording`], fire-and-forget off the BYE path.
-    pub(super) fn spawn_save_recording(&self, call_id: Uuid, bytes: Vec<u8>) {
-        let recordings = self.recordings.clone();
-        let tenant = self.default_tenant;
-        let n = bytes.len();
-        tokio::spawn(async move {
-            match recordings.save(tenant, call_id, &bytes).await {
-                Ok(_) => tracing::info!(%call_id, bytes = n, "call recording saved"),
-                Err(e) => tracing::warn!(error = %e, %call_id, "saving call recording failed"),
-            }
-        });
     }
 }
 

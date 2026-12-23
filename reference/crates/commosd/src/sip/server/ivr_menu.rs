@@ -100,8 +100,6 @@ impl SipServer {
                     },
                     callee: None,
                     caller: None,
-                    capture: None,
-                    voicemail: None,
                     info_tx: Some(info_tx),
                     answer_sdp: sdp.clone(),
                 },
@@ -157,7 +155,7 @@ impl SipServer {
                     )
                     .await;
                 }
-                let capture: rtp::Capture = Arc::new(Mutex::new(Vec::new()));
+                let capture: ivr::Capture = Arc::new(Mutex::new(Vec::new()));
                 ivr::record_until_stop(&sock, cfg.te_pt, &capture, &mut stop_rx, IVR_VOICEMAIL_MAX)
                     .await;
                 let audio = std::mem::take(&mut *capture.lock().expect("capture mutex"));

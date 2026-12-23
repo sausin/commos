@@ -544,11 +544,11 @@ pub fn provisioning_guide(
         // whatever filename the phone asks for.
         dhcp_option_67: String::new(),
         dhcp_dnsmasq: vec![
-            format!("# dnsmasq: point phones at CommOS for auto-provisioning."),
-            format!("# Option 66 is the config-server path (keep the trailing slash). Each phone"),
-            format!("# appends its OWN filename — Grandstream cfg<mac>.xml, others <mac>.cfg — and"),
-            format!("# CommOS serves every one of those, so no per-MAC bootfile (option 67) is"),
-            format!("# needed; dnsmasq can't expand a {{mac}} macro there anyway."),
+            "# dnsmasq: point phones at CommOS for auto-provisioning.".to_string(),
+            "# Option 66 is the config-server path (keep the trailing slash). Each phone".to_string(),
+            "# appends its OWN filename — Grandstream cfg<mac>.xml, others <mac>.cfg — and".to_string(),
+            "# CommOS serves every one of those, so no per-MAC bootfile (option 67) is".to_string(),
+            "# needed; dnsmasq can't expand a {mac} macro there anyway.".to_string(),
             format!("dhcp-option=66,\"{provisioning_url}/\""),
         ],
         dns_bind_zone: vec![

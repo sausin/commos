@@ -11,7 +11,8 @@
 //! scoped** and the `<id>` must be a UUID, so a crafted URI can neither escape the object
 //! root (no `..` traversal) nor reach another tenant's bytes.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use axum::async_trait;
 
@@ -34,6 +35,14 @@ pub trait ObjectStore: Send + Sync {
     /// Store `bytes` for `(tenant, id)`; returns the addressable URI to persist on the
     /// Object metadata.
     async fn put(&self, tenant: Uuid, id: Uuid, bytes: &[u8]) -> Result<String, ObjectStoreError>;
+    /// Store the file at `path` without loading it into memory. A local backend may move the
+    /// file, so afterwards `path` may or may not exist. Safe to repeat after a failure.
+    async fn put_file(&self, tenant: Uuid, id: Uuid, path: &Path) -> Result<String, ObjectStoreError>;
+    /// Open the blob at `uri` for streaming, if this backend keeps it as a local file; `None`
+    /// means use [`get`](Self::get).
+    async fn open(&self, _tenant: Uuid, _uri: &str) -> Result<Option<tokio::fs::File>, ObjectStoreError> {
+        Ok(None)
+    }
     /// Fetch the bytes at `uri`, which must belong to `tenant`.
     async fn get(&self, tenant: Uuid, uri: &str) -> Result<Vec<u8>, ObjectStoreError>;
     /// Delete the bytes at `uri`. Returns whether a blob was removed.
@@ -43,24 +52,47 @@ pub trait ObjectStore: Send + Sync {
 /// Local-filesystem [`ObjectStore`]: one file per blob under `<root>/<tenant>/<id>`.
 pub struct LocalObjectStore {
     root: PathBuf,
+    scheme: &'static str,
+    /// Fail rather than create `root` (an operator's mount that may be absent).
+    root_must_exist: bool,
 }
+
+/// URI scheme of blobs under the operator's `recordings_dir`.
+const RECORDINGS_SCHEME: &str = "recordings://";
 
 impl LocalObjectStore {
     /// Objects are stored under `<data_dir>/objects`.
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        LocalObjectStore { root: root.into() }
+        LocalObjectStore { root: root.into(), scheme: "local://", root_must_exist: false }
     }
 
-    /// Build the `local://<tenant>/<id>` URI for a blob.
-    fn uri_for(tenant: Uuid, id: Uuid) -> String {
-        format!("local://{tenant}/{id}")
+    /// The operator's `recordings_dir`, addressed as `recordings://<tenant>/<id>`. The directory
+    /// is never created: if it is missing the share is not mounted, and writing there would fill
+    /// the local disk instead.
+    pub fn recordings(root: impl Into<PathBuf>) -> Self {
+        LocalObjectStore { root: root.into(), scheme: RECORDINGS_SCHEME, root_must_exist: true }
+    }
+
+    /// Create the tenant's directory and return it.
+    async fn tenant_dir(&self, tenant: Uuid) -> std::io::Result<PathBuf> {
+        if self.root_must_exist {
+            tokio::fs::metadata(&self.root).await?;
+        }
+        let dir = self.root.join(tenant.to_string());
+        tokio::fs::create_dir_all(&dir).await?;
+        Ok(dir)
+    }
+
+    /// Build the `<scheme><tenant>/<id>` URI for a blob.
+    fn uri_for(&self, tenant: Uuid, id: Uuid) -> String {
+        format!("{}{tenant}/{id}", self.scheme)
     }
 
     /// Resolve a `local://<tenant>/<id>` URI to its on-disk path, enforcing tenant scope and
     /// rejecting anything that isn't exactly `tenant`/`uuid` (no traversal, no cross-tenant).
     fn path_for(&self, tenant: Uuid, uri: &str) -> Result<PathBuf, ObjectStoreError> {
         let rest = uri
-            .strip_prefix("local://")
+            .strip_prefix(self.scheme)
             .ok_or_else(|| ObjectStoreError::InvalidUri(uri.to_string()))?;
         let (t, id) = rest
             .split_once('/')
@@ -78,15 +110,40 @@ impl LocalObjectStore {
 #[async_trait]
 impl ObjectStore for LocalObjectStore {
     async fn put(&self, tenant: Uuid, id: Uuid, bytes: &[u8]) -> Result<String, ObjectStoreError> {
-        let dir = self.root.join(tenant.to_string());
-        tokio::fs::create_dir_all(&dir)
-            .await
-            .map_err(|e| ObjectStoreError::Backend(e.to_string()))?;
+        let dir =
+            self.tenant_dir(tenant).await.map_err(|e| ObjectStoreError::Backend(e.to_string()))?;
         let path = dir.join(id.to_string());
         tokio::fs::write(&path, bytes)
             .await
             .map_err(|e| ObjectStoreError::Backend(e.to_string()))?;
-        Ok(Self::uri_for(tenant, id))
+        Ok(self.uri_for(tenant, id))
+    }
+
+    async fn put_file(&self, tenant: Uuid, id: Uuid, path: &Path) -> Result<String, ObjectStoreError> {
+        let store = async {
+            let dest = self.tenant_dir(tenant).await?.join(id.to_string());
+            if tokio::fs::rename(path, &dest).await.is_ok() {
+                return Ok(());
+            }
+            if !tokio::fs::try_exists(path).await? && tokio::fs::try_exists(&dest).await? {
+                return Ok(()); // an earlier attempt already moved it
+            }
+            // Different filesystem: copy beside the destination, then swap it in whole.
+            let tmp = dest.with_extension("tmp");
+            tokio::fs::copy(path, &tmp).await?;
+            tokio::fs::File::options().write(true).open(&tmp).await?.sync_all().await?;
+            tokio::fs::rename(&tmp, &dest).await
+        };
+        store.await.map_err(|e: std::io::Error| ObjectStoreError::Backend(e.to_string()))?;
+        Ok(self.uri_for(tenant, id))
+    }
+
+    async fn open(&self, tenant: Uuid, uri: &str) -> Result<Option<tokio::fs::File>, ObjectStoreError> {
+        match tokio::fs::File::open(self.path_for(tenant, uri)?).await {
+            Ok(f) => Ok(Some(f)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(ObjectStoreError::NotFound),
+            Err(e) => Err(ObjectStoreError::Backend(e.to_string())),
+        }
     }
 
     async fn get(&self, tenant: Uuid, uri: &str) -> Result<Vec<u8>, ObjectStoreError> {
@@ -105,6 +162,38 @@ impl ObjectStore for LocalObjectStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(ObjectStoreError::Backend(e.to_string())),
         }
+    }
+}
+
+/// The default store plus the operator's `recordings_dir`: new blobs go to the default, and
+/// existing ones are found by their URI scheme.
+pub struct WithRecordingsDir {
+    pub default: Arc<dyn ObjectStore>,
+    pub recordings: Arc<dyn ObjectStore>,
+}
+
+impl WithRecordingsDir {
+    fn holding(&self, uri: &str) -> &dyn ObjectStore {
+        if uri.starts_with(RECORDINGS_SCHEME) { &*self.recordings } else { &*self.default }
+    }
+}
+
+#[async_trait]
+impl ObjectStore for WithRecordingsDir {
+    async fn put(&self, tenant: Uuid, id: Uuid, bytes: &[u8]) -> Result<String, ObjectStoreError> {
+        self.default.put(tenant, id, bytes).await
+    }
+    async fn put_file(&self, tenant: Uuid, id: Uuid, path: &Path) -> Result<String, ObjectStoreError> {
+        self.default.put_file(tenant, id, path).await
+    }
+    async fn open(&self, tenant: Uuid, uri: &str) -> Result<Option<tokio::fs::File>, ObjectStoreError> {
+        self.holding(uri).open(tenant, uri).await
+    }
+    async fn get(&self, tenant: Uuid, uri: &str) -> Result<Vec<u8>, ObjectStoreError> {
+        self.holding(uri).get(tenant, uri).await
+    }
+    async fn delete(&self, tenant: Uuid, uri: &str) -> Result<bool, ObjectStoreError> {
+        self.holding(uri).delete(tenant, uri).await
     }
 }
 
@@ -199,6 +288,43 @@ impl ObjectStore for S3ObjectStore {
         Ok(self.uri_for(tenant, id))
     }
 
+    async fn put_file(&self, tenant: Uuid, id: Uuid, path: &Path) -> Result<String, ObjectStoreError> {
+        use object_store::ObjectStore as _;
+        use tokio::io::AsyncReadExt;
+        /// S3's minimum part size; anything smaller is a plain PUT.
+        const PART: u64 = 5 * 1024 * 1024;
+        let be = |e: object_store::Error| ObjectStoreError::Backend(e.to_string());
+        let io = |e: std::io::Error| ObjectStoreError::Backend(e.to_string());
+
+        let mut file = tokio::fs::File::open(path).await.map_err(io)?;
+        if file.metadata().await.map_err(io)?.len() <= PART {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).await.map_err(io)?;
+            return self.put(tenant, id, &bytes).await;
+        }
+        let key = object_store::path::Path::from(format!("{tenant}/{id}"));
+        let upload = self.inner.put_multipart(&key).await.map_err(be)?;
+        let mut upload = object_store::WriteMultipart::new(upload);
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            // One part in flight at a time keeps memory to a couple of parts.
+            let read = match upload.wait_for_capacity(1).await {
+                Ok(()) => file.read(&mut buf).await.map_err(io),
+                Err(e) => Err(be(e)),
+            };
+            match read {
+                Ok(0) => break,
+                Ok(n) => upload.write(&buf[..n]),
+                Err(e) => {
+                    let _ = upload.abort().await;
+                    return Err(e);
+                }
+            }
+        }
+        upload.finish().await.map_err(be)?;
+        Ok(self.uri_for(tenant, id))
+    }
+
     async fn get(&self, tenant: Uuid, uri: &str) -> Result<Vec<u8>, ObjectStoreError> {
         use object_store::ObjectStore as _;
         let path = object_store::path::Path::from(self.key_from_uri(tenant, uri)?);
@@ -245,6 +371,37 @@ mod tests {
         assert!(matches!(store.get(t, &uri).await, Err(ObjectStoreError::NotFound)));
         // Deleting a missing blob is a clean `false`, not an error.
         assert!(!store.delete(t, &uri).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn recordings_dir_is_routed_by_scheme_and_never_created() {
+        let (main, nas, src) = (tmp_root(), tmp_root(), tmp_root());
+        let recordings: Arc<dyn ObjectStore> = Arc::new(LocalObjectStore::recordings(&nas));
+        let store = WithRecordingsDir {
+            default: Arc::new(LocalObjectStore::new(&main)),
+            recordings: recordings.clone(),
+        };
+        let (t, id) = (Uuid::now_v7(), Uuid::now_v7());
+        std::fs::write(&src, b"audio").unwrap();
+
+        // Not mounted: refused, the source survives, and the directory is not created.
+        assert!(recordings.put_file(t, id, &src).await.is_err());
+        assert!(src.exists() && !nas.exists());
+
+        std::fs::create_dir(&nas).unwrap();
+        let uri = recordings.put_file(t, id, &src).await.unwrap();
+        assert_eq!(uri, format!("recordings://{t}/{id}"));
+        assert_eq!(recordings.put_file(t, id, &src).await.unwrap(), uri, "repeatable once moved");
+        assert_eq!(store.get(t, &uri).await.unwrap(), b"audio");
+        assert!(store.open(t, &uri).await.unwrap().is_some());
+        assert!(matches!(store.get(Uuid::now_v7(), &uri).await, Err(ObjectStoreError::NotFound)));
+
+        let other = store.put(t, Uuid::now_v7(), b"x").await.unwrap();
+        assert!(other.starts_with("local://"), "everything else stays in the default store");
+        assert!(store.delete(t, &uri).await.unwrap());
+        for d in [main, nas] {
+            std::fs::remove_dir_all(d).ok();
+        }
     }
 
     #[cfg(feature = "s3")]

@@ -29,6 +29,7 @@ use crate::control::dialplan;
 use crate::control::ivr::IvrService;
 use crate::control::objects::ObjectService;
 use crate::control::recordings::RecordingService;
+use crate::recorder::Recorder;
 use crate::control::registrations::{Registration, RegistrationRegistry};
 use crate::control::routing::Routing;
 use crate::control::voicemail::VoicemailService;
@@ -194,13 +195,6 @@ struct Dialog {
     /// *callee* can be propagated to the caller and hang its phone up too. `None` for
     /// echo/voicemail/IVR dialogs (there is no second party to originate a BYE).
     caller: Option<CalleeLeg>,
-    /// Shared RTP capture buffer when recording is on; `None` when the call is not recorded.
-    /// On hangup the buffer's bytes are persisted as a [`Recording`] — or, when `voicemail`
-    /// is set, as a [`Voicemail`].
-    capture: Option<rtp::Capture>,
-    /// Set when this dialog is a voicemail (the callee did not answer or is offline); drives
-    /// voicemail storage + MWI on hangup instead of ordinary call recording.
-    voicemail: Option<VoicemailBox>,
     /// For an active IVR dialog, the channel that injects SIP INFO DTMF digits into the running
     /// menu session; `None` for echo/bridge/voicemail dialogs.
     info_tx: Option<tokio::sync::mpsc::UnboundedSender<char>>,
@@ -245,9 +239,9 @@ pub struct SipServer {
     realm: String,
     /// Nonces we have issued → their replay-protection state. In-memory; a restart re-challenges.
     nonces: Arc<Mutex<HashMap<String, NonceState>>>,
-    /// Record calls (Volume 7): capture the caller's RTP audio and persist it on hangup.
+    /// Record calls (Volume 7): stream the caller's RTP audio to storage.
     record_calls: bool,
-    /// Recording service used to store captured audio when `record_calls` is on.
+    /// Recording service that streams audio to storage when `record_calls` is on.
     recordings: RecordingService,
     /// Take a voicemail when an internal callee does not answer / is offline (Volume 7).
     voicemail_enabled: bool,
