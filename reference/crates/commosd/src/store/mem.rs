@@ -1041,6 +1041,28 @@ impl Store for MemStore {
         Ok(page_from(&g.recording_order, |k| g.recordings.get(k).cloned(), tenant, limit, cursor))
     }
 
+    async fn oldest_recordings(&self, after: Option<Uuid>, limit: usize) -> Result<Vec<Recording>, StoreError> {
+        let g = self.inner.lock().expect("store mutex not poisoned");
+        let mut recs: Vec<Recording> = g
+            .recordings
+            .values()
+            .filter(|r| after.is_none_or(|a| r.base.id.as_uuid() > a.as_uuid()))
+            .cloned()
+            .collect();
+        recs.sort_by_key(|r| r.base.id.as_uuid());
+        recs.truncate(limit);
+        Ok(recs)
+    }
+    async fn delete_recording(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
+        let mut g = self.inner.lock().expect("store mutex not poisoned");
+        let key = (tenant, id);
+        let removed = g.recordings.remove(&key).is_some();
+        if removed {
+            g.recording_order.retain(|k| k != &key);
+        }
+        Ok(removed)
+    }
+
     async fn get_voicemail(&self, tenant: Uuid, id: Uuid) -> Result<Option<Voicemail>, StoreError> {
         let g = self.inner.lock().expect("store mutex not poisoned");
         Ok(g.voicemails.get(&(tenant, id)).cloned())

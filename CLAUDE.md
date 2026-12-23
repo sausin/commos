@@ -106,7 +106,9 @@ Config file itself is found via `default_config_path()` in `main.rs` (`$COMMOS_C
   resolves the mailbox → `smtp.mailboxes` recipient and emails a WAV). Config: `smtp:` section.
 - **Call recording** — `recorder.rs` (per-call chunks → bounded queue → one writer thread → spool
   file; the relay never blocks on storage, and dropping the last `Recorder` finishes the file) +
-  `control/recordings.rs` (moves it to object storage or `recordings_dir`, indexes it, retries).
+  `control/recordings.rs` (moves it to object storage or `recordings_dir`, indexes it, retries;
+  deletes old ones only if `recordings_keep_days` is set). `audio.rs` names the stored codec and adds
+  the WAV header on download.
 - **Provisioning** — `api/provision.rs` (per-vendor phone configs: Yealink/Grandstream/generic,
   incl. NTP + timezone, voicemail Message-key code `*97`, Grandstream TR-069 off (`P1409=0`, kills
   the "CPE connection failed" warning), and optional web-UI lockdown via `phone_admin_password`

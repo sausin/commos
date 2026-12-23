@@ -126,19 +126,25 @@ pub async fn get_object_content(
             (header::CONTENT_DISPOSITION, "attachment".to_string()),
             (header::CONTENT_LENGTH, obj.bytes.to_string()),
         ],
-        blob_body(blob),
+        blob_body(Vec::new(), blob),
     ))
 }
 
-/// A response body for `blob`; a file is read as the client consumes it, not loaded whole (a long
+/// A response body of `head` followed by `blob`; a file is read as the client consumes it, not loaded whole (a long
 /// recording can run to hundreds of megabytes).
-pub(super) fn blob_body(blob: Blob) -> Body {
+pub(super) fn blob_body(mut head: Vec<u8>, blob: Blob) -> Body {
     let mut file = match blob {
-        Blob::Bytes(b) => return Body::from(b),
+        Blob::Bytes(b) => {
+            head.extend_from_slice(&b);
+            return Body::from(head);
+        }
         Blob::File(f) => f,
     };
     let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Vec<u8>>>(2);
     tokio::spawn(async move {
+        if !head.is_empty() && tx.send(Ok(head)).await.is_err() {
+            return;
+        }
         loop {
             let mut buf = Vec::with_capacity(64 * 1024);
             let read = file.read_buf(&mut buf).await;

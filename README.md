@@ -110,7 +110,8 @@ list:
   immutable, append-only revision history, and a **media runtime** that plays prompts and
   collects **DTMF** (RFC 4733 telephone-events *and* SIP INFO) to route a caller — e.g. to
   voicemail.
-- **Recording** — call audio captured as-is and stored as an object, with a retrieval API.
+- **Recording** — call audio captured as-is and stored as an object, downloadable as WAV. Kept until
+  you choose otherwise (`recordings_keep_days`); pauses when the disk is nearly full.
 - **Zero-touch provisioning** — an onboarding wizard that discovers phones from the ARP table,
   proposes an extension/network plan, and generates DNS + DHCP-option-66 config so phones
   provision themselves from `GET /provision/{mac}.cfg`.

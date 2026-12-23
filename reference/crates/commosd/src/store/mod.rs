@@ -343,6 +343,11 @@ pub trait Store: Send + Sync {
         cursor: Option<String>,
     ) -> Result<Page<Recording>, StoreError>;
 
+    /// Up to `limit` recordings of **every** tenant with an id after `after`, oldest first.
+    async fn oldest_recordings(&self, after: Option<Uuid>, limit: usize) -> Result<Vec<Recording>, StoreError>;
+    /// Remove a recording's metadata row (its audio Object is deleted separately).
+    async fn delete_recording(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError>;
+
     async fn get_voicemail(&self, tenant: Uuid, id: Uuid) -> Result<Option<Voicemail>, StoreError>;
     async fn list_voicemails(
         &self,

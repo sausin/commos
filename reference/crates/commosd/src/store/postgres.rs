@@ -1206,6 +1206,20 @@ impl Store for PgStore {
         Ok(Page { items, next_cursor })
     }
 
+    async fn oldest_recordings(&self, after: Option<Uuid>, limit: usize) -> Result<Vec<Recording>, StoreError> {
+        let rows = sqlx::query("SELECT data FROM recordings WHERE id > $1 ORDER BY id ASC LIMIT $2")
+            .bind(after.map_or(uuid::Uuid::nil(), |id| id.as_uuid()))
+            .bind(limit as i64)
+            .fetch_all(&self.pool).await.map_err(be)?;
+        rows.iter().map(entity_from_row).collect()
+    }
+    async fn delete_recording(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
+        let res = sqlx::query("DELETE FROM recordings WHERE tenant_id = $1 AND id = $2")
+            .bind(tenant.as_uuid()).bind(id.as_uuid())
+            .execute(&self.pool).await.map_err(be)?;
+        Ok(res.rows_affected() > 0)
+    }
+
     async fn get_voicemail(&self, tenant: Uuid, id: Uuid) -> Result<Option<Voicemail>, StoreError> {
         let row = sqlx::query("SELECT data FROM voicemails WHERE tenant_id = $1 AND id = $2")
             .bind(tenant.as_uuid()).bind(id.as_uuid())

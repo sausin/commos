@@ -29,6 +29,7 @@ use crate::control::dialplan;
 use crate::control::ivr::IvrService;
 use crate::control::objects::ObjectService;
 use crate::control::recordings::RecordingService;
+use crate::audio::AudioFormat;
 use crate::recorder::Recorder;
 use crate::control::registrations::{Registration, RegistrationRegistry};
 use crate::control::routing::Routing;

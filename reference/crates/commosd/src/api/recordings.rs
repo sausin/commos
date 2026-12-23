@@ -1,10 +1,10 @@
 //! `/v1/recordings` — the call-recording surface (Volume 7; CMOS-02-DOM-013).
 //!
-//! List recordings, read one's metadata, or download its audio. The audio is served **as
-//! captured** — the negotiated payload (G.711 μ-law) written byte-for-byte with **no
-//! transcoding** (the pure-Rust, no-codec-libs posture); the consumer decodes (e.g. a browser
-//! playing back `audio/basic`). Recordings are produced by the SIP media plane on hangup when
-//! `record_calls` is enabled; this surface is read-only. Tenant-scoped throughout.
+//! List recordings, read one's metadata, or download its audio as a WAV file. Audio is stored **as
+//! captured** — the negotiated payload with **no transcoding** (the pure-Rust, no-codec-libs
+//! posture); the bare payload is available from the linked Object (`/v1/objects/{id}/content`).
+//! Recordings are produced by the SIP media plane on hangup when `record_calls` is enabled; this
+//! surface is read-only. Tenant-scoped throughout.
 
 use axum::extract::{Path, Query, State};
 use axum::http::header;
@@ -18,6 +18,7 @@ use commos_core::entities::recording::Recording;
 use super::auth::TenantContext;
 use super::calls::ListParams;
 use super::problem::Problem;
+use crate::audio::AudioFormat;
 use crate::control::recordings::RecordingError;
 use crate::state::AppState;
 
@@ -61,12 +62,27 @@ pub async fn get_recording(
     Ok(Json(rec))
 }
 
-/// `GET /v1/recordings/{id}/content` — download the captured audio (`audio/basic`, as-is).
+/// `GET /v1/recordings/{id}/content` — download the audio as a WAV file. The audio inside is what
+/// was captured; only a header is added. Audio in a codec WAV cannot carry is sent as captured.
 pub async fn get_recording_content(
     State(st): State<AppState>,
     t: TenantContext,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, Problem> {
-    let (_rec, blob) = st.recordings.open_audio(t.tenant_id, rid(&id)?).await.map_err(rerr)?;
-    Ok(([(header::CONTENT_TYPE, "audio/basic")], super::objects::blob_body(blob)))
+    let id = rid(&id)?;
+    let (obj, blob) = st.recordings.open_audio(t.tenant_id, id).await.map_err(rerr)?;
+    let format = AudioFormat::from_content_type(obj.content_type.as_deref().unwrap_or_default());
+    let (head, content_type, ext) = match format.wav_header(obj.bytes) {
+        Some(head) => (head, "audio/wav", "wav"),
+        None => (Vec::new(), format.content_type(), "raw"),
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, content_type.to_string()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"recording-{id}.{ext}\"")),
+            (header::CONTENT_LENGTH, (head.len() as u64 + obj.bytes).to_string()),
+        ],
+        super::objects::blob_body(head, blob),
+    ))
 }

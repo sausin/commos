@@ -462,6 +462,9 @@ impl SipServer {
                 "SRTP bridge: caller leg encrypted; callee leg {}",
                 if srtp_b.is_some() { "encrypted" } else { "plaintext (callee declined)" });
         }
+        if let Some(rec) = &recorder {
+            rec.set_format(AudioFormat::from_codec(&sel_codec.name));
+        }
         let bridge = pending.start(recorder, srtp_a, srtp_b, self.moh_loop_for(&sel_codec));
 
         let leg = CalleeLeg {
@@ -676,6 +679,9 @@ impl SipServer {
         tracing::info!(%call_id, gateway = %gw_address, %e164, leg_b_port = pending.leg_b_port,
             codec = %sel_codec.name, srtp = leg_a_crypto.is_some(), carrier_srtp = srtp_b.is_some(),
             "outbound trunk: call placed to carrier");
+        if let Some(rec) = &recorder {
+            rec.set_format(AudioFormat::from_codec(&sel_codec.name));
+        }
         let bridge = pending.start(recorder, srtp_a, srtp_b, self.moh_loop_for(&sel_codec));
 
         let leg = CalleeLeg {

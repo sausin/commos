@@ -2,18 +2,19 @@
 //! [`Recording`] (Volume 7 recording; CMOS-02-DOM-013).
 //!
 //! Recording stores the media **as-is** — the negotiated payload (G.711 / PCMU) is written
-//! byte-for-byte with **no transcoding** (the pure-Rust, no-codec-libs posture; the consumer
-//! decodes, e.g. in the browser). The raw μ-law stream is stored as an `audio/basic` Object
-//! (RFC 2046: 8 kHz mono μ-law); the [`Recording`] links it back to its [`Call`].
+//! byte-for-byte with **no transcoding** (the pure-Rust, no-codec-libs posture). The Object's
+//! content type says which codec it is ([`crate::audio`]); the [`Recording`] links it back to its
+//! [`Call`].
 //!
 //! The audio is already on disk when a call ends ([`crate::recorder`] streams it there); this
-//! service moves it to its final place and indexes it, retrying until that succeeds.
+//! service moves it to its final place and indexes it, retrying until that succeeds. If the
+//! operator opted in, it also deletes recordings past a chosen age.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use commos_core::common::Uuid;
+use commos_core::common::{Timestamp, Uuid};
 use commos_core::entities::object::{Object, ObjectKind};
 use commos_core::entities::recording::Recording;
 use commos_core::event::{Correlation, Envelope};
@@ -25,11 +26,13 @@ use crate::recorder::{Finished, Recorder, RecordingWriter, SpoolRoot};
 use crate::relay::RelaySignal;
 use crate::store::{Page, Store, StoreError, Tx};
 
-/// G.711 (PCMU/PCMA) is 8 kHz mono, one byte per sample → 8000 bytes per second. Used to
-/// derive a recording's duration from its byte length.
-const G711_BYTES_PER_SEC: u64 = 8000;
 /// How often recordings that could not be stored (e.g. the NAS is offline) are tried again.
 const RETRY_INTERVAL: Duration = Duration::from_secs(60);
+/// How often expired recordings are looked for, and how long after startup the first time: a
+/// Raspberry Pi has no clock of its own, so give it time to learn the date.
+const EXPIRY_INTERVAL: Duration = Duration::from_secs(3600);
+const EXPIRY_DELAY: Duration = Duration::from_secs(300);
+const EXPIRY_BATCH: usize = 200;
 
 #[derive(Debug, thiserror::Error)]
 pub enum RecordingError {
@@ -112,16 +115,16 @@ impl RecordingService {
                 .put_file(key.tenant, key.object_id, &f.path)
                 .await
                 .map_err(ObjectError::from)?;
-            // The captured payload is stored verbatim (no transcode). audio/basic == G.711 μ-law.
+            // The captured payload is stored verbatim (no transcode).
             let mut obj =
                 Object::new(key.tenant, ObjectKind::Recording, uri.clone(), f.bytes, f.sha256.clone());
             obj.base.id = key.object_id;
-            obj.content_type = Some("audio/basic".into());
+            obj.content_type = Some(key.format.content_type().into());
 
             let mut rec = Recording::new(key.tenant, key.object_id);
             rec.call_id = Some(key.call_id);
             rec.bytes = Some(f.bytes);
-            rec.duration_ms = Some(f.bytes * 1000 / G711_BYTES_PER_SEC);
+            rec.duration_ms = key.format.duration_ms(f.bytes);
 
             let ctx = Correlation::root(key.tenant);
             let ev = Envelope::new(
@@ -164,11 +167,65 @@ impl RecordingService {
         Ok(self.store.list_recordings(tenant, limit, cursor).await?)
     }
 
-    /// Fetch a recording's metadata and its audio (from the linked Object).
-    pub async fn open_audio(&self, tenant: Uuid, id: Uuid) -> Result<(Recording, Blob), RecordingError> {
+    /// Fetch a recording's audio and the Object that describes it.
+    pub async fn open_audio(&self, tenant: Uuid, id: Uuid) -> Result<(Object, Blob), RecordingError> {
         let rec = self.get(tenant, id).await?;
-        let (_obj, blob) = self.objects.open(tenant, rec.object_id).await?;
-        Ok((rec, blob))
+        Ok(self.objects.open(tenant, rec.object_id).await?)
+    }
+
+    /// Delete recordings older than `days`, now and then for as long as the daemon runs.
+    pub fn start_expiry(&self, days: u32) {
+        let svc = self.clone();
+        tokio::spawn(async move {
+            let first = tokio::time::Instant::now() + EXPIRY_DELAY;
+            let mut tick = tokio::time::interval_at(first, EXPIRY_INTERVAL);
+            loop {
+                tick.tick().await;
+                let now = Timestamp::now().into_offset();
+                // An age reaching past the start of the calendar expires nothing.
+                let Some(cutoff) = now.checked_sub(time::Duration::days(days.into())) else { continue };
+                match svc.delete_older_than(Timestamp::from_offset(cutoff)).await {
+                    Ok((0, 0)) => {}
+                    Ok((deleted, 0)) => tracing::info!(deleted, days, "deleted old call recordings"),
+                    Ok((deleted, failed)) => tracing::warn!(deleted, failed, days,
+                        "some old call recordings could not be deleted; will retry"),
+                    Err(e) => tracing::warn!(error = %e, "looking for old call recordings failed; will retry"),
+                }
+            }
+        });
+    }
+
+    /// Delete every recording made before `cutoff`; returns how many were deleted and how many
+    /// could not be. One that fails (e.g. the NAS is offline) stays listed for the next attempt.
+    async fn delete_older_than(&self, cutoff: Timestamp) -> Result<(usize, usize), RecordingError> {
+        let (mut deleted, mut failed, mut after) = (0, 0, None);
+        loop {
+            let batch = self.store.oldest_recordings(after, EXPIRY_BATCH).await?;
+            let Some(last) = batch.last() else { return Ok((deleted, failed)) };
+            after = Some(last.base.id);
+            for rec in &batch {
+                if rec.base.created_at >= cutoff {
+                    return Ok((deleted, failed));
+                }
+                match self.delete(rec).await {
+                    Ok(()) => deleted += 1,
+                    Err(e) => {
+                        tracing::debug!(error = %e, recording_id = %rec.base.id, "cannot delete old recording");
+                        failed += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Delete the audio first, so a failure never leaves audio that nothing refers to.
+    async fn delete(&self, rec: &Recording) -> Result<(), RecordingError> {
+        match self.objects.delete(rec.base.tenant_id, rec.object_id).await {
+            Ok(()) | Err(ObjectError::NotFound) => {}
+            Err(e) => return Err(e.into()),
+        }
+        self.store.delete_recording(rec.base.tenant_id, rec.base.id).await?;
+        Ok(())
     }
 }
 
@@ -184,9 +241,10 @@ async fn remove_if_present(path: PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::AudioFormat;
     use crate::objectstore::{LocalObjectStore, WithRecordingsDir};
     use crate::recorder::tests::{root, tmp};
-    use crate::store::MemStore;
+    use crate::store::{MemStore, SqliteStore};
     use tokio::io::AsyncReadExt;
 
     async fn read(blob: Blob) -> Vec<u8> {
@@ -222,13 +280,65 @@ mod tests {
         svc.start(vec![root(&dir, false)], "n".into()).unwrap();
 
         // 16000 bytes of "audio" → 2 seconds of G.711.
-        svc.recorder(t, call).unwrap().write(&[0x7f; 16000]);
+        let recorder = svc.recorder(t, call).unwrap();
+        recorder.set_format(AudioFormat::Alaw);
+        recorder.write(&[0x7f; 16000]);
+        drop(recorder);
         let rec = wait_for_one(&svc, t).await;
         assert_eq!((rec.call_id, rec.bytes, rec.duration_ms), (Some(call), Some(16000), Some(2000)));
-        let (_, blob) = svc.open_audio(t, rec.base.id).await.unwrap();
+        let (obj, blob) = svc.open_audio(t, rec.base.id).await.unwrap();
+        assert_eq!(obj.content_type.as_deref(), Some("audio/pcma"));
         assert_eq!(read(blob).await, vec![0x7f; 16000]);
         assert_eq!(store.peek_outbox(10).await.unwrap().len(), 1, "RecordingUploaded queued");
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Only recordings past the cutoff go, for every tenant, and one whose audio cannot be reached
+    /// stays listed until it can.
+    #[tokio::test]
+    async fn expiry_deletes_old_recordings_and_keeps_what_it_cannot_reach() {
+        check_expiry(Arc::new(MemStore::new())).await;
+        let db = tmp("expire-db");
+        check_expiry(Arc::new(SqliteStore::connect(db.to_str().unwrap()).await.unwrap())).await;
+        std::fs::remove_file(db).ok();
+    }
+
+    async fn check_expiry(store: Arc<dyn Store>) {
+        let nas = tmp("expire");
+        std::fs::create_dir(&nas).unwrap();
+        let blob: Arc<dyn ObjectStore> = Arc::new(LocalObjectStore::recordings(&nas));
+        let objects = ObjectService::new(blob.clone(), store.clone(), RelaySignal::new());
+        let svc = RecordingService::new(objects.clone(), blob, store.clone(), RelaySignal::new());
+
+        let day = |n: i64| Timestamp::from_offset(Timestamp::now().into_offset() - time::Duration::days(n));
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        // Oldest first, as ids are; more than one batch.
+        let mut ages = vec![(a, 40), (b, 31), (a, 29), (b, 0)];
+        ages.splice(0..0, std::iter::repeat_n((a, 50), EXPIRY_BATCH));
+        for (t, age) in ages {
+            let obj = objects.put(t, ObjectKind::Recording, None, b"audio").await.unwrap();
+            let mut rec = Recording::new(t, obj.base.id);
+            rec.base.created_at = day(age);
+            store.commit(Tx { recordings: vec![rec], ..Default::default() }).await.unwrap();
+        }
+        let files = |t: Uuid| std::fs::read_dir(nas.join(t.to_string())).unwrap().count();
+
+        let away = nas.with_extension("away");
+        std::fs::rename(&nas, &away).unwrap();
+        assert_eq!(svc.delete_older_than(day(30)).await.unwrap(), (0, EXPIRY_BATCH + 2));
+        std::fs::create_dir(&nas).unwrap(); // the bare mount point is not the share either
+        assert_eq!(svc.delete_older_than(day(30)).await.unwrap(), (0, EXPIRY_BATCH + 2));
+        std::fs::remove_dir(&nas).unwrap();
+        std::fs::rename(&away, &nas).unwrap();
+
+        assert_eq!(svc.delete_older_than(day(30)).await.unwrap(), (EXPIRY_BATCH + 2, 0));
+        assert_eq!((files(a), files(b)), (1, 1));
+        for t in [a, b] {
+            assert_eq!(svc.list(t, 50, None).await.unwrap().items.len(), 1);
+            assert_eq!(objects.list(t, 50, None).await.unwrap().items.len(), 1);
+        }
+        assert_eq!(svc.delete_older_than(day(30)).await.unwrap(), (0, 0));
+        std::fs::remove_dir_all(nas).ok();
     }
 
     /// The NAS is away when a call ends: the recording waits locally, then moves over once the

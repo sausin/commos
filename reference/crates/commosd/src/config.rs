@@ -40,8 +40,7 @@ pub struct Config {
     pub sip_realm: String,
 
     /// Record calls (Volume 7). When `true`, the caller's audio is captured as-is (no
-    /// transcoding), streamed to storage during the call, and indexed as an `audio/basic`
-    /// recording on hangup. Default `false`.
+    /// transcoding), streamed to storage during the call, and indexed as a recording on hangup. Default `false`.
     #[serde(default)]
     pub record_calls: bool,
 
@@ -53,6 +52,18 @@ pub struct Config {
     /// made there should stay playable.
     #[serde(default)]
     pub recordings_dir: Option<String>,
+
+    /// Permanently delete call recordings once they are this many days old. Unset (the default) or
+    /// `0` keeps them forever. Applies to existing recordings too, and whether or not
+    /// `record_calls` is still on.
+    #[serde(default)]
+    pub recordings_keep_days: Option<u32>,
+
+    /// Stop recording new calls while less than this many megabytes are free where recordings are
+    /// written, so they cannot fill the disk the database lives on. Calls themselves carry on and
+    /// nothing is deleted. `0` turns the check off.
+    #[serde(default = "default_recordings_min_free_mb")]
+    pub recordings_min_free_mb: u64,
 
     /// Take a voicemail when an internal callee does not answer (Volume 7). When `true`
     /// (the default — voicemail is a core PBX feature), a call to a registered extension that
@@ -278,6 +289,11 @@ impl Config {
         self.recordings_dir.as_deref().map(str::trim).filter(|d| !d.is_empty())
     }
 
+    /// Age in days at which recordings are deleted, if the operator chose one.
+    pub fn recordings_keep_days(&self) -> Option<u32> {
+        self.recordings_keep_days.filter(|&d| d > 0)
+    }
+
     /// Root of the local object store, `{data_dir}/objects`.
     pub fn objects_dir(&self) -> String {
         format!("{}/objects", self.data_dir.trim_end_matches('/'))
@@ -424,6 +440,8 @@ impl Default for Config {
             sip_realm: default_sip_realm(),
             record_calls: false,
             recordings_dir: None,
+            recordings_keep_days: None,
+            recordings_min_free_mb: default_recordings_min_free_mb(),
             voicemail_enabled: true,
             on_decline: OnDecline::default(),
             no_answer_rings: default_no_answer_rings(),
@@ -490,6 +508,9 @@ fn default_sip_listen() -> Option<SocketAddr> {
     Some("0.0.0.0:5060".parse().expect("valid default SIP addr"))
 }
 
+fn default_recordings_min_free_mb() -> u64 {
+    500
+}
 fn default_sip_realm() -> String {
     "commos".to_string()
 }
