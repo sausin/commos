@@ -1,0 +1,94 @@
+/* What every page of CommOS looks like: a switchboard. A panel of green enamel carries what is going on,
+   a board of keys lies under it, and small lamps are the only thing that is coloured: they say how
+   something is doing, always with a shape and a word as well. */
+@font-face { font-family: "Atkinson Next"; src: url(/look/atkinson.woff2) format("woff2"); font-weight: 200 800; font-display: swap; }
+@font-face { font-family: "Atkinson Next"; src: url(/look/atkinson-ext.woff2) format("woff2"); font-weight: 200 800; font-display: swap;
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF; }
+:root {
+  color-scheme: light dark;
+  --band: #0e3b36; --band-2: #0a2f2b; --ivory: #f4efdf; --band-muted: #b9c7bc; --band-line: #2f615a;
+  --bg: #eeede6; --panel: #fbfaf5; --panel-2: #fbfaf5; --text: #14201c; --muted: #55615b; --border: #c9cec3; --edge: #8a938b;
+  --accent: #14201c; --on-accent: #fbfaf5;
+  --ok: #1b7a3e; --warn: #b8380f; --info: #1f5fa8; --purple: #1f5fa8; --grey: #5f6661; --err: #a3123a;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0b1210; --panel: #1d2722; --panel-2: #1d2722; --text: #e9ede6; --muted: #9ba59e; --border: #2a332e; --edge: #5e6a63;
+    --accent: #e9ede6; --on-accent: #0b1210;
+    --ok: #5fd38a; --warn: #ff8a5c; --info: #7db4f2; --purple: #7db4f2; --grey: #8e9690; --err: #ff8fa3;
+  }
+}
+/* On the green panel, in either theme. */
+.band, .key.lit {
+  --text: #f4efdf; --muted: #b9c7bc; --border: #2f615a; --edge: #4d7d75; --panel: #0e3b36; --panel-2: #154a44;
+  --accent: #f4efdf; --on-accent: #0e3b36;
+  --ok: #7fe0a6; --warn: #ffa27a; --info: #9cc8fa; --purple: #9cc8fa; --grey: #aeb7b1; --err: #ffb3c0;
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { margin: 0; padding: 0; }
+body {
+  font: 15px/1.47 "Atkinson Next", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  background: var(--bg); color: var(--text); overflow-x: clip;
+}
+h1, h2, h3, h4, p { margin: 0; }
+h2 { font-size: 19px; line-height: 1.25; font-weight: 700; letter-spacing: -.005em; }
+a { color: inherit; text-underline-offset: .18em; text-decoration-thickness: 1px; }
+a:hover { text-decoration-thickness: 2px; }
+.muted { color: var(--muted); }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+:focus-visible { outline: 3px solid var(--info); outline-offset: 2px; }
+
+.band { background: var(--band); color: var(--text); border-bottom: 1px solid var(--band-line); }
+
+/* Buttons are keys: a cap with a darker lower edge, that goes down when pressed. */
+button, .button {
+  font: inherit; font-size: 14px; font-weight: 600; line-height: 1.3; cursor: pointer; white-space: nowrap; text-decoration: none;
+  color: var(--text); background: var(--panel); border: 1px solid var(--edge); border-radius: 7px; padding: 7px 13px 9px;
+  box-shadow: inset 0 -2px 0 color-mix(in srgb, var(--edge) 45%, transparent); display: inline-block;
+}
+button:hover, .button:hover { border-color: var(--text); }
+button:active, .button:active { box-shadow: inset 0 2px 0 color-mix(in srgb, var(--edge) 45%, transparent); padding: 8px 13px; }
+button.primary, .button.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); box-shadow: none; }
+button.primary:hover { background: color-mix(in srgb, var(--accent) 86%, var(--bg)); }
+.band button.primary:hover { background: #fffaf0; }
+button.danger { color: var(--err); }
+button:disabled { opacity: .5; cursor: not-allowed; }
+button.link { background: none; border: 0; box-shadow: none; padding: 0; font: inherit; color: inherit; text-decoration: underline; text-underline-offset: .18em; white-space: normal; display: inline; }
+
+input, select, textarea {
+  font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--edge); border-radius: 7px;
+  padding: 9px 11px; width: 100%; min-width: 0;
+}
+input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
+input[type=checkbox], input[type=radio] { width: 18px; height: 18px; flex: none; accent-color: var(--accent); }
+
+/* How something is doing. Every state has a shape of its own. */
+.lamp { width: 12px; height: 12px; border-radius: 50%; flex: none; display: inline-block; background: var(--c, var(--grey)); }
+.lamp.ok { --c: var(--ok); }
+.lamp.warn { width: 14px; height: 14px; background: none; border: 4px solid var(--warn); }
+.lamp.purple { --c: var(--purple); border-radius: 0; background: linear-gradient(90deg, var(--c) 34%, transparent 34% 66%, var(--c) 66%); }
+.lamp.info { background: linear-gradient(90deg, var(--info) 50%, transparent 50%); border: 1.5px solid var(--info); }
+.lamp.grey { background: none; border: 1.5px dashed var(--grey); }
+.lamp.free { background: none; border: 1.5px solid var(--edge); }
+.lamp.err { --c: var(--err); border-radius: 0; clip-path: polygon(50% 4%, 100% 96%, 0 96%); }
+.badge { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 600; white-space: nowrap; flex: none; }
+
+/* A call is a cord between two jacks, and hangs the way the call does: tight while they talk, slack on
+   hold, dashed and not plugged in yet while it rings, and by itself when it is parked. */
+.cord { position: relative; height: 46px; }
+.cord svg { position: absolute; inset: 17px 13px 0; width: calc(100% - 26px); height: 28px; overflow: visible; }
+.cord path { fill: none; stroke: var(--ivory); stroke-width: 3; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+.cord.ringing path { stroke-dasharray: 7 8; }
+.cord .jack { position: absolute; top: 21px; width: 16px; height: 16px; border-radius: 50%; border: 2px solid var(--ivory); background: var(--band-2); }
+.cord .jack.in::after { content: ""; position: absolute; inset: 2px; border-radius: 50%; background: var(--ivory); }
+.cord .jack.b { right: 0; }
+.cord .says { position: absolute; left: 0; right: 0; top: 0; display: flex; justify-content: center; gap: 7px; align-items: center; font-size: 14px; line-height: 18px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.cord.held .says { top: 5px; }
+/* They are calling: it comes from their end. */
+.cord.theirs, .cord.theirs .says { transform: scaleX(-1); }
+
+@keyframes blink { 50% { opacity: .42; } }
+.ringing > .says .lamp, .ringing .jack.b, .key.rings .lamp { animation: blink 1s steps(1) infinite; }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }

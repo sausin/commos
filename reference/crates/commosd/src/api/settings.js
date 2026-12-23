@@ -395,8 +395,9 @@ function paintWizard() {
   const shown = step && step.options.filter(matters);
   wiz.node.className = "wizard";
   wiz.node.replaceChildren(
-    h("ol", { cls: "steps", "aria-label": "Steps" }, names.map((n, i) => h("li", { cls: i === at ? "on" : i < at ? "done" : null }, h("button", { type: "button", "aria-current": i === at ? "step" : null, disabled: quick && i > at, onclick: () => go(i) }, n)))),
-    h("section", { cls: "card" }, h("div", { cls: "page" },
+    h("ol", { cls: "steps", "aria-label": "Steps" }, names.map((n, i) => h("li", { cls: i === at ? "on" : i < at ? "done" : null }, h("button", { type: "button", "aria-current": i === at ? "step" : null, disabled: quick && i > at, onclick: () => go(i) }, n,
+      !quick && steps[i] && steps[i].options.some((o) => o.key in draft) && h("span", { cls: "touched" }, "changed"))))),
+    h("section", { cls: "page" },
       h("div", { cls: "hint" }, `Step ${at + 1} of ${names.length}`),
       last ? review() : [h("h2", { tabindex: "-1" }, step.title), step.about && h("p", { cls: "hint" }, step.about),
         step.kinds && answers({ key: "kind", label: step.title }, KINDS, kindOfPlace, (k) => { suit(k); wiz.wrong = null; paintWizard(); }),
@@ -405,7 +406,7 @@ function paintWizard() {
       h("div", { cls: "formacts" }, h("button", { type: "button", onclick: () => { if (changed().length && !confirm("Leave without saving?")) return; draft = {}; kindOfPlace = null; leave(); } }, "Cancel"), h("span", { style: "flex:1" }),
         at > 0 && h("button", { type: "button", id: "w-back", onclick: () => go(at - 1) }, "Back"),
         !last && !quick && changed().length > 0 && at < steps.length - 1 && h("button", { type: "button", id: "w-finish", onclick: () => go(steps.length) }, "Finish"),
-        last ? h("button", { type: "button", cls: "primary", onclick: saveAll }, changed().length ? "Save" : "Done") : h("button", { type: "button", id: "w-next", cls: "primary", onclick: () => go(at + 1) }, "Next")))));
+        last ? h("button", { type: "button", cls: "primary", onclick: saveAll }, changed().length ? "Save" : "Done") : h("button", { type: "button", id: "w-next", cls: "primary", onclick: () => go(at + 1) }, "Next"))));
   const el = had && document.getElementById(had);
   if (el && wiz.node.contains(el)) el.focus({ preventScroll: true });
 }
@@ -460,10 +461,10 @@ async function settingsTab() {
       h("div", { cls: "acts" }, S.waiting ? button("Not now", () => apply("later")) : S.found.calls && button("When nobody is on the phone", () => apply("quiet"), "primary"), button("Restart now", () => (!S.found.calls || confirm("Calls that are going on will be cut off. Restart now?")) && apply("now"), S.found.calls ? "" : "primary"))),
     !p.admin_password.value && h("div", { cls: "notice" }, "Everybody on your network can open this dashboard. ", h("button", { type: "button", cls: "link", onclick: () => begin(STEPS, STEPS.findIndex((s) => s.id === "safety")) }, "Set a password")),
     h("div", { cls: "two" },
-      h("section", { cls: "card way" }, h("h2", null, "Choose for me"), h("p", { cls: "hint" }, "Say what kind of place this is and answer a few questions. Everything else gets a value that suits it. Takes a minute."),
-        h("button", { type: "button", cls: untouched ? "primary" : null, onclick: () => begin(QUICK(), 0) }, "Start")),
+      h("section", { cls: "card way" }, h("h2", null, "The quick way"), h("p", { cls: "hint" }, "Say what kind of place this is and answer a few questions. Everything else gets a value that suits it. Takes a minute."),
+        h("button", { type: "button", cls: untouched ? "primary" : null, onclick: () => begin(QUICK(), 0) }, "Choose for me")),
       h("section", { cls: "card way" }, h("h2", null, "Every option, step by step"), h("p", { cls: "hint" }, "Goes through all settings. Each says what it does, what we recommend, and why. Stop at any time; nothing changes until you save."),
-        h("button", { type: "button", onclick: () => begin(STEPS, 0) }, "Start"))),
+        h("button", { type: "button", onclick: () => begin(STEPS, 0) }, "Go through them"))),
     card("How it is set now", "Open one to change only that.", null, h("div", null, STEPS.map((s, i) => row({ title: s.title, sub: s.sum(), acts: opens("Change", () => begin(STEPS, i)) })))),
     card("Only on the box itself", "These are in the file pbx.yaml, because a mistake could lock you out. What you choose here wins over that file, which is never changed.", null,
       h("details", { style: "padding:0 16px" }, h("summary", null, "Show them"), ELSEWHERE.map(([k, why]) => h("div", { cls: "row" }, h("div", { cls: "main" }, h("div", { cls: "t" }, k), h("div", { cls: "s", style: "white-space:normal" }, why)))))),

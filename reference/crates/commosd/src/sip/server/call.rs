@@ -595,10 +595,13 @@ impl Call {
 
     /// Connect the caller to `callee` until one of them hangs up or is taken elsewhere.
     pub async fn talk(&mut self, mut callee: Party) -> Next {
+        let with = callee.who.number.clone();
         loop {
-            match self.talk_with(&mut callee).await {
+            let talked = self.talk_with(&mut callee).await;
+            self.server.note_talking(self.id, None);
+            match talked {
                 Ok(next) => {
-                    self.report_quality(&callee).await;
+                    self.report_talk(&with, &callee).await;
                     return next;
                 }
                 // Somebody has taken the callee's place, or the caller's.
@@ -625,6 +628,7 @@ impl Call {
         }
         self.caller.dialog.attach(&self.inbox.tx);
         callee.dialog.attach(&self.inbox.tx);
+        self.server.note_talking(self.id, Some((&self.caller.who.number, &callee.who.number)));
         self.connected().await;
         tracing::info!(call_id = %self.id, codec = %callee.codec.name, with = %callee.who.number, "connected");
 
@@ -713,16 +717,19 @@ impl Call {
         }
     }
 
-    /// Report how well the two of them could be heard, going by the worse. Done by the time this
+    /// Report who picked up and how well the two of them could be heard, going by the worse. Done by the time this
     /// returns: the end of the call is recorded next, and must not get in the way of it.
-    async fn report_quality(&self, callee: &Party) {
+    async fn report_talk(&self, with: &str, callee: &Party) {
         let sides = [self.caller.media.quality.heard(), callee.media.quality.heard()];
-        let Some(heard) = sides.into_iter().flatten().reduce(|a, b| a.worse(b)) else { return };
+        let heard = sides.into_iter().flatten().reduce(|a, b| a.worse(b));
         let round = |x: f64| (x * 100.0).round() / 100.0;
-        let quality =
-            Quality { mos: round(heard.mos()), jitter_ms: round(heard.jitter_ms), packet_loss: round(heard.loss) };
-        if let Err(e) = self.server.svc.routing.heard(self.server.cfg.tenant, self.id, quality).await {
-            tracing::debug!(error = %e, call_id = %self.id, "cannot record a call's quality");
+        let quality = heard.map(|h| Quality {
+            mos: round(h.mos()),
+            jitter_ms: round(h.jitter_ms),
+            packet_loss: round(h.loss),
+        });
+        if let Err(e) = self.server.svc.routing.talked(self.server.cfg.tenant, self.id, with, quality).await {
+            tracing::debug!(error = %e, call_id = %self.id, "cannot record who talked");
         }
     }
 

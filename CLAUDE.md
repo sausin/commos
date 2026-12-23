@@ -95,8 +95,12 @@ Config file itself is found via `default_config_path()` in `main.rs` (`$COMMOS_C
   explanation and recommendation, in `STEPS` of `api/settings.js`. Both come into force by a restart.
 - **API** — `api/guard.rs` holds the table of capabilities each route needs, and audits changes. Simple
   entities are declared with `documents!` (`commos-core/src/entities/document.rs`) and served by
-  `api/documents.rs`; their events with `events!`. `api/dashboard.{html,js}` + `settings.js` is the dashboard and
-  `api/webphone.{html,js}` the browser phone: self-contained, no build step.
+  `api/documents.rs`; their events with `events!`. `api/dashboard.{html,js}` is the dashboard, with `now.js`
+  (the switchboard, which touches only what changed), `settings.js` and `setup.js` (finding phones, `/onboarding`);
+  `api/webphone.{html,js}` is the browser phone. Self-contained, no build step.
+- **Look** — `api/look/look.css`, inlined in every page, has the typeface, colours and parts. Rules: colour is for
+  lamps only and always comes with a shape and a word; filled green means busy; on a panel use the same variables,
+  which `.band` redefines; nothing on the switchboard may move by itself under the pointer.
 - **Voicemail-to-email** — `control/smtp.rs` (hand-rolled pure-Rust SMTP submission client, like
   `webhook_delivery.rs`) + `control/voicemail_email.rs` (a `VoicemailReceived` bus subscriber that
   resolves the mailbox → `smtp.mailboxes` recipient and emails a WAV). Config: `smtp:` section.

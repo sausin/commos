@@ -39,7 +39,7 @@ pub async fn page(State(st): State<AppState>) -> impl IntoResponse {
     let page = PAGE.get_or_init(|| {
         let port = st.https_port.map_or("null".into(), |p| p.to_string());
         let js = include_str!("webphone.js").replacen("__HTTPS_PORT__", &port, 1);
-        include_str!("webphone.html").replacen("__JS__", &js, 1)
+        include_str!("webphone.html").replacen("__LOOK__", super::look::CSS, 1).replacen("__JS__", &js, 1)
     });
     ([(CACHE_CONTROL, "no-cache")], Html(page.as_str()))
 }

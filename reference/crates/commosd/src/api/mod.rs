@@ -28,6 +28,7 @@ mod tests_v1;
 mod updates;
 pub mod health;
 pub mod introspect;
+mod look;
 pub mod messages;
 pub mod objects;
 pub mod onboarding;
@@ -202,6 +203,7 @@ pub fn router(state: AppState) -> Router {
         .route("/carriers", get(trunking::list_carriers).post(trunking::create_carrier))
         .route("/carriers/:id", get(trunking::get_carrier).patch(trunking::patch_carrier).delete(trunking::delete_carrier))
         .route("/gateways", get(trunking::list_gateways).post(trunking::create_gateway))
+        .route("/lamps", get(calls::lamps))
         .route("/parked-calls", get(calls::parked_calls))
         .route("/call-flow-status", get(call_flows::call_flow_status))
         .route("/gateway-status", get(trunking::gateway_status))
@@ -303,6 +305,7 @@ pub fn router(state: AppState) -> Router {
         // A softphone in a page, and what it speaks SIP over. Both open: a phone signs in for itself.
         .route("/phone", get(webphone::page))
         .route("/sip", get(webphone::connect))
+        .route("/look/:file", get(look::file))
         // Phone auto-provisioning (DHCP option 66 target; keeps its own trusted-peer gate).
         .route("/provision/:file", get(provision::provision))
         .route("/provision/:file/:name", get(provision::organisation_phonebook))

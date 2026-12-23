@@ -103,10 +103,7 @@ const removes = (what, act) => button("Delete", async () => {
   return "Deleted";
 }, "danger");
 
-function badge(text, colour) {
-  const c = "var(--" + colour + ")";
-  return h("span", { cls: "badge", style: `color:${c};border-color:color-mix(in srgb,${c} 45%,transparent);background:color-mix(in srgb,${c} 13%,transparent)` }, text);
-}
+const badge = (text, colour) => h("span", { cls: "badge" }, h("span", { cls: "lamp " + colour }), text);
 
 const time = (v) => {
   const d = new Date(v), today = new Date().toDateString() === d.toDateString();
@@ -239,12 +236,13 @@ const WHY = {
   NOTHING_PARKED: "no call was parked there", NOTHING_RINGING: "no call was ringing to pick up", NO_SUCH_CONFERENCE: "that conference no longer exists", WRONG_PIN: "the conference PIN was wrong", NO_SUCH_GROUP: "there is no such group", PARKING_FULL: "every parking place was taken",
 };
 
-function placeCall(from) {
-  const a = choice(from, D.extensions.map((e) => [e.number, extName(e.number)]));
-  const b = destination("");
+function placeCall(from, to) {
+  const a = choice(from || myPhone(), D.extensions.filter(ownPhone).map((e) => [e.number, extName(e.number)]));
+  const b = destination(to || "");
   form("Place a call", "The first phone rings. When it is picked up, it calls the second.",
     [field("Ring this phone", a), field("Then call", b)], async () => {
       const to = chosen(b, "who to call");
+      localStorage.setItem("my-phone", a.value);
       await api("POST", "/calls", { direction: to.startsWith("external:") ? "OUTBOUND" : "INTERNAL", from_ref: "sip:" + a.value, to_ref: to });
       return "Ringing " + extName(a.value);
     }, "Call");
@@ -300,44 +298,7 @@ function downloadCalls() {
   }, "Download");
 }
 
-async function nowTab() {
-  await need(...PLACES, "routes", "calls", "parked", "registrations", "carriers", "gateways", "lineStatus");
-  const live = D.calls.filter((c) => LIVE[c.state]);
-  const meeting = await Promise.all(D.rooms.filter((r) => r.participants.length).map(async (r) => [r, await all(`/conferences/${r.id}/participants`)]));
-  const past = D.calls.filter((c) => DONE[c.state]);
-  const online = new Set(D.registrations.map((r) => user(r.aor)));
-  const missing = D.extensions.filter((e) => !online.has(e.number) && user(routeOf(e)) === e.number);
-  return [
-    !D.extensions.length && h("div", { cls: "notice" }, "No phones are set up yet. ", h("a", { href: "/onboarding" }, "Run the setup wizard"), " to find the phones on your network."),
-    D.carriers.map((c) => [c, lineState(c)]).filter(([, st]) => st[2]).map(([c, st]) =>
-      h("div", { cls: "notice" }, "The outside line “" + c.name + "” is not working: " + st[2] + ". ", h("a", { href: "#lines" }, "See outside lines"))),
-    card("Calls now", null, [D.extensions.length > 0 && opens("Place a call", () => placeCall(), "primary")],
-      list(live, (c) => { const parked = D.parked.find((p) => p.call_id === c.id); return row({
-        title: parked ? where("sip:" + parked.caller) : callTitle(c),
-        sub: parked ? "Waiting " + duration(Date.now() - new Date(parked.since)) + " · dial " + parked.code + " on any phone to take the call" : c.answered_at ? duration(Date.now() - new Date(c.answered_at)) : "since " + time(c.created_at),
-        badges: parked ? badge("Parked", "purple") : badge(...LIVE[c.state]),
-        acts: [
-          !parked && c.state === "ANSWERED" && button("Hold", () => api("POST", `/calls/${c.id}/hold`, {}).then(() => "On hold")),
-          c.state === "HELD" && button("Resume", () => api("POST", `/calls/${c.id}/resume`, {}).then(() => "Resumed")),
-          !parked && ["ANSWERED", "HELD"].includes(c.state) && button("Park", () => park(c)),
-          c.state !== "INITIATED" && opens("Transfer", () => transferCall(c)),
-          button("Hang up", () => api("POST", `/calls/${c.id}/hangup`, {}).then(() => "Hung up"), "danger"),
-        ],
-      }); }, "Nobody is on a call.")),
-    meeting.filter(([, p]) => p.length).map(([r, p]) => roomNow(r, p)),
-    h("div", { cls: "two" },
-      card("Recent calls", null, opens("Download", downloadCalls), list(past, (c) => row({
-        title: callTitle(c),
-        sub: [time(c.created_at), c.answered_at && c.ended_at && "talked " + duration(new Date(c.ended_at) - new Date(c.answered_at)), WHY[c.hangup_cause]].filter(Boolean).join(" · "),
-        badges: [c.quality && c.quality.mos < 3.1 && h("span", { title: c.quality.packet_loss + "% of the sound was lost on the network" }, badge("Poor sound", "warn")), badge(...DONE[c.state])],
-      }), "No calls yet.")),
-      card("Phones", null, null, h("div", { cls: "scroll" },
-        D.extensions.length === 0 && h("div", { cls: "empty" }, "None yet."),
-        missing.map((e) => row({ num: e.number, title: e.label || "Extension " + e.number, sub: "Not connected: check that the phone has power and network", badges: badge("Offline", "err") })),
-        D.registrations.map((r) => row({ num: user(r.aor), title: ((D.extensions.find((e) => e.number === user(r.aor)) || {}).label) || "Extension " + user(r.aor), sub: r.user_agent || r.contact, badges: badge("Ready", "ok") }))))),
-  ];
-}
-
+__NOW__
 // ---- People & phones -------------------------------------------------------------------------
 
 const routeOf = (e) => ((D.routes || []).find((r) => r.id === e.route_id) || {}).destination_ref || "sip:" + e.number;
@@ -441,7 +402,7 @@ async function showLogin(e) {
             const b = ev.currentTarget;
             try { await navigator.clipboard.writeText(link); b.textContent = "Copied"; } catch { prompt("Copy this link:", link); }
           } }, "Copy the link"))]
-        : h("p", { cls: "hint" }, "Set https_listen in the settings file first. Browsers allow calls only on a page that came over HTTPS."),
+        : h("p", { cls: "hint" }, "Turn on calls from a browser first: Settings, Browsers and network."),
       h("h4", null, "On a desk phone or in an app"),
       h("p", { cls: "hint" }, "Enter these in its SIP account settings. Keep the password private: it lets anybody make calls as this extension."),
       h("div", { cls: "kv" }, [["Server", c.server], ...(c.outbound_proxy ? [["Outbound proxy", c.outbound_proxy]] : []), ["Username", c.username], ["Password", c.password]].flatMap(([k, v]) => [h("span", null, k), h("code", null, v)]))]);
@@ -461,6 +422,18 @@ function editPerson(u) {
   });
 }
 
+/** What is seldom needed, or cannot be undone, is out of the way. */
+function moreAbout(e, connected) {
+  const phone = D.registrations.filter((r) => user(r.aor) === e.number).map((r) => r.user_agent || r.contact).join(", ");
+  form(extName(e.number), phone || "No phone is connected.", [h("div", { cls: "more" },
+    connected && button("Restart the phone", async () => { await api("POST", "/onboarding/reboot-extension", { number: e.number }); $("dlg").close(); return "The phone is restarting. That takes a minute or two."; }),
+    button("Delete this extension", async () => {
+      if (!confirm("Delete extension " + extName(e.number) + "?")) return false;
+      await api("DELETE", "/extensions/" + e.id); $("dlg").close();
+      return "Deleted";
+    }, "danger"))]);
+}
+
 let filter = "";
 async function peopleTab() {
   await need(...PLACES, "routes", "forwardings", "registrations", "policies", "users");
@@ -477,20 +450,15 @@ async function peopleTab() {
         badges: e.do_not_disturb ? badge("Do not disturb", "purple") : own && (online.has(e.number) ? badge("Ready", "ok") : badge("Offline", "grey")),
         acts: [
           opens("Edit", () => editExtension(e)), opens("Forward", () => editForwarding(e)),
-          own && opens("Connect a phone or browser", () => showLogin(e)),
-          online.has(e.number) && button("Restart phone", async () => {
-            if (!confirm("Restart the phone at " + extName(e.number) + "? It takes a minute or two.")) return false;
-            await api("POST", "/onboarding/reboot-extension", { number: e.number });
-            return "The phone is restarting";
-          }),
-          removes("extension " + extName(e.number), () => api("DELETE", "/extensions/" + e.id)),
+          own && opens("Connect", () => showLogin(e)),
+          opens("More", () => moreAbout(e, online.has(e.number))),
         ],
       });
     }, filter ? "Nobody matches." : "No extensions yet."));
   draw();
-  return [card("People & phones", "Everybody who can be called, and the phones they use.", [
+  return [card("Phones", "Everybody who can be called, and the phones they use.", [
     h("input", { cls: "search", type: "search", placeholder: "Find…", "aria-label": "Find an extension", value: filter, oninput: (ev) => { filter = ev.target.value.toLowerCase(); draw(); } }),
-    D.extensions.length > 0 && opens("Check out a room", checkOut), h("a", { cls: "button", href: "/onboarding" }, "Find phones"), opens("Add extension", () => editExtension(), "primary"),
+    D.extensions.length > 0 && opens("Check out a room", checkOut), h("a", { cls: "button", href: "#setup" }, "Find phones"), opens("Add extension", () => editExtension(), "primary"),
   ], rows),
   card("People with a PIN", "For phones that ask for one before an outside call: set that with “May call” on the extension. The downloaded list of calls then says who made each.", opens("Add person", () => editPerson()),
     list(people, (u) => row({ title: u.display_name, sub: u.email, badges: u.state === "ACTIVE" ? null : badge("Not active", "grey"), acts: [
@@ -865,7 +833,7 @@ async function messagesTab() {
       return row({ title: (v.mailbox ? "For " + extName(v.mailbox) : "Message") + (c ? ", from " + where(c.from_ref) : ""), sub: time(v.created_at) + (v.duration_ms ? " · " + duration(v.duration_ms) : ""),
         badges: !v.read && badge("New", "info"), acts: [player(`/voicemails/${v.id}/content`), !v.read && button("Mark heard", () => api("POST", `/voicemails/${v.id}/read`, {}).then(() => "Marked heard"))] });
     }, "No messages.")),
-    card("Call recordings", "Kept when record_calls is on in the configuration file.", null, list(D.recordings, (r) => {
+    card("Call recordings", "Kept if you turn on recording under Settings.", null, list(D.recordings, (r) => {
       const c = calls.get(r.call_id);
       return row({ title: c ? callTitle(c) : "Recording", sub: time(r.created_at) + (r.duration_ms ? " · " + duration(r.duration_ms) : ""), acts: player(`/recordings/${r.id}/content`) });
     }, "No recordings.")));
@@ -1031,7 +999,7 @@ async function systemTab() {
   const up = (Date.now() - new Date(info.started_at)) / 60000;
   const cell = (k, v) => h("div", { cls: "infocell" }, h("div", { cls: "k" }, k), h("div", { cls: "v" }, v || "–"));
   return [
-    card("This system", null, [h("a", { cls: "button", href: "/onboarding" }, "Setup wizard"), h("a", { cls: "button", href: "/metrics" }, "Metrics")],
+    card("This system", null, [h("a", { cls: "button", href: "#setup" }, "Find phones"), h("a", { cls: "button", href: "/metrics" }, "Metrics")],
       h("div", { cls: "infobar" }, cell("Version", info.version), cell("Running for", up > 2880 ? Math.floor(up / 1440) + " days" : up > 120 ? Math.floor(up / 60) + " hours" : Math.floor(up) + " minutes"), cell("Machine", info.arch + " / " + info.os), cell("Layout", info.topology), cell("Spec", info.spec_version))),
     card("Tell me when…", "Get an email, or tell another program, when something happens.", opens("Add an alert", () => editAlert(), "primary"), list(D.automations, alertRow, "No alerts yet. A good first one is an outside line that stops working.")),
     box,
@@ -1046,8 +1014,8 @@ async function systemTab() {
 }
 let opened = false;
 
-// ---- (settings.js goes here) ----
 __SETTINGS__
+__SETUP__
 // ---- the page --------------------------------------------------------------------------------
 
 /** [address, title, what to show, seconds between refreshes] */
@@ -1060,33 +1028,70 @@ const TABS = [
   ["settings", "Settings", settingsTab, 5],
   ["system", "System", systemTab, 5],
 ];
-const tab = () => TABS.find(([id]) => "#" + id === location.hash) || TABS[0];
+// Reached from elsewhere, and then belonging to that.
+const SETUP_TAB = ["setup", "Find phones", setupTab, 0];
+const tab = () => [...TABS, SETUP_TAB].find(([id]) => "#" + id === location.hash) || TABS[0];
 let drawn = 0;
 
-async function show() {
+const ICONS = {
+  now: '<circle cx="5" cy="8" r="3"/><circle cx="19" cy="8" r="3"/><path d="M5 11c0 10 14 10 14 0"/>',
+  people: '<circle cx="12" cy="8" r="4"/><path d="M4 21c0-9 16-9 16 0"/>',
+  messages: '<path d="M3 6h18v13H3z"/><path d="M3 7l9 7 9-7"/>',
+  more: '<path d="M4 7h16M4 12h16M4 17h16"/>',
+};
+function icon(name) {
+  const n = h("span", { cls: "icon" });
+  n.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[name]}</svg>`;
+  return n;
+}
+/** The tabs at the top; on a narrow screen, the most used at the bottom, where a thumb is. */
+function drawNav(at) {
+  at = at === "setup" ? "people" : at;
+  const unheard = (D.voicemails || []).filter((v) => !v.read).length, sig = at + unheard;
+  if (drawNav.sig === sig) return;
+  drawNav.sig = sig;
+  const link = ([t, name], label, pic) => h("a", { href: "#" + t, cls: t === at ? "on" : null, "aria-current": t === at ? "page" : null }, pic && icon(t), label || name,
+    t === "messages" && unheard > 0 && h("span", { cls: "count", "aria-label": unheard + " new" }, unheard));
+  $("nav").replaceChildren(...TABS.map((t) => link(t)));
+  const few = ["now", "people", "messages"], rest = TABS.filter(([t]) => !few.includes(t));
+  $("foot").replaceChildren(...few.map((t) => link(TABS.find(([x]) => x === t), t === "people" && "People", true)),
+    h("button", { type: "button", cls: rest.some(([t]) => t === at) ? "on" : null, onclick: () => {
+      form("More", null, [h("div", { cls: "more" }, rest.map(([t, name]) => h("a", { href: "#" + t, cls: "button", onclick: () => $("dlg").close() }, name)))], null);
+    } }, icon("more"), "More"));
+}
+
+async function show(quietly) {
   const [id, title, draw] = tab(), mine = ++drawn;
-  $("nav").replaceChildren(...TABS.map(([t, name]) => h("a", { href: "#" + t, cls: t === id ? "on" : null, "aria-current": t === id ? "page" : null }, name)));
+  drawNav(id);
+  document.body.dataset.tab = id;
   document.title = title + " · CommOS";
+  if (id !== "now") { live.kind = ""; $("say").textContent = title; $("desk").replaceChildren(); live.calls.clear(); if (live.pick) unpick(); }
   try {
-    const page = await draw();
+    const page = await draw(quietly === true);
     if (mine !== drawn) return; // somewhere else by now
-    const keep = [...document.querySelectorAll(".scroll")].map((s) => s.scrollTop);
-    $("main").replaceChildren(...[page].flat(9).filter(Boolean));
-    document.querySelectorAll(".scroll").forEach((s, i) => (s.scrollTop = keep[i] || 0));
-    $("dot").className = "dot live"; $("conn").textContent = "Connected";
+    const main = $("main"), nodes = [page].flat(9).filter(Boolean);
+    // A page that looks after itself is left where it is.
+    if (nodes.length !== main.childNodes.length || nodes.some((n, i) => main.childNodes[i] !== n)) {
+      const keep = [...document.querySelectorAll(".scroll")].map((s) => s.scrollTop);
+      main.replaceChildren(...nodes);
+      document.querySelectorAll(".scroll").forEach((s, i) => (s.scrollTop = keep[i] || 0));
+    }
+    $("conn").hidden = true;
+    drawNav(id);
     if (id === "system") whose().catch(() => {});
   } catch (e) {
-    $("dot").className = "dot down"; $("conn").textContent = "Not connected";
+    if (mine !== drawn) return;
+    $("conn").hidden = false;
     if (!$("main").childElementCount) $("main").replaceChildren(h("div", { cls: "empty" }, e.message));
   }
 }
 
 let last = Date.now();
 setInterval(() => {
-  const every = tab()[3];
-  // Leave the page alone while somebody is using it.
-  const busy = document.hidden || $("dlg").open || $("main").contains(document.activeElement) || document.querySelector("audio");
-  if (every && !busy && Date.now() - last >= every * 1000) { last = Date.now(); show(); }
+  const [id, , , every] = tab();
+  // Leave the page alone while somebody is using it. The switchboard changes only what has changed.
+  const busy = document.hidden || $("dlg").open || (id !== "now" && $("main").contains(document.activeElement)) || document.querySelector("audio");
+  if (every && !busy && Date.now() - last >= every * 1000) { last = Date.now(); show(true); }
 }, 500);
-addEventListener("hashchange", () => { $("main").replaceChildren(); show(); });
+addEventListener("hashchange", () => { $("main").replaceChildren(); show(); scrollTo(0, 0); });
 whose().catch(() => {}).then(show);

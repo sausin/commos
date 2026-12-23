@@ -426,6 +426,27 @@ async fn blocked_addresses_can_be_let_back_in() {
 }
 
 #[tokio::test]
+async fn setting_up_phones_again_adds_to_what_there_is() {
+    let st = state();
+    let admin = Client::admin(&st).await;
+    let first = json!({"environment": "office", "devices": 2, "series_start": "100", "auto_bind": false});
+    let (_, made) = admin.send(Method::POST, "/v1/onboarding/apply", Some(first)).await;
+    assert_eq!((&made["extensions"], &made["devices_created"]), (&json!(["100", "101"]), &json!(0)));
+
+    // Once more: 100 is left alone, 101 gets a phone and a name, 102 is new, and 300 is outside the series.
+    let phone = |mac: &str, number: &str, name: &str| json!({"mac": mac, "number": number, "display_name": name});
+    let more = json!({"environment": "office", "devices": 3, "series_start": "100", "auto_bind": false,
+        "bindings": [phone("00:15:65:00:00:01", "101", "Asha"), phone("00:15:65:00:00:02", "300", "Ben")]});
+    let (_, made) = admin.send(Method::POST, "/v1/onboarding/apply", Some(more)).await;
+    assert_eq!((&made["extensions"], &made["devices_created"]), (&json!(["102", "300"]), &json!(2)));
+    let all = admin.get("/v1/extensions?limit=100").await;
+    let mut all: Vec<_> = all["items"].as_array().unwrap().iter().map(|e| (e["number"].as_str().unwrap(), e["mac"].as_str(), e["label"].as_str())).collect();
+    all.sort();
+    let (one, two) = (Some("001565000001"), Some("001565000002"));
+    assert_eq!(all, [("100", None, None), ("101", one, Some("Asha")), ("102", None, None), ("300", two, Some("Ben"))]);
+}
+
+#[tokio::test]
 async fn settings_are_changed_by_whoever_runs_the_box() {
     let st = state();
     let admin = Client::admin(&st).await;

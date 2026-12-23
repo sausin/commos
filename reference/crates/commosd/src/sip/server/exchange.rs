@@ -140,6 +140,11 @@ impl Exchange {
         self.members().iter().any(|m| !m.server.calls.lock().expect("calls").is_empty())
     }
 
+    /// What an organisation's phones are doing.
+    pub fn lit(&self, tenant: Uuid) -> super::Lit {
+        self.members().iter().find(|m| m.server.cfg.tenant == tenant).map(|m| m.server.lit()).unwrap_or_default()
+    }
+
     pub(super) async fn serve(self: Arc<Self>, socket: Arc<UdpSocket>) -> std::io::Result<()> {
         if let Ok(local) = socket.local_addr() {
             tracing::info!(addr = %local, "SIP signalling listening (UDP)");

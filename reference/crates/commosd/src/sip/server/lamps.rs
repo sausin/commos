@@ -23,6 +23,32 @@ pub(super) struct Lamps {
     watches: Mutex<HashMap<String, Arc<Watch>>>,
     /// The calls ringing at each extension, oldest first.
     ringing: Mutex<HashMap<String, Vec<Uuid>>>,
+    /// Who is connected to whom, by call.
+    talking: Mutex<HashMap<Uuid, (String, String)>>,
+}
+
+/// What the phones are doing at this moment, for somebody looking at all of them.
+#[derive(Default, serde::Serialize)]
+pub struct Lit {
+    /// Only those that are doing something.
+    pub items: Vec<LitExtension>,
+    pub talking: Vec<Talking>,
+}
+
+#[derive(serde::Serialize)]
+pub struct LitExtension {
+    pub number: String,
+    pub state: &'static str,
+    /// The calls ringing there.
+    pub calls: Vec<Uuid>,
+}
+
+/// The parties to a call as it is now, which after a transfer or in a group are not who its record began with.
+#[derive(serde::Serialize)]
+pub struct Talking {
+    pub call_id: Uuid,
+    pub caller: String,
+    pub callee: String,
 }
 
 struct Watch {
@@ -99,6 +125,31 @@ impl SipServer {
         } else {
             Lamp::Idle
         }
+    }
+
+    /// Every extension that is ringing or on a call.
+    pub fn lit(&self) -> Lit {
+        let ringing = self.lamps.ringing.lock().expect("ringing").clone();
+        let busy: Vec<String> =
+            self.lines.lock().expect("lines").keys().filter(|n| !ringing.contains_key(*n)).cloned().collect();
+        let mut items: Vec<_> = ringing
+            .into_iter()
+            .map(|(number, calls)| LitExtension { number, state: "RINGING", calls })
+            .chain(busy.into_iter().map(|number| LitExtension { number, state: "BUSY", calls: Vec::new() }))
+            .collect();
+        items.sort_by(|a, b| a.number.cmp(&b.number));
+        let talking = self.lamps.talking.lock().expect("talking");
+        let talking = talking.iter().map(|(id, (a, b))| Talking { call_id: *id, caller: a.clone(), callee: b.clone() });
+        Lit { items, talking: talking.collect() }
+    }
+
+    /// Note who is connected to whom on a call, or that nobody is any more.
+    pub(super) fn note_talking(&self, call: Uuid, parties: Option<(&str, &str)>) {
+        let mut talking = self.lamps.talking.lock().expect("talking");
+        match parties {
+            Some((a, b)) => talking.insert(call, (a.into(), b.into())),
+            None => talking.remove(&call),
+        };
     }
 
     /// `number` may be doing something else than it was.

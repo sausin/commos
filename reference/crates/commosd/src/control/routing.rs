@@ -576,11 +576,22 @@ impl Routing {
         Ok(self.store.commit(Tx { calls: vec![call], ..Default::default() }).await?)
     }
 
-    /// Record how well a call could be heard.
-    pub async fn heard(&self, tenant: Uuid, call_id: Uuid, quality: Quality) -> Result<(), RoutingError> {
+    /// Record that people have talked: who picked up, and how well they could be heard if enough was said to
+    /// tell.
+    pub async fn talked(
+        &self,
+        tenant: Uuid,
+        call_id: Uuid,
+        with: &str,
+        quality: Option<Quality>,
+    ) -> Result<(), RoutingError> {
         let mut call = self.load(tenant, call_id).await?;
-        call.quality = Some(quality);
+        call.answered_by.get_or_insert_with(|| with.to_string());
         call.base.touch();
+        let Some(quality) = quality else {
+            return Ok(self.store.commit(Tx { calls: vec![call], ..Default::default() }).await?);
+        };
+        call.quality = Some(quality);
         let Quality { mos, jitter_ms, packet_loss } = quality;
         self.commit_event(tenant, &call, true, MediaQualityReported { call_id, mos, jitter_ms, packet_loss }).await
     }

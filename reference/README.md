@@ -77,19 +77,16 @@ change — the architecture is not baked into the implementation.
 
 ### Set-up wizard (rapid onboarding)
 
-Open **`http://localhost:8080/onboarding`**. Answer two questions — *what kind of place* (office /
-hotel / hospital / home) and *how many phones* — and CommOS auto-detects and proposes the rest:
+Open **`http://localhost:8080/onboarding`** (part of the dashboard: People & phones, *Find phones*). Four steps:
 
-- **Extension plan** — a suggested starting series (100 / 200 / … with a dropdown) whose digit
-  length scales to the fleet, environment-aware service numbers (reception **9** in an office,
-  **0** at a hotel front desk), and default feature codes.
-- **Network** — detects the host's IP, proposes the LAN subnet and a phone DHCP pool, and warns
-  when the fleet won't fit (e.g. 300 phones → "use a /23 or a voice VLAN").
-- **Discovered phones** — reads the ARP table and flags likely IP phones by MAC vendor.
-- **Auto-provisioning** — generates the exact **DNS (BIND A + SRV)** and **DHCP (option 66/67)**
-  lines to paste, so phones provision themselves.
+- **What is it for?** The kind of place (office / hotel / hospital / home) and how many phones decide which
+  numbers are suggested.
+- **Your phones** come from the ARP table, recognised by MAC vendor. Each gets a number and a name.
+- **Look it over** says exactly what will be added. Numbers that exist are kept.
+- **Connect the phones** has the address for DHCP option 66 and, for network administrators, the exact DNS
+  (BIND A + SRV) and DHCP lines.
 
-One **"Create it"** button then applies the choice: `POST /v1/onboarding/apply` mints the people
+The third step applies the choice: `POST /v1/onboarding/apply` mints the people
 and extensions in a single transaction (and binds any discovered phones so they auto-provision).
 The created directory is browsable at `/v1/{users,extensions,devices}`, exportable as a
 Git-reviewable `pbx.yaml` (`GET /v1/config`), and re-importable (`POST /v1/config`). A phone then
@@ -138,7 +135,8 @@ ephemeral in-process store (tests), set `database_url` to `memory://`.
 ### Endpoints
 
 - `GET /livez`, `GET /readyz`, `GET /info` — operational signals (unauthenticated).
-- `GET /dashboard` — live operations dashboard; `GET /onboarding` — setup wizard (both unauthenticated, self-contained HTML).
+- `GET /dashboard` — the switchboard (who is on the phone with whom; hold, park, transfer, hang up) and everything to be set up; `GET /onboarding` leads to its *Find phones*. Self-contained: no outside fonts or scripts.
+- `GET /v1/lamps` — which extensions are busy or ringing, and who is connected to whom.
 - `GET /v1/onboarding/environments`, `GET /v1/onboarding/suggest`, `POST /v1/onboarding/apply` — the wizard's detect-and-apply API.
 - `GET|POST /v1/config` — export/import the `pbx.yaml`; `GET /provision/:file` — phone auto-provisioning (unauthenticated; accepts `<mac>.cfg`, `cfg<mac>`, `cfg<mac>.xml`).
 - `GET /v1/{users,extensions,devices}[/{id}]` — the provisioning directory.

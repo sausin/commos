@@ -111,6 +111,9 @@ pub struct Call {
     pub hangup_cause: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub media: Vec<MediaLine>,
+    /// The number of the first person to pick up. Without one, only we did, such as with voicemail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_by: Option<String>,
     /// How well the parties could be heard, going by the worse of the two.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality: Option<Quality>,
@@ -155,6 +158,7 @@ impl Call {
             ended_at: None,
             hangup_cause: None,
             media: Vec::new(),
+            answered_by: None,
             quality: None,
         }
     }

@@ -69,6 +69,7 @@ use call::Event;
 use dialog::Dialog;
 
 pub use exchange::{domain_of, Exchange};
+pub use lamps::Lit;
 
 /// Largest UDP SIP datagram we accept (the UDP ceiling; ample for INVITE+SDP).
 const MAX_DATAGRAM: usize = 65_535;

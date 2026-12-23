@@ -543,14 +543,22 @@ function paint() {
   $("whonumber").textContent = c.name ? c.number : "";
   const s = c.since ? Math.floor((Date.now() - c.since) / 1000) : 0;
   const time = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
-  $("state").textContent = { calling: "Calling…", ringing: "Ringing…", incoming: c.answering ? "Answering…" : "is calling you", up: c.held ? `On hold · ${time}` : time }[c.state];
+  // As on the switchboard: dashed while it rings, slack on hold, tight while you talk.
+  const shape = c.state !== "up" ? "ringing" : c.held ? "held" : "";
+  $("cord").className = "cord " + shape + (c.state === "incoming" ? " theirs" : "");
+  $("line-shape").setAttribute("d", { "": "M0,12 Q50,17 100,12", ringing: "M0,12 Q46,16 91,12", held: "M0,12 C28,31 72,31 100,12" }[shape]);
+  $("plug").classList.toggle("in", c.state === "up");
+  $("lamp").className = "lamp " + (c.state !== "up" ? "warn" : c.held ? "purple" : "ok");
+  $("state").textContent = { calling: "Calling…", ringing: "Ringing…", incoming: c.answering ? "Answering…" : "is calling you", up: c.held ? "On hold" : "Talking" }[c.state];
+  $("clock").textContent = c.since ? time : "";
   show("incoming", c.state === "incoming");
   show("hangup", c.state !== "incoming");
   show("during", c.state === "up");
   for (const [id, on] of [["mute", !!c.muted], ["hold", !!c.held]]) {
     $(id).classList.toggle("on", on);
-    $(id).setAttribute("aria-pressed", on);
   }
+  $("hold").textContent = c.held ? "Resume" : "Hold";
+  $("mute").textContent = c.muted ? "Unmute" : "Mute";
 }
 
 let calls = saved.get("calls", []);

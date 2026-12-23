@@ -192,6 +192,11 @@ pub async fn parked_calls(State(st): State<AppState>, _t: TenantContext) -> Json
     Json(serde_json::json!({ "items": st.routing.parking.all(), "next_cursor": null }))
 }
 
+/// `GET /v1/lamps`: which extensions are ringing or busy, and who is talking to whom, right now.
+pub async fn lamps(State(st): State<AppState>, tenant: TenantContext) -> Json<crate::sip::Lit> {
+    Json(st.exchange.as_ref().map(|x| x.lit(tenant.tenant_id)).unwrap_or_default())
+}
+
 /// `POST /v1/calls/{id}:transfer`
 pub async fn transfer_call(
     State(st): State<AppState>,

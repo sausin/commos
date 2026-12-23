@@ -615,6 +615,7 @@ async fn an_unanswered_call_leaves_a_message_that_can_be_heard() {
     tokio::time::sleep(Duration::from_millis(500)).await; // the tone
     a.say(&la, 0x33, 30).await;
     a.hang_up(&mut la).await;
+    assert_eq!(pbx.call_becomes(CallState::Ended).await.answered_by, None, "nobody picked up");
 
     let lamp = b.expect("NOTIFY").await;
     assert!(String::from_utf8_lossy(lamp.body()).contains("Voice-Message: 1/0"));
@@ -661,11 +662,19 @@ async fn everybody_in_a_group_rings_and_the_first_wins() {
         invites.push(p.rings().await);
     }
     assert_ne!(invites[0].call_id(), invites[1].call_id());
+    let lit = |of: Lit| of.items.iter().map(|l| format!("{} {} {}", l.number, l.state, l.calls.len())).collect::<Vec<_>>();
+    assert_eq!(lit(pbx.server.lit()), ["201 RINGING 1", "202 RINGING 1", "203 RINGING 1"]);
     let l1 = phones[1].pick_up(&invites[1]).await;
     a.connected(&mut la).await;
     phones[0].expect("CANCEL").await;
     phones[2].expect("CANCEL").await;
     can_talk(&a, &la, &phones[1], &l1).await;
+    let now = pbx.server.lit();
+    assert_eq!((now.talking[0].caller.as_str(), now.talking[0].callee.as_str()), ("200", "202"));
+    assert_eq!(lit(now), ["200 BUSY 0", "202 BUSY 0"]);
+    a.hang_up(&mut la).await;
+    assert_eq!(pbx.call_becomes(CallState::Ended).await.answered_by.as_deref(), Some("202"));
+    assert!(pbx.server.lit().talking.is_empty());
 }
 
 #[tokio::test]
@@ -1565,6 +1574,7 @@ async fn how_well_a_call_could_be_heard_is_on_its_record() {
     a.hang_up(&mut la).await;
     b.is_hung_up_on().await;
     let call = pbx.call_becomes(CallState::Ended).await;
+    assert_eq!(call.answered_by.as_deref(), Some("201"));
     let quality = call.quality.expect("enough was said to judge by");
     assert!(quality.packet_loss < 5.0, "{quality:?}");
     assert_eq!(events_of(&pbx, "MediaQualityReported").await.len(), 1);
