@@ -23,8 +23,17 @@ pub fn sort(rules: &mut [Policy]) {
     rules.sort_by_key(|r| (std::cmp::Reverse(r.priority.unwrap_or(0)), r.effect == PolicyEffect::Allow));
 }
 
-/// Whether `rules` (sorted) let `who` call `number`, or `None` if they have nothing to say.
-pub fn verdict(rules: &[Policy], who: Subject, number: &str, home: &str) -> Option<bool> {
+/// What a rule says about a call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Say {
+    Yes,
+    No,
+    /// Yes, once they have said who they are.
+    AskWho,
+}
+
+/// What `rules` (sorted) say of `who` calling `number`, or `None` if they have nothing to say.
+pub fn verdict(rules: &[Policy], who: Subject, number: &str, home: &str) -> Option<Say> {
     let class = classify(number, home);
     rules
         .iter()
@@ -40,8 +49,12 @@ pub fn verdict(rules: &[Policy], who: Subject, number: &str, home: &str) -> Opti
             };
             about && conditions_met(r, number, class, home)
         })
-        // Nobody is there to approve or identify, so those are refusals.
-        .map(|r| r.effect == PolicyEffect::Allow)
+        .map(|r| match r.effect {
+            PolicyEffect::Allow => Say::Yes,
+            PolicyEffect::RequireIdentity => Say::AskWho,
+            // Nobody is there to approve it.
+            PolicyEffect::Deny | PolicyEffect::RequireApproval => Say::No,
+        })
 }
 
 fn conditions_met(r: &Policy, number: &str, class: DestinationClass, home: &str) -> bool {
@@ -123,13 +136,13 @@ mod tests {
         ];
         sort(&mut rules);
         let v = |n: &'static str, to| verdict(&rules, Subject::Extension(n), to, "1");
-        assert_eq!(v("101", "4155550100"), Some(false), "a room cannot call out");
-        assert_eq!(v("101", "102"), Some(false), "nor another room");
+        assert_eq!(v("101", "4155550100"), Some(Say::No), "a room cannot call out");
+        assert_eq!(v("101", "102"), Some(Say::No), "nor another room");
         assert_eq!(v("101", "200"), None, "but reception is fine");
-        assert_eq!(v("200", "011442079460000"), Some(true));
-        assert_eq!(v("200", "9005550100"), Some(false), "premium numbers are blocked for all");
-        assert_eq!(v("201", "300"), Some(false));
-        assert_eq!(verdict(&rules, Subject::Caller("+14155550199"), "200", "1"), Some(false));
+        assert_eq!(v("200", "011442079460000"), Some(Say::Yes));
+        assert_eq!(v("200", "9005550100"), Some(Say::No), "premium numbers are blocked for all");
+        assert_eq!(v("201", "300"), Some(Say::No));
+        assert_eq!(verdict(&rules, Subject::Caller("+14155550199"), "200", "1"), Some(Say::No));
         assert_eq!(verdict(&rules, Subject::Caller("+14155550198"), "200", "1"), None);
         assert!(rules.iter().all(|r| problem(r).is_none()));
         assert!(problem(&rule("ext:1", Deny, json!(null), 0)).is_some());

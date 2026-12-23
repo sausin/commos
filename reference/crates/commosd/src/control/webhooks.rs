@@ -8,20 +8,23 @@
 //! relayed unless its state change committed). Delivery itself is at-least-once best-effort:
 //! each attempt emits a `WebhookDelivered` or `WebhookDeliveryFailed` event (which flows back
 //! through the outbox), and those delivery-result events are **not** themselves delivered to
-//! webhooks, so there is no feedback loop. Retry/back-off and a dead-letter queue are the
-//! documented next step; this reference delivers once per event.
+//! webhooks, so there is no feedback loop. Each endpoint has a queue of its own, and gets an event up
+//! to four times over about a minute before it is given up on.
 
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use commos_core::common::Uuid;
 use commos_core::entities::webhook::Webhook;
 use commos_core::event::{Correlation, Envelope};
 use commos_core::events::webhook_delivered::WebhookDelivered;
 use commos_core::events::webhook_delivery_failed::WebhookDeliveryFailed;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 use crate::bus::{EventBus, EventJson};
 use crate::config::SecretRef;
+use crate::control::cache::Cached;
 use crate::control::webhook_delivery::{self, DeliveryError};
 use crate::relay::RelaySignal;
 use crate::store::{Store, StoreError, Tx};
@@ -31,11 +34,13 @@ use crate::store::{Store, StoreError, Tx};
 pub struct WebhookService {
     store: Arc<dyn Store>,
     signal: RelaySignal,
+    /// What the dispatcher works from; dropped when something changes.
+    pub cache: Cached<Webhook>,
 }
 
 impl WebhookService {
     pub fn new(store: Arc<dyn Store>, signal: RelaySignal) -> Self {
-        WebhookService { store, signal }
+        WebhookService { store, signal, cache: Cached::default() }
     }
 
     /// Register a webhook subscription.
@@ -107,65 +112,124 @@ fn resolve_secret(secret_ref: &Option<String>) -> SecretResolution {
     }
 }
 
-/// Deliver one event to all matching, active webhooks for its tenant, emitting a
-/// delivery-result event per attempt.
-async fn deliver_event(store: &Arc<dyn Store>, signal: &RelaySignal, event: &EventJson) {
-    let event_type = event.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    if event_type.is_empty() || is_delivery_result(event_type) {
-        return;
-    }
-    let tenant = match event.get("tenant_id").and_then(|v| v.as_str()).and_then(|s| Uuid::parse(s).ok()) {
-        Some(t) => t,
-        None => return,
-    };
-    let delivered_event_id = event
-        .get("id")
-        .and_then(|v| v.as_str())
-        .and_then(|s| Uuid::parse(s).ok())
-        .unwrap_or_else(Uuid::now_v7);
+/// How long to wait before each further try at an endpoint that did not take an event.
+const RETRY_AFTER: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(10), Duration::from_secs(60)];
+/// Events waiting for one endpoint. More than this and it is not keeping up, or not there.
+const WAITING: usize = 1000;
+/// How long an endpoint's queue is kept with nothing in it.
+const IDLE: Duration = Duration::from_secs(60);
 
-    // The webhook fleet per tenant is small; a single page suffices for the reference.
-    let hooks = match store.list_webhooks(tenant, 500, None).await {
-        Ok(p) => p.items,
-        Err(e) => {
-            tracing::warn!(error = %e, "listing webhooks for delivery failed");
+/// Sends events out: to each endpoint in order, and none held up by another that is slow.
+struct Dispatcher {
+    store: Arc<dyn Store>,
+    signal: RelaySignal,
+    hooks: Cached<Webhook>,
+    queues: HashMap<Uuid, mpsc::Sender<(Webhook, EventJson)>>,
+}
+
+impl Dispatcher {
+    async fn dispatch(&mut self, event: &EventJson) {
+        let event_type = event.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if event_type.is_empty() || is_delivery_result(event_type) {
             return;
         }
-    };
+        let Some(tenant) = event.get("tenant_id").and_then(|v| v.as_str()).and_then(|s| Uuid::parse(s).ok()) else {
+            return;
+        };
+        let store = self.store.clone();
+        let hooks = match self.hooks.get(tenant, || all_webhooks(store, tenant)).await {
+            Ok(h) => h,
+            Err(e) => {
+                tracing::warn!(error = %e, "listing webhooks for delivery failed");
+                return;
+            }
+        };
+        for w in hooks.iter().filter(|w| w.active && wants(&w.event_types, event_type)) {
+            let mut item = (w.clone(), event.clone());
+            // At most twice: the queue may just have been put away.
+            for _ in 0..2 {
+                let queue = self.queues.entry(w.base.id).or_insert_with(|| {
+                    let (tx, rx) = mpsc::channel(WAITING);
+                    tokio::spawn(work(self.store.clone(), self.signal.clone(), rx));
+                    tx
+                });
+                match queue.try_send(item) {
+                    Ok(()) => break,
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        tracing::warn!(url = %w.url, event_type, "webhook is not keeping up; event not delivered");
+                        break;
+                    }
+                    Err(mpsc::error::TrySendError::Closed(back)) => {
+                        self.queues.remove(&w.base.id);
+                        item = back;
+                    }
+                }
+            }
+        }
+    }
+}
 
-    let body = match serde_json::to_vec(event.as_ref()) {
-        Ok(b) => b,
-        Err(_) => return,
-    };
+async fn all_webhooks(store: Arc<dyn Store>, tenant: Uuid) -> Result<Vec<Webhook>, StoreError> {
+    let (mut all, mut cursor) = (Vec::new(), None);
+    loop {
+        let page = store.list_webhooks(tenant, 200, cursor).await?;
+        all.extend(page.items);
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            return Ok(all);
+        }
+    }
+}
 
-    for w in hooks.into_iter().filter(|w| w.active && wants(&w.event_types, event_type)) {
+/// Deliver what is queued for one endpoint, until there has been nothing for a while.
+async fn work(store: Arc<dyn Store>, signal: RelaySignal, mut queue: mpsc::Receiver<(Webhook, EventJson)>) {
+    loop {
+        let item = match tokio::time::timeout(IDLE, queue.recv()).await {
+            Ok(item) => item,
+            Err(_) => {
+                queue.close();
+                queue.recv().await
+            }
+        };
+        let Some((w, event)) = item else { return };
+        deliver(&store, &signal, &w, &event).await;
+    }
+}
+
+/// Deliver an event to a webhook, trying again if it does not work, and record how it went.
+async fn deliver(store: &Arc<dyn Store>, signal: &RelaySignal, w: &Webhook, event: &EventJson) {
+    let tenant = w.base.tenant_id;
+    let event_id = event.get("id").and_then(|v| v.as_str()).and_then(|s| Uuid::parse(s).ok()).unwrap_or_else(Uuid::now_v7);
+    let Ok(body) = serde_json::to_vec(event.as_ref()) else { return };
+    let mut attempt = 1;
+    let outcome = loop {
         let secret = match resolve_secret(&w.secret_ref) {
             SecretResolution::Unsigned => None,
             SecretResolution::Secret(s) => Some(s),
             SecretResolution::Unresolvable => {
                 // Fail closed: record a failure and skip the delivery rather than send unsigned.
-                let ev = webhook_failed_event(
-                    tenant,
-                    &w,
-                    delivered_event_id,
-                    "signing secret configured but could not be resolved; delivery refused",
-                );
-                if let Err(e) = store.commit(Tx { events: vec![ev], ..Default::default() }).await {
-                    tracing::warn!(error = %e, "recording webhook signing failure failed");
-                } else {
-                    signal.wake();
-                }
-                continue;
+                let why = "signing secret configured but could not be resolved; delivery refused";
+                break webhook_failed_event(tenant, w, event_id, attempt, why);
             }
         };
         let result = webhook_delivery::deliver(&w.url, secret.as_deref(), &body).await;
-        let ev = build_result_event(tenant, &w, delivered_event_id, &result);
-        // Record the delivery outcome through the outbox (at-least-once, EVT-014).
-        if let Err(e) = store.commit(Tx { events: vec![ev], ..Default::default() }).await {
-            tracing::warn!(error = %e, "recording webhook delivery result failed");
-        } else {
-            signal.wake();
+        let again = match &result {
+            // It understood and does not want it; it will not want it later either.
+            Ok(d) => d.status_code >= 500 || matches!(d.status_code, 408 | 429),
+            Err(DeliveryError::UnsupportedScheme(_) | DeliveryError::InvalidUrl(_) | DeliveryError::Blocked) => false,
+            Err(_) => true,
+        };
+        match RETRY_AFTER.get(attempt as usize - 1).filter(|_| again) {
+            Some(wait) => tokio::time::sleep(*wait).await,
+            None => break build_result_event(tenant, w, event_id, attempt, &result),
         }
+        attempt += 1;
+    };
+    // Record the delivery outcome through the outbox (at-least-once, EVT-014).
+    if let Err(e) = store.commit(Tx { events: vec![outcome], ..Default::default() }).await {
+        tracing::warn!(error = %e, "recording webhook delivery result failed");
+    } else {
+        signal.wake();
     }
 }
 
@@ -175,6 +239,7 @@ fn build_result_event(
     tenant: Uuid,
     w: &Webhook,
     delivered_event_id: Uuid,
+    attempt: u32,
     result: &Result<webhook_delivery::Delivered, DeliveryError>,
 ) -> serde_json::Value {
     let ctx = Correlation::root(tenant);
@@ -184,7 +249,7 @@ fn build_result_event(
                 webhook_id: w.base.id,
                 delivered_event_id,
                 status_code: d.status_code,
-                attempt: 1,
+                attempt,
                 duration_ms: d.duration_ms,
             },
             &ctx,
@@ -195,14 +260,14 @@ fn build_result_event(
             WebhookDeliveryFailed {
                 webhook_id: w.base.id,
                 delivered_event_id,
-                attempt: 1,
+                attempt,
                 error: format!("HTTP {}", d.status_code),
             },
             &ctx,
             format!("{}:{}:WebhookDeliveryFailed", w.base.id, delivered_event_id),
         )
         .to_json(),
-        Err(e) => webhook_failed_event(tenant, w, delivered_event_id, &e.to_string()),
+        Err(e) => webhook_failed_event(tenant, w, delivered_event_id, attempt, &e.to_string()),
     }
 }
 
@@ -212,6 +277,7 @@ fn webhook_failed_event(
     tenant: Uuid,
     w: &Webhook,
     delivered_event_id: Uuid,
+    attempt: u32,
     error: &str,
 ) -> serde_json::Value {
     let ctx = Correlation::root(tenant);
@@ -219,7 +285,7 @@ fn webhook_failed_event(
         WebhookDeliveryFailed {
             webhook_id: w.base.id,
             delivered_event_id,
-            attempt: 1,
+            attempt,
             error: error.to_string(),
         },
         &ctx,
@@ -233,10 +299,12 @@ fn webhook_failed_event(
 pub async fn run(
     store: Arc<dyn Store>,
     signal: RelaySignal,
+    hooks: Cached<Webhook>,
     bus: EventBus,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut rx = bus.subscribe();
+    let mut dispatcher = Dispatcher { store, signal, hooks, queues: HashMap::new() };
     tracing::info!("webhook dispatcher started");
     loop {
         tokio::select! {
@@ -244,7 +312,7 @@ pub async fn run(
                 if *shutdown.borrow() { break; }
             }
             recv = rx.recv() => match recv {
-                Ok(event) => deliver_event(&store, &signal, &event).await,
+                Ok(event) => dispatcher.dispatch(&event).await,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                     tracing::warn!(skipped = n, "webhook dispatcher lagged; some events not delivered");
                 }

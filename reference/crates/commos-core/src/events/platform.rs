@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::common::Uuid;
+use crate::common::{Timestamp, Uuid};
 use crate::event::EventPayload;
 
 macro_rules! events {
@@ -42,6 +42,47 @@ events! {
     ConferenceStarted from "/conferences" about conference_id { conference_id: Uuid }
     /// The last one left.
     ConferenceEnded from "/conferences" about conference_id { conference_id: Uuid, duration_ms: u64 }
+    AIJobQueued from "/ai/jobs" about job_id { job_id: Uuid, kind: String }
+    AIJobStarted from "/ai/jobs" about job_id { job_id: Uuid }
+    AIJobCompleted from "/ai/jobs" about job_id {
+        job_id: Uuid, kind: String, consumer_key: String, result_object_id: Option<Uuid>, input_refs: Vec<String>,
+    }
+    AIJobFailed from "/ai/jobs" about job_id { job_id: Uuid, error: Option<String> }
+    AuditEntryRecorded from "/audit" about audit_id { audit_id: Uuid, action: String, actor_ref: String }
+    AuthenticationRequested from "/identities" about method { user_id: Option<Uuid>, method: String }
+    AuthenticationSucceeded from "/identities" about user_id { identity_id: Uuid, user_id: Uuid, method: String }
+    AuthenticationFailed from "/identities" about method { user_id: Option<Uuid>, method: String, reason: String }
+    IdentityAuthenticated from "/identities" about identity_id {
+        identity_id: Uuid, user_id: Uuid, device_id: Option<Uuid>, method: String, assurance_level: String,
+    }
+    IdentityExpired from "/identities" about identity_id { identity_id: Uuid }
+    IdentityRevoked from "/identities" about identity_id { identity_id: Uuid, reason: Option<String> }
+    /// An automation did what it is there for, because of the event named.
+    AutomationTriggered from "/automations" about automation_id { automation_id: Uuid, trigger_event_id: Option<Uuid> }
+    CapabilityGranted from "/users" about user_id { user_id: Uuid, capability: String }
+    CapabilityRevoked from "/users" about user_id { user_id: Uuid, capability: String }
+    ExportReady from "/billing/exports" about export_id { export_id: Uuid, object_id: Uuid }
+    MessageDelivered from "/messages" about message_id { message_id: Uuid }
+    MessageRead from "/messages" about message_id { message_id: Uuid, reader_ref: Option<String> }
+    OrganisationUpdated from "/organisations" about organisation_id { organisation_id: Uuid }
+    PluginInstalled from "/plugins" about plugin_id { plugin_id: Uuid, name: String, plugin_version: String }
+    PluginDisabled from "/plugins" about plugin_id { plugin_id: Uuid }
+    PluginUninstalled from "/plugins" about plugin_id { plugin_id: Uuid }
+    PolicyUpdated from "/policies" about policy_id { policy_id: Uuid }
+    /// A phone has been told to fetch its settings.
+    ProvisioningStarted from "/devices" about device_id { device_id: Uuid }
+    ProvisioningFinished from "/devices" about device_id { device_id: Uuid, result: String }
+    /// A phone came on line. `device_id` is the phone, or the registration if we have no such phone.
+    RegistrationSucceeded from "/registrations" about device_id {
+        device_id: Uuid, extension: String, source_ip: Option<String>, expires_at: Timestamp,
+    }
+    /// It has not been heard of since.
+    RegistrationLost from "/registrations" about device_id { device_id: Uuid, extension: String, last_seen_at: Timestamp }
+    SecretReferenceUpdated from "/secrets" about secret_ref { secret_ref: String }
+    ThreadClosed from "/threads" about thread_id { thread_id: Uuid }
+    VideoRoomEnded from "/video-rooms" about room_id { room_id: Uuid, duration_ms: u64 }
+    /// How well a call could be heard.
+    MediaQualityReported from "/calls" about call_id { call_id: Uuid, mos: f64, jitter_ms: f64, packet_loss: f64 }
 }
 
 #[cfg(test)]

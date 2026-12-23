@@ -9,7 +9,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use commos_core::common::Uuid;
-use commos_core::entities::call::{Call, CallState, Direction};
+use commos_core::entities::document::{Document, Identity};
+use commos_core::entities::user::User;
+use commos_core::entities::call::{Call, CallState, Direction, Quality};
 use commos_core::event::{Correlation, Envelope, EventPayload};
 use commos_core::events::call_answered::CallAnswered;
 use commos_core::events::call_busy::CallBusy;
@@ -22,6 +24,7 @@ use commos_core::events::call_resumed::CallResumed;
 use commos_core::events::call_ringing::CallRinging;
 use commos_core::events::call_started::CallStarted;
 use commos_core::events::call_transferred::{CallTransferred, TransferType};
+use commos_core::events::platform::MediaQualityReported;
 
 use crate::control::billing;
 use crate::control::policy::{self, PolicyLimits, PolicyRequest};
@@ -215,6 +218,7 @@ impl Routing {
             from_ref: call.from_ref.clone(),
             to_ref: call.to_ref.clone(),
             device_id: call.device_id,
+            emergency: false,
         };
         // Deterministic per-event idempotency key so redelivery dedupes (Volume 5).
         let idem = format!("{}:CallStarted", call.base.id);
@@ -261,6 +265,7 @@ impl Routing {
         direction: Direction,
         from_ref: impl Into<String>,
         to_ref: impl Into<String>,
+        emergency: bool,
     ) -> Result<Call, RoutingError> {
         let call = Call::originate(tenant, direction, from_ref, to_ref);
         let ctx = Correlation {
@@ -277,6 +282,7 @@ impl Routing {
                 from_ref: call.from_ref.clone(),
                 to_ref: call.to_ref.clone(),
                 device_id: None,
+                emergency,
             },
             &ctx,
             format!("{}:CallStarted", call.base.id),
@@ -489,7 +495,12 @@ impl Routing {
         let ended_at = call.ended_at.expect("ended_at set on transition to ENDED");
 
         // Assemble the CDR from the completed Call (organisation = tenant for now).
-        let cdr = billing::assemble_cdr(&call, tenant);
+        let mut cdr = billing::assemble_cdr(&call, tenant);
+        if let Some(user) = self.payer(tenant, &call).await {
+            cdr.user_id = Some(user.base.id);
+            cdr.department_id = user.department_id;
+            cdr.cost_centre_id = user.cost_centre_id;
+        }
         let ctx = Correlation {
             tenant_id: tenant,
             correlation_id: call.correlation_id,
@@ -547,9 +558,38 @@ impl Routing {
     pub async fn note<E: EventPayload>(&self, tenant: Uuid, event: E) -> Result<(), StoreError> {
         let key = format!("{}:{}:{}", event.subject(), E::TYPE, Uuid::now_v7());
         let event = Envelope::new(event, &Correlation::root(tenant), key).to_json();
-        self.store.commit(Tx { events: vec![event], ..Default::default() }).await?;
+        self.commit(Tx { events: vec![event], ..Default::default() }).await
+    }
+
+    /// Save something, and send out whatever events come with it.
+    pub async fn commit(&self, tx: Tx) -> Result<(), StoreError> {
+        self.store.commit(tx).await?;
         self.signal.wake();
         Ok(())
+    }
+
+    /// Record who is making a call, so that it is billed to them.
+    pub async fn identified(&self, tenant: Uuid, call_id: Uuid, identity: Uuid) -> Result<(), RoutingError> {
+        let mut call = self.load(tenant, call_id).await?;
+        call.identity_id = Some(identity);
+        call.base.touch();
+        Ok(self.store.commit(Tx { calls: vec![call], ..Default::default() }).await?)
+    }
+
+    /// Record how well a call could be heard.
+    pub async fn heard(&self, tenant: Uuid, call_id: Uuid, quality: Quality) -> Result<(), RoutingError> {
+        let mut call = self.load(tenant, call_id).await?;
+        call.quality = Some(quality);
+        call.base.touch();
+        let Quality { mos, jitter_ms, packet_loss } = quality;
+        self.commit_event(tenant, &call, true, MediaQualityReported { call_id, mos, jitter_ms, packet_loss }).await
+    }
+
+    /// Whom a call is billed to, if somebody said who they were.
+    async fn payer(&self, tenant: Uuid, call: &Call) -> Option<User> {
+        let identity = self.store.get_document(Identity::TABLE, tenant, call.identity_id?).await.ok()??;
+        let user = Uuid::parse(identity["user_id"].as_str()?).ok()?;
+        self.store.get_user(tenant, user).await.ok()?
     }
 
     /// Record a transfer that somebody made from their phone.

@@ -111,6 +111,18 @@ pub struct Call {
     pub hangup_cause: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub media: Vec<MediaLine>,
+    /// How well the parties could be heard, going by the worse of the two.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<Quality>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct Quality {
+    /// Out of 5, as a listener would judge it.
+    pub mos: f64,
+    pub jitter_ms: f64,
+    /// Percent.
+    pub packet_loss: f64,
 }
 
 /// Error returned when a state transition would violate the Call state machine.
@@ -143,6 +155,7 @@ impl Call {
             ended_at: None,
             hangup_cause: None,
             media: Vec::new(),
+            quality: None,
         }
     }
 

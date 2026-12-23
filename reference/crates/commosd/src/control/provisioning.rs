@@ -205,6 +205,24 @@ impl Provisioning {
         Ok(user)
     }
 
+    /// Let a user do something, or no longer. Says whether that changed anything.
+    pub async fn allow(&self, tenant: Uuid, id: Uuid, capability: &str, yes: bool) -> Result<(User, bool), ProvisioningError> {
+        if capability.trim().is_empty() {
+            return Err(ProvisioningError::Invalid("capability is required".into()));
+        }
+        let mut user = self.store.get_user(tenant, id).await?.ok_or(ProvisioningError::NotFound)?;
+        if user.capabilities.iter().any(|c| c == capability) == yes {
+            return Ok((user, false));
+        }
+        match yes {
+            true => user.capabilities.push(capability.to_string()),
+            false => user.capabilities.retain(|c| c != capability),
+        }
+        user.base.touch();
+        self.commit(Tx { users: vec![user.clone()], ..Default::default() }).await?;
+        Ok((user, true))
+    }
+
     /// Move a User to `ACTIVE` and emit `UserActivated`.
     pub async fn activate_user(&self, tenant: Uuid, id: Uuid) -> Result<User, ProvisioningError> {
         let mut user = self.store.get_user(tenant, id).await?.ok_or(ProvisioningError::NotFound)?;

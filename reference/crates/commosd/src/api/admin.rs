@@ -206,6 +206,10 @@ where
     type Rejection = Problem;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        // A user who has been given the capability this takes.
+        if let Some(g) = parts.extensions.get::<super::guard::Granted>() {
+            return Ok(AdminContext { tenant_id: g.0, dev_mode: false, token: None });
+        }
         let trusted = super::peer::is_trusted_peer(parts);
         let header = parts
             .headers

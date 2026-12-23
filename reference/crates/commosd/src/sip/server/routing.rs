@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::control::dest::Dest;
+use crate::control::rules::Say;
 use crate::control::{dialplan, policy};
 use commos_core::entities::gateway::{Gateway, GatewayHealth, GatewayKind};
 
@@ -9,6 +10,8 @@ use commos_core::entities::gateway::{Gateway, GatewayHealth, GatewayKind};
 pub(super) enum NoWayOut {
     /// Policy forbids it.
     Denied,
+    /// Whoever it is has to say who they are first.
+    WhoIsIt,
     /// It is not a number that can be dialled outside.
     NotANumber,
     /// There is no trunk set up.
@@ -89,7 +92,7 @@ impl SipServer {
 
     /// The gateways to try for an outside `number`, best first, and the number to ask them for.
     /// `payer` is the extension whose doing the call is, which decides what is allowed.
-    pub(super) async fn way_out(&self, number: &str, payer: &str) -> Result<(Vec<Gateway>, String), NoWayOut> {
+    pub(super) async fn way_out(&self, number: &str, payer: &str, identified: bool) -> Result<(Vec<Gateway>, String), NoWayOut> {
         let emergency = self.emergency_number(number).await;
         let to = match &emergency {
             Some(n) => n.clone(),
@@ -97,11 +100,15 @@ impl SipServer {
         };
         if emergency.is_none() {
             let rule = self.rule_for(payer, &to).await;
-            if rule == Some(false) {
-                tracing::info!(number = %to, %payer, "outside call refused by a calling rule");
-                return Err(NoWayOut::Denied);
+            match rule {
+                Some(Say::No) => {
+                    tracing::info!(number = %to, %payer, "outside call refused by a calling rule");
+                    return Err(NoWayOut::Denied);
+                }
+                Some(Say::AskWho) if !identified => return Err(NoWayOut::WhoIsIt),
+                _ => {}
             }
-            if let Err(reason) = self.svc.routing.check_egress(self.cfg.tenant, &to, rule == Some(true)) {
+            if let Err(reason) = self.svc.routing.check_egress(self.cfg.tenant, &to, rule.is_some()) {
                 tracing::warn!(number = %to, %reason, "outside call refused by policy");
                 return Err(NoWayOut::Denied);
             }

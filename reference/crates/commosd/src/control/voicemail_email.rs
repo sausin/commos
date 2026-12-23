@@ -31,7 +31,7 @@ use crate::store::Store;
 /// Emails new voicemails to their mailbox owner. Cheap to clone (handles + small maps).
 #[derive(Clone)]
 pub struct VoicemailEmailer {
-    transport: SmtpTransport,
+    transport: Arc<SmtpTransport>,
     /// Mailbox (extension) number → recipient email address(es).
     mailboxes: HashMap<String, Vec<String>>,
     attach_audio: bool,
@@ -50,7 +50,7 @@ struct Resolved {
 
 impl VoicemailEmailer {
     pub fn new(
-        transport: SmtpTransport,
+        transport: Arc<SmtpTransport>,
         mailboxes: HashMap<String, Vec<String>>,
         attach_audio: bool,
         store: Arc<dyn Store>,
@@ -227,7 +227,7 @@ mod tests {
         ));
         let objects = ObjectService::new(blob, store.clone(), RelaySignal::new());
         let voicemails = VoicemailService::new(objects, store.clone(), RelaySignal::new());
-        VoicemailEmailer::new(transport(), mailboxes, false, store, voicemails)
+        VoicemailEmailer::new(Arc::new(transport()), mailboxes, false, store, voicemails)
     }
 
     #[test]

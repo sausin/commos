@@ -273,7 +273,7 @@ async fn run(cfg: Config) -> i32 {
                 return exit::CONFIG;
             }
         },
-        None => match ensure_jwt_secret(&cfg.data_dir) {
+        None => match ensure_secret(&cfg.data_dir, "jwt.key") {
             Ok(s) => Some(s),
             Err(e) => {
                 tracing::error!("cannot establish a JWT signing secret: {e}");
@@ -323,6 +323,19 @@ async fn run(cfg: Config) -> i32 {
         .expect("valid default SIP tenant");
     let dial_table = Arc::new(control::dialtable::DialTable::new(store.clone(), default_tenant));
 
+    let pin_key = match ensure_secret(&cfg.data_dir, "pin.key") {
+        Ok(k) => k,
+        Err(e) => {
+            tracing::error!("cannot establish a key to keep PINs with: {e}");
+            return exit::CONFIG;
+        }
+    };
+    let identities = control::identities::Identities::new(store.clone(), routing.clone(), &pin_key);
+    let phones = control::phones::Phones::new(store.clone(), routing.clone(), registrations.clone());
+    let audit = control::audit::Audit::new(store.clone(), routing.clone());
+    let mailer = cfg.smtp.as_ref().map(|smtp| Arc::new(mail_transport(smtp)));
+    let automations = control::automations::Automations::new(store.clone(), routing.clone(), mailer.clone());
+
     // SIP signalling ingress (Volume 7): phones and carriers. It maps to a single tenant for now
     // (Volume 9).
     if sip_enabled {
@@ -365,6 +378,8 @@ async fn run(cfg: Config) -> i32 {
                 trunking: trunking.clone(),
                 ringing: control::ringing::RingingService::new(store.clone(), signal.clone()),
                 provisioning: provisioning.clone(),
+                phones: phones.clone(),
+                identities: identities.clone(),
             },
         ));
         tokio::spawn(server.clone().control_loop(command_rx));
@@ -466,8 +481,8 @@ async fn run(cfg: Config) -> i32 {
     }
 
     let bind = cfg.listen.to_string();
-    let app_state = AppState::new(
-        store.clone(),
+    let app_state = AppState {
+        store: store.clone(),
         routing,
         messaging,
         realtime,
@@ -481,22 +496,30 @@ async fn run(cfg: Config) -> i32 {
         objects,
         recordings,
         voicemails,
-        metrics.clone(),
+        metrics: metrics.clone(),
         agents,
         registrations,
         auth,
         admin,
-        cfg.media_ip,
-        cfg.sip_listen.map(|a| a.port()).unwrap_or(5060),
+        media_ip: cfg.media_ip,
+        sip_port: cfg.sip_listen.map(|a| a.port()).unwrap_or(5060),
         dial_table,
-        cfg.ntp_server.clone(),
-        cfg.timezone.clone(),
+        ntp_server: cfg.ntp_server.clone(),
+        timezone: cfg.timezone.clone(),
         phone_admin_password,
-        cfg.provision_dir(),
-        describe_storage(&cfg),
-        bus.clone(),
+        provision_dir: cfg.provision_dir(),
+        storage_location: describe_storage(&cfg),
+        identities: identities.clone(),
+        audit,
+        automations: automations.clone(),
+        phones: phones.clone(),
+        secret_refs: secret_refs(&cfg),
+        bus: bus.clone(),
         recent,
-    );
+        ready: Default::default(),
+        started_at: commos_core::common::Timestamp::now(),
+    };
+    tokio::spawn(control::housekeeping::run(phones, identities, app_state.objects.clone(), default_tenant));
 
     // --- shutdown plumbing -----------------------------------------------------------
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -513,32 +536,16 @@ async fn run(cfg: Config) -> i32 {
     tokio::spawn(control::webhooks::run(
         store.clone(),
         signal.clone(),
+        app_state.webhooks.cache.clone(),
         bus.clone(),
         shutdown_rx.clone(),
     ));
+    tokio::spawn(automations.run(bus.clone(), shutdown_rx.clone()));
 
     // Voicemail-to-email dispatcher (optional): email new voicemails to the mailbox owner.
     // Runs only when an `smtp:` relay is configured. A password that fails to resolve disables
     // the feature (warn) rather than failing boot — telephony must not depend on the mailer.
-    if let Some(smtp_cfg) = &cfg.smtp {
-        let auth = match (&smtp_cfg.username, &smtp_cfg.password) {
-            (Some(user), Some(secret)) => match secret.resolve() {
-                Ok(pw) => Some((user.clone(), pw)),
-                Err(e) => {
-                    tracing::error!(error = %e,
-                        "smtp.password could not be resolved; SMTP AUTH disabled");
-                    None
-                }
-            },
-            _ => None,
-        };
-        let transport = control::smtp::SmtpTransport {
-            host: smtp_cfg.host.clone(),
-            port: smtp_cfg.port,
-            from: smtp_cfg.from.clone(),
-            helo: smtp_cfg.helo.clone(),
-            auth,
-        };
+    if let (Some(smtp_cfg), Some(mailer)) = (&cfg.smtp, mailer) {
         let mailboxes: std::collections::HashMap<String, Vec<String>> = smtp_cfg
             .mailboxes
             .iter()
@@ -548,7 +555,7 @@ async fn run(cfg: Config) -> i32 {
             .filter(|(_, v)| !v.is_empty())
             .collect();
         let emailer = control::voicemail_email::VoicemailEmailer::new(
-            transport,
+            mailer,
             mailboxes,
             smtp_cfg.attach_audio,
             store.clone(),
@@ -650,14 +657,49 @@ fn load_sip_tls(cfg: &Config) -> Result<Arc<tokio_rustls::rustls::ServerConfig>,
     Ok(Arc::new(config))
 }
 
+/// How to send email. A password that cannot be read turns logging in off rather than keeping the
+/// phones from working.
+fn mail_transport(smtp: &config::SmtpConfig) -> control::smtp::SmtpTransport {
+    let auth = match (&smtp.username, &smtp.password) {
+        (Some(user), Some(secret)) => match secret.resolve() {
+            Ok(password) => Some((user.clone(), password)),
+            Err(e) => {
+                tracing::error!(error = %e, "smtp.password could not be resolved; SMTP AUTH disabled");
+                None
+            }
+        },
+        _ => None,
+    };
+    control::smtp::SmtpTransport {
+        host: smtp.host.clone(),
+        port: smtp.port,
+        from: smtp.from.clone(),
+        helo: smtp.helo.clone(),
+        auth,
+    }
+}
+
+/// Where each secret in the configuration is kept.
+fn secret_refs(cfg: &Config) -> Arc<[(String, String)]> {
+    let all = [
+        ("admin password", &cfg.admin_password),
+        ("phone admin password", &cfg.phone_admin_password),
+        ("API token key", &cfg.jwt_secret),
+        ("database", &cfg.database_url),
+        ("SIP TLS key", &cfg.sip_tls_key),
+        ("email password", &cfg.smtp.as_ref().and_then(|s| s.password.clone())),
+    ];
+    all.into_iter().filter_map(|(name, s)| Some((name.to_string(), s.as_ref()?.ref_uri.clone()))).collect()
+}
+
 /// Establish an HS256 JWT signing secret when the operator has not configured one, so signed
 /// bearer auth works for remote callers with zero setup. The secret is generated once from the
 /// OS CSPRNG and persisted at `{data_dir}/secrets/jwt.key` (0600 on unix) so tokens survive
 /// restarts; subsequent boots reuse it. A configured `jwt_secret` reference always takes
 /// precedence over this and this path is not reached.
-fn ensure_jwt_secret(data_dir: &str) -> Result<Vec<u8>, String> {
+fn ensure_secret(data_dir: &str, name: &str) -> Result<Vec<u8>, String> {
     let dir = format!("{}/secrets", data_dir.trim_end_matches('/'));
-    let path = format!("{dir}/jwt.key");
+    let path = format!("{dir}/{name}");
 
     // Reuse an existing secret if we already generated one.
     if let Ok(bytes) = std::fs::read(&path) {

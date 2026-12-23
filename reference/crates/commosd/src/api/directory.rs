@@ -21,7 +21,7 @@ use crate::control::provisioning::{
 use crate::state::AppState;
 
 /// Map a provisioning-service error onto the right Problem status.
-fn prob(e: ProvisioningError) -> Problem {
+pub(super) fn prob(e: ProvisioningError) -> Problem {
     match e {
         ProvisioningError::NotFound => Problem::not_found("no such entity"),
         ProvisioningError::IllegalState(m) => {
@@ -218,7 +218,9 @@ pub async fn deactivate_user(
     admin: AdminContext,
     Path(i): Path<String>,
 ) -> Result<Json<User>, Problem> {
-    Ok(Json(st.provisioning.deactivate_user(admin.tenant_id, id(&i)?).await.map_err(prob)?))
+    let user = st.provisioning.deactivate_user(admin.tenant_id, id(&i)?).await.map_err(prob)?;
+    st.identities.revoke(admin.tenant_id, user.base.id).await;
+    Ok(Json(user))
 }
 
 #[derive(Deserialize, Default)]
@@ -233,7 +235,9 @@ pub async fn suspend_user(
     body: Option<Json<ReasonBody>>,
 ) -> Result<Json<User>, Problem> {
     let reason = body.and_then(|Json(b)| b.reason);
-    Ok(Json(st.provisioning.suspend_user(admin.tenant_id, id(&i)?, reason).await.map_err(prob)?))
+    let user = st.provisioning.suspend_user(admin.tenant_id, id(&i)?, reason).await.map_err(prob)?;
+    st.identities.revoke(admin.tenant_id, user.base.id).await;
+    Ok(Json(user))
 }
 
 /// `DELETE /v1/users/{id}` — soft-delete (deactivate); deletion is a state transition.
@@ -242,7 +246,9 @@ pub async fn delete_user(
     admin: AdminContext,
     Path(i): Path<String>,
 ) -> Result<Json<User>, Problem> {
-    Ok(Json(st.provisioning.deactivate_user(admin.tenant_id, id(&i)?).await.map_err(prob)?))
+    let user = st.provisioning.deactivate_user(admin.tenant_id, id(&i)?).await.map_err(prob)?;
+    st.identities.revoke(admin.tenant_id, user.base.id).await;
+    Ok(Json(user))
 }
 
 // ----- Devices -----

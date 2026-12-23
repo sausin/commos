@@ -71,7 +71,7 @@ impl SipServer {
     }
 
     async fn trunk_target(&self, number: &str, payer: &str) -> Option<Target> {
-        let (gateways, number) = self.way_out(number, payer).await.ok()?;
+        let (gateways, number) = self.way_out(number, payer, false).await.ok()?;
         Some(Target::Trunk { gateways, number })
     }
 

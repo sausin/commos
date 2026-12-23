@@ -7,7 +7,7 @@ use crate::control::flow::Node;
 use crate::control::parking;
 use crate::control::provisioning::ExtensionPatch;
 use crate::control::routing::Outcome;
-use crate::control::rules::{self, Subject};
+use crate::control::rules::{self, Say, Subject};
 use crate::sip::g711::{self, G711};
 use commos_core::entities::forwarding::ForwardMode;
 
@@ -65,7 +65,7 @@ pub(super) fn is_code(dialled: &str) -> bool {
 
 impl SipServer {
     /// Whether the calling rules let an extension dial `number`, if they say anything about it.
-    pub(super) async fn rule_for(&self, extension: &str, number: &str) -> Option<bool> {
+    pub(super) async fn rule_for(&self, extension: &str, number: &str) -> Option<Say> {
         let table = self.svc.table.get().await;
         rules::verdict(&table.policies, Subject::Extension(extension), number, &self.cfg.default_cc)
     }
@@ -75,13 +75,13 @@ impl SipServer {
     pub(super) async fn may_dial(&self, extension: &str, number: &str, dest: &Dest) -> bool {
         matches!(dest, Dest::External(_))
             || number.starts_with('*')
-            || self.rule_for(extension, number).await != Some(false)
+            || !matches!(self.rule_for(extension, number).await, Some(Say::No | Say::AskWho))
     }
 
     /// Whether somebody outside is blocked from calling `number`.
     pub(super) async fn is_blocked(&self, caller: &str, number: &str) -> bool {
         let table = self.svc.table.get().await;
-        rules::verdict(&table.policies, Subject::Caller(caller), number, &self.cfg.default_cc) == Some(false)
+        rules::verdict(&table.policies, Subject::Caller(caller), number, &self.cfg.default_cc) == Some(Say::No)
     }
 }
 
@@ -153,7 +153,7 @@ impl Call {
         }
         match self.server.dialled(to, me).await {
             Dest::External(n) => {
-                let (_, n) = self.server.way_out(&n, me).await.ok()?;
+                let (_, n) = self.server.way_out(&n, me, false).await.ok()?;
                 Some(format!("external:{n}"))
             }
             Dest::Extension(n) if self.server.is_ours(&n).await && self.server.may_dial(me, &n, &Dest::Echo).await => {

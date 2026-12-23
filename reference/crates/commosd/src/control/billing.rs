@@ -9,6 +9,7 @@
 use commos_core::common::{EntityBase, Uuid};
 use commos_core::entities::call::Call;
 use commos_core::entities::cdr::Cdr;
+use commos_core::entities::call::Direction;
 use commos_core::events::billing_generated::BillingGenerated;
 
 use crate::control::rating::Rater;
@@ -45,6 +46,8 @@ fn billed_ms(call: &Call) -> u64 {
 /// segments).
 pub fn assemble_cdr(call: &Call, organisation_id: Uuid) -> Cdr {
     let ms = billed_ms(call);
+    let from = call.from_ref.split_once(':').map_or(&*call.from_ref, |(_, r)| r);
+    let from = from.split(['@', ';', '>']).next().unwrap_or(from);
     let codec = call.media.first().and_then(|m| m.codec.clone());
     // Normalise the destination once: canonical E.164 for a real number, else None (on-net).
     let dest = crate::control::dialplan::normalize_e164(&call.to_ref, "+1");
@@ -63,7 +66,10 @@ pub fn assemble_cdr(call: &Call, organisation_id: Uuid) -> Cdr {
         user_id: None,
         identity_id: call.identity_id,
         device_id: call.device_id,
-        extension: None,
+        extension: match call.direction {
+            Direction::Inbound => None,
+            _ => Some(from.to_string()).filter(|n| !n.is_empty()),
+        },
         did,
         carrier_id: None,
         duration_ms: ms,

@@ -51,6 +51,7 @@ const SOURCES = {
   extensions: "/extensions", routes: "/routes", devices: "/devices", groups: "/ring-groups", queues: "/queues",
   menus: "/ivrs", forwardings: "/forwardings", carriers: "/carriers", gateways: "/gateways", lineStatus: "/gateway-status", trunks: "/trunks",
   dids: "/dids", registrations: "/registrations", flows: "/call-flows", flowStatus: "/call-flow-status", policies: "/policies", parked: "/parked-calls", rooms: "/conferences",
+  users: "/users", automations: "/automations",
 };
 async function need(...names) {
   await Promise.all(names.map(async (n) => {
@@ -97,6 +98,7 @@ const time = (v) => {
   const d = new Date(v), today = new Date().toDateString() === d.toDateString();
   return d.toLocaleString([], today ? { hour: "2-digit", minute: "2-digit" } : { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
 };
+const byName = (a, b) => a.display_name.localeCompare(b.display_name);
 const duration = (ms) => { const s = Math.max(0, Math.round(ms / 1000)); return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0"); };
 
 function card(title, hint, acts, ...body) {
@@ -269,6 +271,23 @@ function roomNow(r, people) {
   }), ""));
 }
 
+/** Every call in a period, as a file for a spreadsheet. */
+function downloadCalls() {
+  const day = (d) => new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10), now = new Date();
+  const from = text(day(new Date(now.getFullYear(), now.getMonth(), 1)), { type: "date", required: true }), to = text(day(now), { type: "date", required: true });
+  const who = choice("", [["", "Everybody"], ...D.extensions.map((e) => [e.number, extName(e.number)])]);
+  form("Download calls", "A list with who called whom, for how long and what it cost, to open in Excel or another spreadsheet.", [field("From", from), field("Up to and including", to), field("Calls of", who)], async () => {
+    const start = new Date(from.value + "T00:00"), end = new Date(to.value + "T00:00");
+    end.setDate(end.getDate() + 1);
+    if (!(start < end)) throw new Error("The first day must come before the last.");
+    const made = await api("POST", "/billing/exports", { from: start.toISOString(), to: end.toISOString(), ...(who.value && { extension: who.value }) });
+    const url = URL.createObjectURL(await api("GET", `/objects/${made.object_id}/content`));
+    h("a", { href: url, download: `calls ${from.value} to ${to.value}.csv` }).click();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    return "Downloaded";
+  }, "Download");
+}
+
 async function nowTab() {
   await need(...PLACES, "routes", "calls", "parked", "registrations", "carriers", "gateways", "lineStatus");
   const live = D.calls.filter((c) => LIVE[c.state]);
@@ -295,10 +314,10 @@ async function nowTab() {
       }); }, "Nobody is on a call.")),
     meeting.filter(([, p]) => p.length).map(([r, p]) => roomNow(r, p)),
     h("div", { cls: "two" },
-      card("Recent calls", null, null, list(past, (c) => row({
+      card("Recent calls", null, opens("Download", downloadCalls), list(past, (c) => row({
         title: callTitle(c),
         sub: [time(c.created_at), c.answered_at && c.ended_at && "talked " + duration(new Date(c.ended_at) - new Date(c.answered_at)), WHY[c.hangup_cause]].filter(Boolean).join(" · "),
-        badges: badge(...DONE[c.state]),
+        badges: [c.quality && c.quality.mos < 3.1 && h("span", { title: c.quality.packet_loss + "% of the sound was lost on the network" }, badge("Poor sound", "warn")), badge(...DONE[c.state])],
       }), "No calls yet.")),
       card("Phones", null, null, h("div", { cls: "scroll" },
         D.extensions.length === 0 && h("div", { cls: "empty" }, "None yet."),
@@ -352,7 +371,7 @@ function editExtension(e) {
   form(e ? "Extension " + e.number : "Add an extension", null, [
     field("Number", number), field("Name", label, "Shown on other phones when it calls."),
     field("Calls to this number ring", dest, "Usually its own phone. A number can also stand for a group, queue or menu."),
-    field("May call", may, "Emergency numbers always work."), e && quiet, e && hidden,
+    field("May call", may, "Emergency numbers always work. PINs are given out below, under “People with a PIN”."), e && quiet, e && hidden,
     e && field("Keys that show who is busy", keys, "They light up while that extension is on a call, and call it when pressed. Yealink phones set them up when they restart; on others, add a “BLF” key for the number on the phone."),
   ], async () => {
     const body = { number: number.value, label: label.value, destination_ref: dest.ref() || "sip:" + number.value };
@@ -363,8 +382,8 @@ function editExtension(e) {
 }
 
 // Who may call where is kept as policies; the choice for one extension is the one about just it.
-const MAY_CALL = [["", "Whatever this system allows"], ["ABROAD", "Anywhere, also abroad"], ["NATIONAL", "Anywhere but abroad"], ["INSIDE", "Only inside"]];
-const LIMITS = { ABROAD: ["ALLOW", ["INTERNATIONAL"]], NATIONAL: ["DENY", ["INTERNATIONAL"]], INSIDE: ["DENY", ["NATIONAL", "INTERNATIONAL"]] };
+const MAY_CALL = [["", "Whatever this system allows"], ["ABROAD", "Anywhere, also abroad"], ["NATIONAL", "Anywhere but abroad"], ["PIN", "Outside only after entering a PIN"], ["INSIDE", "Only inside"]];
+const LIMITS = { ABROAD: ["ALLOW", ["INTERNATIONAL"]], NATIONAL: ["DENY", ["INTERNATIONAL"]], PIN: ["REQUIRE_IDENTITY", ["NATIONAL", "INTERNATIONAL"]], INSIDE: ["DENY", ["NATIONAL", "INTERNATIONAL"]] };
 const limitName = (p) => { const c = p.conditions || {}; return Object.keys(c).join() === "destinations" ? (Object.entries(LIMITS).find(([, [eff, d]]) => p.effect === eff && d.join() === c.destinations.join()) || [])[0] : undefined; };
 const limitOf = (n) => D.policies.find((p) => p.subject === "extension:" + n && limitName(p));
 async function saveLimit(now, number, want) {
@@ -403,9 +422,24 @@ async function showLogin(e) {
     [h("div", { cls: "kv" }, [["Server", c.server], ["Username", c.username], ["Password", c.password]].flatMap(([k, v]) => [h("span", null, k), h("code", null, v)]))]);
 }
 
+/** People with a PIN, who can say who they are on any phone. */
+function editPerson(u) {
+  const name = text(u && u.display_name, { required: true }), pin = text("", { inputmode: "numeric", autocomplete: "off", pattern: "[0-9]{4,12}", title: "4 to 12 digits", required: !u, placeholder: u ? "Leave empty to keep the present one" : "" });
+  form(u ? u.display_name : "Add a person", null, [field("Name", name), field("PIN", pin, "4 to 12 digits, different for everybody. It cannot be looked up later, only changed.")], async () => {
+    if (u && name.value !== u.display_name) await api("PATCH", "/users/" + u.id, { display_name: name.value });
+    if (u) return pin.value ? api("PUT", `/users/${u.id}/pin`, { pin: pin.value }) : null;
+    const made = await api("POST", "/users", { display_name: name.value });
+    try {
+      await api("POST", `/users/${made.id}/activate`, {});
+      await api("PUT", `/users/${made.id}/pin`, { pin: pin.value });
+    } catch (e) { await api("DELETE", "/users/" + made.id); throw e; }
+  });
+}
+
 let filter = "";
 async function peopleTab() {
-  await need(...PLACES, "routes", "forwardings", "registrations", "policies");
+  await need(...PLACES, "routes", "forwardings", "registrations", "policies", "users");
+  const people = D.users.filter((u) => u.state !== "DEACTIVATED").sort(byName);
   const online = new Set(D.registrations.map((r) => user(r.aor)));
   const rows = h("div");
   const draw = () => rows.replaceChildren(list(
@@ -414,7 +448,7 @@ async function peopleTab() {
       const fwds = forwardsOf(e).filter((f) => f.enabled && (f.targets || []).length), limit = limitOf(e.number), dest = routeOf(e), own = user(dest) === e.number;
       return row({
         num: e.number, title: e.label || "Extension " + e.number,
-        sub: [!own && "Goes to " + where(dest), fwds.map((f) => "Forwarded " + FORWARD.find(([m]) => m === f.mode)[1].toLowerCase() + " to " + f.targets.map(where).join(", then ")).join(" · "), limit && "May call " + MAY_CALL.find(([m]) => m === limitName(limit))[1].toLowerCase()].filter(Boolean).join(" · "),
+        sub: [!own && "Goes to " + where(dest), fwds.map((f) => "Forwarded " + FORWARD.find(([m]) => m === f.mode)[1].toLowerCase() + " to " + f.targets.map(where).join(", then ")).join(" · "), limit && "May call " + MAY_CALL.find(([m]) => m === limitName(limit))[1].replace(/^./, (c) => c.toLowerCase())].filter(Boolean).join(" · "),
         badges: e.do_not_disturb ? badge("Do not disturb", "purple") : own && (online.has(e.number) ? badge("Ready", "ok") : badge("Offline", "grey")),
         acts: [
           opens("Edit", () => editExtension(e)), opens("Forward", () => editForwarding(e)),
@@ -433,6 +467,11 @@ async function peopleTab() {
     h("input", { cls: "search", type: "search", placeholder: "Find…", "aria-label": "Find an extension", value: filter, oninput: (ev) => { filter = ev.target.value.toLowerCase(); draw(); } }),
     D.extensions.length > 0 && opens("Check out a room", checkOut), h("a", { cls: "button", href: "/onboarding" }, "Find phones"), opens("Add extension", () => editExtension(), "primary"),
   ], rows),
+  card("People with a PIN", "For phones that ask for one before an outside call: set that with “May call” on the extension. The downloaded list of calls then says who made each.", opens("Add person", () => editPerson()),
+    list(people, (u) => row({ title: u.display_name, sub: u.email, badges: u.state === "ACTIVE" ? null : badge("Not active", "grey"), acts: [
+      opens("Edit", () => editPerson(u)),
+      removes(u.display_name + " and their PIN", async () => { await api("DELETE", `/users/${u.id}/pin`); await api("DELETE", "/users/" + u.id); }),
+    ] }), "Nobody has a PIN yet.")),
   card("Phone codes", "What people can dial on their own phone.", null, h("div", { cls: "kv" }, CODES.flatMap(([c, t]) => [h("code", null, c), h("span", null, t)])))];
 }
 const CODES = [
@@ -806,16 +845,79 @@ async function messagesTab() {
 
 // ---- System ----------------------------------------------------------------------------------
 
+/** What an automation can wait for: [words, event, conditions]. */
+const WHENS = {
+  phone: ["A phone goes off line", "RegistrationLost"],
+  line: ["An outside line stops working", "GatewayOffline"],
+  lineBack: ["An outside line works again", "GatewayRecovered"],
+  emergency: ["Somebody calls an emergency number", "CallStarted", { emergency: true }],
+  missed: ["A call is not answered", "CallNoAnswer"],
+  voicemail: ["Somebody leaves a voicemail", "VoicemailReceived"],
+  sound: ["A call had poor sound", "MediaQualityReported", { mos: { below: 3.1 } }],
+  pin: ["Somebody enters a wrong PIN", "AuthenticationFailed"],
+};
+const whenOf = (a) => Object.keys(WHENS).find((k) => {
+  const { extension, ...rest } = a.trigger.where || {};
+  return WHENS[k][1] === a.trigger.event && JSON.stringify(WHENS[k][2] || {}) === JSON.stringify(rest);
+});
+function editAlert(a) {
+  const now = a ? whenOf(a) : "phone", when = choice(now, Object.entries(WHENS).map(([k, [t]]) => [k, t]));
+  const which = choice(a && (a.trigger.where || {}).extension, [["", "Any phone"], ...D.extensions.map((e) => [e.number, extName(e.number)])]);
+  const how = choice(a && a.action.kind === "webhook" ? "webhook" : "email", [["email", "Send an email"], ["webhook", "Tell another program"]]);
+  const to = text(a && (a.action.to || a.action.url), { required: true }), whichField = field("Which phone", which), toField = field("To", to);
+  const draw = () => {
+    whichField.hidden = when.value !== "phone";
+    to.placeholder = how.value === "email" ? "you@example.com" : "http://…";
+    toField.querySelector("label").textContent = how.value === "email" ? "To" : "Web address to send it to";
+  };
+  when.addEventListener("change", draw); how.addEventListener("change", draw); draw();
+  form(a ? "Change alert" : "Add an alert", null, [field("When", when), whichField, field("Then", how), toField], async () => {
+    const [, event, cond] = WHENS[when.value], where = { ...cond, ...(when.value === "phone" && which.value && { extension: which.value }) };
+    const action = how.value === "email" ? { kind: "email", to: to.value.trim() } : { kind: "webhook", url: to.value.trim() };
+    const made = await api("POST", "/automations", { trigger: { event, where }, action, enabled: true });
+    if (a) await api("DELETE", "/automations/" + a.id).catch(async (e) => { await api("DELETE", "/automations/" + made.id); throw e; });
+  });
+}
+function alertRow(a) {
+  const k = whenOf(a), ext = (a.trigger.where || {}).extension;
+  const title = k === "phone" && ext ? extName(ext) + " goes off line" : k ? WHENS[k][0] : a.trigger.event;
+  const act = a.action.kind === "email" ? "Email " + a.action.to : a.action.kind === "webhook" ? "Tell " + a.action.url : "Queue work: " + a.action.job;
+  return row({ title, sub: act, badges: !a.enabled && badge("Off", "grey"), acts: [
+    k && a.action.kind !== "ai_job" && opens("Edit", () => editAlert(a)),
+    button(a.enabled ? "Turn off" : "Turn on", () => api("PATCH", "/automations/" + a.id, { enabled: !a.enabled }).then(() => (a.enabled ? "Turned off" : "Turned on"))),
+    removes("this alert", () => api("DELETE", "/automations/" + a.id)),
+  ] });
+}
+
+const THINGS = { extensions: "extension", "ring-groups": "group", queues: "queue", ivrs: "menu", "call-flows": "opening hours", conferences: "conference", forwardings: "forwarding", carriers: "outside line", gateways: "outside line's server", trunks: "outside line's settings", dids: "phone number", policies: "calling rule", users: "person", devices: "phone", automations: "alert", objects: "file", webhooks: "webhook", calls: "call", routes: "route" };
+const DID = { create: "added", change: "changed", delete: "deleted", hangup: "ended", "check-out": "checked out", activate: "made active", deactivate: "deleted", pin: "given a new PIN or none" };
+function deedRow(d) {
+  const about = d.target_name || (D.users.find((u) => "users/" + u.id === d.target_ref) || {}).display_name, cut = d.action.lastIndexOf("."), thing = d.action.slice(0, cut), verb = d.action.slice(cut + 1);
+  const title = d.action === "admin.login" ? "Signed in" : d.action === "admin.login-refused" ? "Wrong administrator password"
+    : d.action === "billing.exports.create" ? "Downloaded the list of calls"
+    : ((THINGS[thing] || thing) + " " + (about ? "“" + (thing === "calls" ? user(about) : about) + "” " : "") + (DID[verb] || verb.replace(/-/g, " "))).replace(/^./, (c) => c.toUpperCase());
+  const [who, ip] = d.actor_ref.split("@"), person = (D.users.find((u) => "user:" + u.id === who) || {}).display_name;
+  return row({ title, sub: time(d.at) + " · " + (person || { admin: "Administrator", service: "Another program" }[who] || who) + (ip ? " · from " + ip : ""), badges: verb === "login-refused" && badge("Refused", "err") });
+}
+
 async function systemTab() {
-  const [info, events] = await Promise.all([api("GET", "/info"), api("GET", "/_introspect/events")]);
+  const [info, events, log] = await Promise.all([api("GET", "/info"), api("GET", "/_introspect/events"), api("GET", "/audit?limit=100&cursor=newest"), need("extensions", "users", "automations")]);
   const up = (Date.now() - new Date(info.started_at)) / 60000;
   const cell = (k, v) => h("div", { cls: "infocell" }, h("div", { cls: "k" }, k), h("div", { cls: "v" }, v || "–"));
   return [
     card("This system", null, [h("a", { cls: "button", href: "/onboarding" }, "Setup wizard"), h("a", { cls: "button", href: "/metrics" }, "Metrics")],
       h("div", { cls: "infobar" }, cell("Version", info.version), cell("Running for", up > 2880 ? Math.floor(up / 1440) + " days" : up > 120 ? Math.floor(up / 60) + " hours" : Math.floor(up) + " minutes"), cell("Machine", info.arch + " / " + info.os), cell("Layout", info.topology), cell("Spec", info.spec_version))),
-    card("What just happened", "The latest events, newest first. For troubleshooting.", null, list([...events].reverse(), (e) => row({ title: e.type, sub: time(e.time) + " · " + (e.subject || "") }), "Nothing yet.")),
+    card("Tell me when…", "Get an email, or tell another program, when something happens.", opens("Add an alert", () => editAlert(), "primary"), list(D.automations, alertRow, "No alerts yet. A good first one is an outside line that stops working.")),
+    card("Who changed what", "Every change and sign-in. Entries cannot be edited, and it shows if somebody has tampered with them.", button("Check it is complete", async () => {
+      const c = await api("GET", "/audit/check");
+      if (!c.intact) throw new Error("This record has been tampered with: " + (c.broken_at ? "an entry was changed or removed." : "the latest entries are missing."));
+      return "Complete: all " + c.entries + " entries are as they were written";
+    }), list(log.items, deedRow, "Nothing yet.")),
+    card("For troubleshooting", null, null, h("details", { style: "padding:0 16px", open: opened, ontoggle: (ev) => (opened = ev.target.open) }, h("summary", null, "The latest events"),
+      list([...events].reverse(), (e) => row({ title: e.type, sub: time(e.time) + " · " + (e.subject || "") }), "Nothing yet."))),
   ];
 }
+let opened = false;
 
 // ---- the page --------------------------------------------------------------------------------
 

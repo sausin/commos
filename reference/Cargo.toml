@@ -21,7 +21,7 @@ description = "CommOS reference implementation — the single self-contained bin
 # (CMOS-14-DEP-004/060: arm64 + amd64 parity), Raspberry Pi 4 (arm64) first.
 [workspace.dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net", "time"] }
-axum = { version = "0.7", default-features = false, features = ["http1", "json", "query", "tokio"] }
+axum = { version = "0.7", default-features = false, features = ["http1", "json", "query", "tokio", "ws", "matched-path"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["trace"] }
 serde = { version = "1", features = ["derive"] }

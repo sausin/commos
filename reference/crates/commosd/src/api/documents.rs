@@ -13,20 +13,28 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use commos_core::common::{EntityBase, Uuid};
-use commos_core::entities::document::{Conference, Document, Policy};
+use commos_core::entities::document::{
+    Automation, Conference, Document, Organisation, Plugin, Policy, SecretReference,
+};
+use commos_core::event::{Correlation, Envelope, EventPayload};
+use commos_core::events::platform::{
+    OrganisationUpdated, PluginDisabled, PluginInstalled, PolicyUpdated, SecretReferenceUpdated,
+};
 
 use super::admin::AdminContext;
 use super::auth::TenantContext;
 use super::calls::ListParams;
 use super::problem::Problem;
+use crate::control::{automations, rules};
 use crate::state::AppState;
 use crate::store::{Doc, StoreError, Tx};
 
 /// The routes of one type of document.
 pub fn routes<T: Document>() -> Router<AppState> {
+    let path = format!("/{}", T::TABLE.replace('_', "-"));
     Router::new()
-        .route(&format!("/{}", T::TABLE), get(list::<T>).post(create::<T>))
-        .route(&format!("/{}/:id", T::TABLE), get(read::<T>).patch(change::<T>).delete(remove::<T>))
+        .route(&path, get(list::<T>).post(create::<T>))
+        .route(&format!("{path}/:id"), get(read::<T>).patch(change::<T>).delete(remove::<T>))
 }
 
 pub(super) fn failed(e: StoreError) -> Problem {
@@ -39,7 +47,7 @@ pub(super) fn failed(e: StoreError) -> Problem {
     }
 }
 
-fn id_of(s: &str) -> Result<Uuid, Problem> {
+pub(super) fn id_of(s: &str) -> Result<Uuid, Problem> {
     Uuid::parse(s).map_err(|_| Problem::bad_request("id is not a valid UUIDv7"))
 }
 
@@ -47,7 +55,7 @@ fn id_of(s: &str) -> Result<Uuid, Problem> {
 const OURS: [&str; 5] = ["id", "tenant_id", "version", "created_at", "updated_at"];
 
 /// Check `fields` against the type, with `base` in place of whatever they say it is.
-fn build<T: Document>(base: &EntityBase, mut fields: Map<String, Value>) -> Result<T, Problem> {
+fn build<T: Document>(st: &AppState, base: &EntityBase, mut fields: Map<String, Value>) -> Result<T, Problem> {
     let Ok(Value::Object(own)) = serde_json::to_value(base) else {
         return Err(Problem::internal("cannot write an entity"));
     };
@@ -61,13 +69,56 @@ fn build<T: Document>(base: &EntityBase, mut fields: Map<String, Value>) -> Resu
         }
     }
     let made: T = serde_json::from_value(fields.clone()).map_err(|e| Problem::bad_request(e.to_string()))?;
-    if T::TABLE == Policy::TABLE {
-        let policy = serde_json::from_value(fields).map_err(|e| Problem::bad_request(e.to_string()))?;
-        if let Some(p) = crate::control::rules::problem(&policy) {
-            return Err(Problem::bad_request(p));
-        }
+    match problem::<T>(st, fields) {
+        Some(p) => Err(Problem::bad_request(p)),
+        None => Ok(made),
     }
-    Ok(made)
+}
+
+/// What is wrong with a document that is of the right shape, if anything is.
+fn problem<T: Document>(st: &AppState, fields: Value) -> Option<String> {
+    let blank = |f: &str| fields.get(f).is_some_and(|v| v.as_str().is_some_and(|s| s.trim().is_empty()));
+    if let Some(f) = ["name", "key", "slug"].into_iter().find(|f| T::TABLE != Conference::TABLE && blank(f)) {
+        return Some(format!("{f} must not be empty"));
+    }
+    if fields.get("parent_id").is_some_and(|p| !p.is_null() && *p == fields["id"]) {
+        return Some("it cannot be a part of itself".into());
+    }
+    let shape = |e: serde_json::Error| e.to_string();
+    match T::TABLE {
+        t if t == Policy::TABLE => serde_json::from_value(fields).map_or_else(|e| Some(shape(e)), |p| rules::problem(&p)),
+        t if t == Automation::TABLE => serde_json::from_value(fields)
+            .map_or_else(|e| Some(shape(e)), |a| automations::problem(&a, st.automations.mailer.is_some())),
+        t if t == SecretReference::TABLE => {
+            let r = fields["secret_ref"].as_str().unwrap_or_default();
+            let ok = r.starts_with("env://") || r.starts_with("file://");
+            (!ok).then(|| "secret_ref says where the secret is: env://NAME or file:///path. Never the secret itself".into())
+        }
+        _ => None,
+    }
+}
+
+/// The event that says a document is new or has changed, for those that have one.
+fn event_of<T: Document>(d: &T, new: bool) -> Option<Value> {
+    fn event<E: EventPayload>(b: &EntityBase, e: E) -> Option<Value> {
+        let key = format!("{}:{}:{}", b.id, E::TYPE, b.version);
+        Some(Envelope::new(e, &Correlation::root(b.tenant_id), key).to_json())
+    }
+    let b = d.base();
+    let text = |f: &str| {
+        let fields = serde_json::to_value(d).unwrap_or_default();
+        fields[f].as_str().unwrap_or_default().to_string()
+    };
+    match T::TABLE {
+        t if t == Policy::TABLE => event(b, PolicyUpdated { policy_id: b.id }),
+        t if t == Organisation::TABLE && !new => event(b, OrganisationUpdated { organisation_id: b.id }),
+        t if t == SecretReference::TABLE => event(b, SecretReferenceUpdated { secret_ref: text("secret_ref") }),
+        t if t == Plugin::TABLE && new => {
+            event(b, PluginInstalled { plugin_id: b.id, name: text("name"), plugin_version: text("plugin_version") })
+        }
+        t if t == Plugin::TABLE && text("state") == "DISABLED" => event(b, PluginDisabled { plugin_id: b.id }),
+        _ => None,
+    }
 }
 
 #[derive(Serialize)]
@@ -76,7 +127,7 @@ struct Listing {
     next_cursor: Option<String>,
 }
 
-async fn list<T: Document>(
+pub(super) async fn list<T: Document>(
     State(st): State<AppState>,
     t: TenantContext,
     Query(p): Query<ListParams>,
@@ -89,9 +140,12 @@ async fn list<T: Document>(
 pub(super) async fn create<T: Document>(
     State(st): State<AppState>,
     admin: AdminContext,
-    Json(fields): Json<Map<String, Value>>,
+    Json(mut fields): Json<Map<String, Value>>,
 ) -> Result<impl IntoResponse, Problem> {
-    let made: T = build(&EntityBase::new(admin.tenant_id), fields)?;
+    if T::TABLE == Plugin::TABLE {
+        fields.remove("state"); // nothing is running just because somebody says so
+    }
+    let made: T = build(&st, &EntityBase::new(admin.tenant_id), fields)?;
     save(&st, &made).await?;
     Ok((StatusCode::CREATED, Json(made)))
 }
@@ -104,10 +158,11 @@ pub(super) async fn load<T: Document>(st: &AppState, tenant: Uuid, id: &str) -> 
 
 pub(super) async fn save<T: Document>(st: &AppState, d: &T) -> Result<(), Problem> {
     let doc = Doc::of(d).map_err(failed)?;
-    st.store.commit(Tx { documents: vec![doc], ..Default::default() }).await.map_err(failed)
+    let events = event_of(d, d.base().version == 0).into_iter().collect();
+    st.routing.commit(Tx { documents: vec![doc], events, ..Default::default() }).await.map_err(failed)
 }
 
-async fn read<T: Document>(
+pub(super) async fn read<T: Document>(
     State(st): State<AppState>,
     t: TenantContext,
     Path(id): Path<String>,
@@ -132,14 +187,14 @@ pub(super) async fn change<T: Document>(
     now.base_mut().touch();
     let base = now.base().clone();
     let mut fields = serde_json::to_value(&now).map_err(|e| Problem::internal(e.to_string()))?;
-    merge(&mut fields, Value::Object(changes.into_iter().filter(|(k, _)| !OURS.contains(&k.as_str())).collect()));
+    merge(&mut fields, Value::Object(changes.into_iter().filter(|(k, _)| !OURS.contains(&k.as_str()) && !(T::TABLE == Plugin::TABLE && k == "state")).collect()));
     let Value::Object(fields) = fields else { return Err(Problem::internal("cannot change an entity")) };
-    let changed: T = build(&base, fields)?;
+    let changed: T = build(&st, &base, fields)?;
     save(&st, &changed).await?;
     Ok(Json(changed))
 }
 
-async fn remove<T: Document>(
+pub(super) async fn remove<T: Document>(
     State(st): State<AppState>,
     admin: AdminContext,
     Path(id): Path<String>,
@@ -151,7 +206,7 @@ async fn remove<T: Document>(
 }
 
 /// JSON Merge Patch (RFC 7386 §2).
-fn merge(into: &mut Value, patch: Value) {
+pub(super) fn merge(into: &mut Value, patch: Value) {
     let Value::Object(patch) = patch else {
         *into = patch;
         return;

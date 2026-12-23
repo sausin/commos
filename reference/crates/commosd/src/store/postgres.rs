@@ -458,104 +458,20 @@ impl Store for PgStore {
             }
         }
 
-        // Messaging entities are created at version 0 → a plain insert. A colliding id
-        // means someone else already created it (mirrors the Call v0 path).
         for ch in &tx.channels {
-            let data = serde_json::to_value(ch).map_err(be)?;
-            let res = sqlx::query(
-                "INSERT INTO channels (id, tenant_id, version, created_at, updated_at, data) \
-                 VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO NOTHING",
-            )
-            .bind(ch.base.id.as_uuid())
-            .bind(ch.base.tenant_id.as_uuid())
-            .bind(ch.base.version as i64)
-            .bind(ch.base.created_at.into_offset())
-            .bind(ch.base.updated_at.into_offset())
-            .bind(&data)
-            .execute(&mut *dbtx)
-            .await
-            .map_err(be)?;
-            if res.rows_affected() == 0 {
-                return Err(StoreError::VersionConflict {
-                    entity: "Channel",
-                    id: ch.base.id.to_string(),
-                    expected: 0,
-                });
-            }
+            upsert(&mut dbtx, "channels", "Channel", &ch.base, &serde_json::to_value(ch).map_err(be)?).await?;
         }
 
         for th in &tx.threads {
-            let data = serde_json::to_value(th).map_err(be)?;
-            let res = sqlx::query(
-                "INSERT INTO threads (id, tenant_id, version, created_at, updated_at, data) \
-                 VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO NOTHING",
-            )
-            .bind(th.base.id.as_uuid())
-            .bind(th.base.tenant_id.as_uuid())
-            .bind(th.base.version as i64)
-            .bind(th.base.created_at.into_offset())
-            .bind(th.base.updated_at.into_offset())
-            .bind(&data)
-            .execute(&mut *dbtx)
-            .await
-            .map_err(be)?;
-            if res.rows_affected() == 0 {
-                return Err(StoreError::VersionConflict {
-                    entity: "Thread",
-                    id: th.base.id.to_string(),
-                    expected: 0,
-                });
-            }
+            upsert(&mut dbtx, "threads", "Thread", &th.base, &serde_json::to_value(th).map_err(be)?).await?;
         }
 
         for m in &tx.messages {
-            let data = serde_json::to_value(m).map_err(be)?;
-            let res = sqlx::query(
-                "INSERT INTO messages (id, tenant_id, version, created_at, updated_at, data) \
-                 VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO NOTHING",
-            )
-            .bind(m.base.id.as_uuid())
-            .bind(m.base.tenant_id.as_uuid())
-            .bind(m.base.version as i64)
-            .bind(m.base.created_at.into_offset())
-            .bind(m.base.updated_at.into_offset())
-            .bind(&data)
-            .execute(&mut *dbtx)
-            .await
-            .map_err(be)?;
-            if res.rows_affected() == 0 {
-                return Err(StoreError::VersionConflict {
-                    entity: "Message",
-                    id: m.base.id.to_string(),
-                    expected: 0,
-                });
-            }
+            upsert(&mut dbtx, "messages", "Message", &m.base, &serde_json::to_value(m).map_err(be)?).await?;
         }
 
-        // Real-time entities are created at version 0 → a plain insert. A colliding id
-        // means someone else already created it (mirrors the Call v0 path).
         for vr in &tx.video_rooms {
-            let data = serde_json::to_value(vr).map_err(be)?;
-            let res = sqlx::query(
-                "INSERT INTO video_rooms (id, tenant_id, version, created_at, updated_at, data) \
-                 VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO NOTHING",
-            )
-            .bind(vr.base.id.as_uuid())
-            .bind(vr.base.tenant_id.as_uuid())
-            .bind(vr.base.version as i64)
-            .bind(vr.base.created_at.into_offset())
-            .bind(vr.base.updated_at.into_offset())
-            .bind(&data)
-            .execute(&mut *dbtx)
-            .await
-            .map_err(be)?;
-            if res.rows_affected() == 0 {
-                return Err(StoreError::VersionConflict {
-                    entity: "VideoRoom",
-                    id: vr.base.id.to_string(),
-                    expected: 0,
-                });
-            }
+            upsert(&mut dbtx, "video_rooms", "VideoRoom", &vr.base, &serde_json::to_value(vr).map_err(be)?).await?;
         }
 
         // PresenceState is inserted at version 0 for the MVP (a fuller upsert-by-subject is

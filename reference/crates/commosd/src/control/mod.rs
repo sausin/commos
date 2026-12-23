@@ -32,3 +32,12 @@ pub mod webhooks;
 pub mod flow; // call flows as they run: opening hours, announcements, branches
 pub mod rules; // who may call whom, as written by an administrator
 pub mod parking; // parked calls
+pub mod audit; // who changed what
+pub mod automations; // whenever this happens, do that
+pub mod cache; // what an administrator has set up, in memory
+pub mod identities; // PINs, and who is who
+pub mod lockout; // making a guesser wait
+pub mod phones; // phones coming and going
+pub mod ai_jobs; // work for programs outside CommOS
+pub mod exports; // call records as a spreadsheet
+pub mod housekeeping; // what is looked at now and then

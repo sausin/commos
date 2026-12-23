@@ -1,0 +1,309 @@
+//! The `/v1` API as a client sees it, on an in-memory store.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::body::{to_bytes, Body};
+use axum::extract::ConnectInfo;
+use axum::http::{Method, Request, StatusCode};
+use axum::Router;
+use base64::Engine;
+use commos_core::common::{Timestamp, Uuid};
+use hmac::{Hmac, Mac};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+use super::admin::{AdminAuth, ADMIN_DEV_TENANT};
+use super::auth::AuthConfig;
+use crate::control::*;
+use crate::state::AppState;
+use crate::store::{MemStore, Store};
+
+const KEY: &[u8] = b"a key for signing tokens in tests";
+
+fn state() -> AppState {
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    let signal = crate::relay::RelaySignal::new();
+    let (facts, _) = tokio::sync::mpsc::unbounded_channel();
+    let media = Arc::new(crate::media::LoopbackMedia::new(facts));
+    let limits = policy::PolicyLimits { allow_international: false, max_concurrent_calls: None };
+    let routing = routing::Routing::new(store.clone(), media, signal.clone(), limits, "1");
+    let dir = std::env::temp_dir().join(format!("commos-api-{}", Uuid::now_v7()));
+    let blob: Arc<dyn crate::objectstore::ObjectStore> = Arc::new(crate::objectstore::LocalObjectStore::new(dir));
+    let objects = objects::ObjectService::new(blob.clone(), store.clone(), signal.clone());
+    let registrations = registrations::RegistrationRegistry::new();
+    let recent = crate::introspect::RecentEvents::new();
+    let tenant = Uuid::parse(ADMIN_DEV_TENANT).unwrap();
+    let (s, g) = (|| store.clone(), || signal.clone());
+    AppState {
+        messaging: messaging::MessagingService::new(s(), g()),
+        realtime: realtime::RealtimeService::new(s(), g()),
+        queues: queue::QueueService::new(s(), g()),
+        ringing: ringing::RingingService::new(s(), g()),
+        call_flows: callflow::CallFlowService::new(s(), g()),
+        ivrs: ivr::IvrService::new(s(), g()),
+        trunking: trunking::TrunkingService::new(s(), g()),
+        provisioning: provisioning::Provisioning::new(s(), g()),
+        webhooks: webhooks::WebhookService::new(s(), g()),
+        recordings: recordings::RecordingService::new(objects.clone(), blob, s(), g()),
+        voicemails: voicemail::VoicemailService::new(objects.clone(), s(), g()),
+        objects,
+        metrics: crate::metrics::Metrics::new(),
+        agents: agents::AgentRegistry::new(s(), g()),
+        auth: AuthConfig { jwt_secret: Some(KEY.to_vec()), dev_tokens: true },
+        admin: AdminAuth::new(Some("secret".into())),
+        media_ip: "127.0.0.1".parse().unwrap(),
+        sip_port: 5060,
+        dial_table: Arc::new(dialtable::DialTable::new(s(), tenant)),
+        ntp_server: None,
+        timezone: None,
+        phone_admin_password: None,
+        provision_dir: String::new(),
+        storage_location: String::new(),
+        identities: identities::Identities::new(s(), routing.clone(), b"pins"),
+        audit: audit::Audit::new(s(), routing.clone()),
+        automations: automations::Automations::new(s(), routing.clone(), None),
+        phones: phones::Phones::new(s(), routing.clone(), registrations.clone()),
+        secret_refs: Arc::new([("admin password".into(), "env://NOT_THERE".into())]),
+        registrations,
+        routing,
+        bus: crate::bus::EventBus::new(recent.clone()),
+        recent,
+        ready: Default::default(),
+        started_at: Timestamp::now(),
+        store,
+    }
+}
+
+struct Client {
+    app: Router,
+    token: String,
+}
+
+impl Client {
+    /// Somebody logged in as the administrator.
+    async fn admin(st: &AppState) -> Client {
+        let c = Client { app: super::router(st.clone()), token: String::new() };
+        let (status, said) = c.send(Method::POST, "/admin/login", Some(json!({"password": "secret"}))).await;
+        assert_eq!(status, StatusCode::OK);
+        let token = format!("admin:{}", said["token"].as_str().unwrap().trim_start_matches("admin:"));
+        Client { token, ..c }
+    }
+
+    /// The holder of a signed token that names `user`, or nobody.
+    fn token(st: &AppState, user: Option<&str>) -> Client {
+        let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+        let exp = Timestamp::now().into_offset().unix_timestamp() + 600;
+        let claims = json!({"sub": user, "tenant_id": ADMIN_DEV_TENANT, "exp": exp});
+        let signed = format!("{}.{}", b64(br#"{"alg":"HS256","typ":"JWT"}"#), b64(claims.to_string().as_bytes()));
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(KEY).unwrap();
+        mac.update(signed.as_bytes());
+        let token = format!("{signed}.{}", b64(&mac.finalize().into_bytes()));
+        Client { app: super::router(st.clone()), token }
+    }
+
+    async fn raw(&self, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Vec<u8>) {
+        let mut req = Request::builder().method(method).uri(path).header("authorization", format!("Bearer {}", self.token));
+        if body.is_some() {
+            req = req.header("content-type", "application/json");
+        }
+        let mut req = req.body(body.map_or_else(Body::empty, |b| Body::from(b.to_string()))).unwrap();
+        req.extensions_mut().insert(ConnectInfo::<SocketAddr>("127.0.0.1:9".parse().unwrap()));
+        let resp = self.app.clone().oneshot(req).await.unwrap();
+        (resp.status(), to_bytes(resp.into_body(), 1 << 24).await.unwrap().to_vec())
+    }
+
+    async fn send(&self, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let (status, body) = self.raw(method, path, body).await;
+        (status, serde_json::from_slice(&body).unwrap_or_default())
+    }
+
+    async fn get(&self, path: &str) -> Value {
+        let (status, said) = self.send(Method::GET, path, None).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {said}");
+        said
+    }
+
+    async fn post(&self, path: &str, body: Value) -> Value {
+        let (status, said) = self.send(Method::POST, path, Some(body)).await;
+        assert!(status.is_success(), "{path}: {status} {said}");
+        said
+    }
+
+    async fn status(&self, method: Method, path: &str, body: Option<Value>) -> u16 {
+        self.send(method, path, body).await.0.as_u16()
+    }
+}
+
+fn id(v: &Value) -> &str {
+    v["id"].as_str().unwrap()
+}
+
+#[tokio::test]
+async fn a_user_can_do_what_they_have_been_given() {
+    let st = state();
+    let admin = Client::admin(&st).await;
+    let user = admin.post("/v1/users", json!({"display_name": "Ada"})).await;
+    let user = id(&user);
+    let ada = Client::token(&st, Some(user));
+    let new = || Some(json!({"key": "x.y"}));
+    // Not active yet.
+    assert_eq!(ada.status(Method::POST, "/v1/capabilities", new()).await, 403);
+    admin.post(&format!("/v1/users/{user}:activate"), json!({})).await;
+    assert_eq!(ada.status(Method::POST, "/v1/capabilities", new()).await, 403);
+    assert_eq!(ada.status(Method::GET, "/v1/audit", None).await, 403);
+    assert_eq!(ada.status(Method::GET, "/v1/extensions", None).await, 200);
+    // Nor can they help themselves to it.
+    let grant = format!("/v1/users/{user}:grant");
+    assert_eq!(ada.status(Method::POST, &grant, Some(json!({"capability": "iam.manage"}))).await, 403);
+
+    admin.post(&grant, json!({"capability": "iam.manage"})).await;
+    assert_eq!(ada.status(Method::POST, "/v1/capabilities", new()).await, 201);
+    assert_eq!(ada.status(Method::POST, "/v1/departments", Some(json!({"name": "X"}))).await, 403);
+    admin.post(&format!("/v1/users/{user}:revoke"), json!({"capability": "iam.manage"})).await;
+    assert_eq!(ada.status(Method::POST, "/v1/capabilities", new()).await, 403);
+
+    // A token without a user is a tenant's, which was never an administrator's here.
+    let service = Client::token(&st, None);
+    assert_eq!(service.status(Method::POST, "/v1/capabilities", new()).await, 401);
+    assert_eq!(service.status(Method::GET, "/v1/extensions", None).await, 200);
+}
+
+#[tokio::test]
+async fn changes_are_on_record_and_the_record_cannot_be_altered_unnoticed() {
+    let st = state();
+    let admin = Client::admin(&st).await;
+    let d = admin.post("/v1/departments", json!({"name": "Sales"})).await;
+    let path = format!("/v1/departments/{}", id(&d));
+    assert_eq!(admin.status(Method::PATCH, &path, Some(json!({"name": "Marketing"}))).await, 200);
+    assert_eq!(admin.status(Method::PATCH, &path, Some(json!({"name": " "}))).await, 400);
+    assert_eq!(admin.status(Method::DELETE, &path, None).await, 204);
+    let log = admin.get("/v1/audit").await;
+    let actions: Vec<&str> = log["items"].as_array().unwrap().iter().map(|e| e["action"].as_str().unwrap()).collect();
+    assert_eq!(actions, ["admin.login", "departments.create", "departments.change", "departments.delete"]);
+    let change = &log["items"][2];
+    assert_eq!(change["target_ref"], format!("departments/{}", id(&d)));
+    assert_eq!((&change["target_name"], &change["after_ref"]), (&json!("Marketing"), &json!("version 1")));
+    assert_eq!(change["actor_ref"], "admin@127.0.0.1");
+    assert_eq!(admin.get("/v1/audit/check").await, json!({"entries": 4, "intact": true, "broken_at": null}));
+
+    // Somebody gets at the database, and has themselves left out of it.
+    let tenant = Uuid::parse(ADMIN_DEV_TENANT).unwrap();
+    st.store.delete_document("audit", tenant, Uuid::parse(id(change)).unwrap()).await.unwrap();
+    let check = admin.get("/v1/audit/check").await;
+    assert_eq!((&check["intact"], &check["broken_at"]), (&json!(false), &log["items"][3]["id"]));
+}
+
+#[tokio::test]
+async fn pins() {
+    let st = state();
+    let admin = Client::admin(&st).await;
+    let mut users = Vec::new();
+    for name in ["Ada", "Ben"] {
+        let u = id(&admin.post("/v1/users", json!({"display_name": name})).await).to_string();
+        admin.post(&format!("/v1/users/{u}/activate"), json!({})).await;
+        users.push(u);
+    }
+    let set = |i: usize, pin: &str| (format!("/v1/users/{}/pin", users[i]), Some(json!({"pin": pin})));
+    let mut codes = Vec::new();
+    for (i, pin) in [(0, "12"), (0, "1234"), (1, "1234"), (1, "5678"), (0, "4321"), (1, "1234")] {
+        let (path, body) = set(i, pin);
+        codes.push(admin.status(Method::PUT, &path, body).await);
+    }
+    assert_eq!(codes, [400, 204, 409, 204, 204, 204], "a PIN is one person's, and free again once given up");
+    let prove = |pin: &str| Some(json!({"method": "PIN", "credential": pin}));
+    let (status, who) = admin.send(Method::POST, "/v1/identities:authenticate", prove("1234")).await;
+    assert_eq!((status.as_u16(), who["user_id"].as_str().unwrap()), (201, users[1].as_str()));
+    // Not when they are gone, and not by trying them all.
+    admin.post(&format!("/v1/users/{}:suspend", users[1]), json!({})).await;
+    for _ in 0..5 {
+        assert_eq!(admin.status(Method::POST, "/v1/identities:authenticate", prove("1234")).await, 401);
+    }
+    assert_eq!(admin.status(Method::POST, "/v1/identities:authenticate", prove("4321")).await, 429);
+}
+
+#[tokio::test]
+async fn work_for_others_goes_one_way() {
+    let st = state();
+    let c = Client::admin(&st).await;
+    let job = c.post("/v1/ai/jobs", json!({"kind": "TRANSCRIBE"})).await;
+    let path = format!("/v1/ai/jobs/{}", id(&job));
+    let to = |s: &str| Some(json!({"status": s}));
+    assert_eq!(c.status(Method::PATCH, &path, to("RUNNING")).await, 200);
+    assert_eq!(c.status(Method::PATCH, &path, to("QUEUED")).await, 409);
+    assert_eq!(c.status(Method::PATCH, &path, to("COMPLETED")).await, 200);
+    assert_eq!(c.status(Method::POST, &format!("{path}:cancel"), Some(json!({}))).await, 409);
+}
+
+#[tokio::test]
+async fn messages_and_what_they_are_in() {
+    let st = state();
+    let c = Client::admin(&st).await;
+    let channel = c.post("/v1/channels", json!({"kind": "INTERNAL", "name": "a"})).await;
+    let m = c.post("/v1/messages", json!({"channel_id": id(&channel), "sender_ref": "u", "body": "hello"})).await;
+    let path = format!("/v1/messages/{}", id(&m));
+    let (status, read) = c.send(Method::PATCH, &path, Some(json!({"state": "READ"}))).await;
+    assert_eq!((status.as_u16(), &read["state"]), (200, &json!("READ")), "{read}");
+    assert_eq!(c.status(Method::PATCH, &path, Some(json!({"state": "SENT"}))).await, 409);
+    assert_eq!(c.status(Method::PATCH, &path, Some(json!({"channel_id": id(&m)}))).await, 400);
+    assert_eq!(c.status(Method::DELETE, &path, None).await, 204);
+    assert!(c.get(&path).await.get("body").is_none());
+    let path = format!("/v1/channels/{}", id(&channel));
+    assert_eq!(c.status(Method::DELETE, &path, None).await, 204);
+    assert_eq!(c.get(&path).await["state"], "ARCHIVED");
+}
+
+#[tokio::test]
+async fn exports_secrets_and_the_organisation() {
+    let st = state();
+    let c = Client::admin(&st).await;
+    let org = c.get("/v1/organisations").await;
+    assert_eq!(id(&org["items"][0]), ADMIN_DEV_TENANT);
+    let path = format!("/v1/organisations/{ADMIN_DEV_TENANT}");
+    let (status, org) = c.send(Method::PATCH, &path, Some(json!({"name": "Hotel"}))).await;
+    assert_eq!((status.as_u16(), &org["name"]), (200, &json!("Hotel")));
+
+    let tenant = Uuid::parse(ADMIN_DEV_TENANT).unwrap();
+    let out = commos_core::entities::call::Direction::Outbound;
+    st.routing.create_call(tenant, out, "sip:200@x", "sip:=1+1@x", false).await.unwrap();
+    let ready = c.post("/v1/billing/exports", json!({})).await;
+    let path = format!("/v1/objects/{}/content", ready["object_id"].as_str().unwrap());
+    let csv = String::from_utf8(c.raw(Method::GET, &path, None).await.1).unwrap();
+    assert_eq!(csv.lines().count(), 2, "{csv}");
+    assert!(csv.contains(",OUTBOUND,200,'=1+1,"), "{csv}");
+    let later = c.post("/v1/billing/exports", json!({"from": "2999-01-01T00:00:00Z"})).await;
+    let path = format!("/v1/objects/{}/content", later["object_id"].as_str().unwrap());
+    assert_eq!(c.raw(Method::GET, &path, None).await.1.iter().filter(|b| **b == b'\n').count(), 1);
+
+    assert_eq!(c.status(Method::POST, "/v1/secrets", Some(json!({"name": "x", "secret_ref": "hunter2"}))).await, 400);
+    c.post("/v1/secrets", json!({"name": "x", "secret_ref": "env://NOT_THERE"})).await;
+    let secrets = c.get("/v1/secrets").await;
+    assert_eq!(secrets["items"].as_array().unwrap().len(), 2);
+    assert_eq!(secrets["items"][1]["available"], false);
+}
+
+#[tokio::test]
+async fn an_automation_that_could_not_work_is_refused() {
+    let st = state();
+    let c = Client::admin(&st).await;
+    let email = json!({"trigger": {"event": "RegistrationLost"}, "action": {"kind": "email", "to": "a@b.c"}});
+    assert_eq!(c.status(Method::POST, "/v1/automations", Some(email)).await, 400, "there is no mail server");
+    let job = json!({"trigger": {"event": "RecordingStored"}, "action": {"kind": "ai_job", "job": "TRANSCRIBE"}});
+    c.post("/v1/automations", job).await;
+
+    // And one that can does.
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    tokio::spawn(st.automations.clone().run(st.bus.clone(), stopped));
+    tokio::task::yield_now().await;
+    st.bus.publish(Arc::new(json!({"id": Uuid::now_v7(), "type": "RecordingStored", "tenant_id": ADMIN_DEV_TENANT, "data": {}})));
+    let mut jobs = 0;
+    for _ in 0..100 {
+        jobs = c.get("/v1/ai/jobs").await["items"].as_array().unwrap().len();
+        if jobs > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(jobs, 1);
+    drop(stop);
+}

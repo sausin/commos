@@ -35,6 +35,7 @@ pub struct Registration {
     pub user_agent: Option<String>,
     pub expires_at: Timestamp,
     pub created_at: Timestamp,
+    pub renewed_at: Timestamp,
     /// The path the REGISTER came in on. A phone behind NAT, or on TLS, can only be reached back
     /// along it.
     #[serde(skip)]
@@ -105,6 +106,7 @@ impl RegistrationRegistry {
                 user_agent,
                 expires_at,
                 created_at: existing.created_at,
+                renewed_at: now,
                 flow,
             },
             None => Registration {
@@ -115,17 +117,26 @@ impl RegistrationRegistry {
                 user_agent,
                 expires_at,
                 created_at: now,
+                renewed_at: now,
                 flow,
             },
         };
-        // A phone that signs off, or stops renewing, is not there to be rung.
-        map.retain(|_, r| r.live(now));
+        // A phone that signs off is not there to be rung. One that stops renewing is left for
+        // `take_expired`, and until then nobody is told of it.
         if reg.live(now) {
             map.insert(key, reg.clone());
         } else {
             map.remove(&key);
         }
         reg
+    }
+
+    /// Remove those that have not been renewed, and return them.
+    pub fn take_expired(&self) -> Vec<Registration> {
+        let now = Timestamp::now();
+        let mut map = self.inner.lock().expect("registration mutex not poisoned");
+        let gone: Vec<_> = map.iter().filter(|(_, r)| !r.live(now)).map(|(k, _)| k.clone()).collect();
+        gone.iter().filter_map(|k| map.remove(k)).collect()
     }
 
     /// Total live registrations across all tenants (for the `commos_registrations` gauge).
@@ -159,7 +170,7 @@ impl RegistrationRegistry {
     pub fn get(&self, tenant: Uuid, id: Uuid) -> Option<Registration> {
         let map = self.inner.lock().expect("registration mutex not poisoned");
         map.values()
-            .find(|r| r.tenant_id == tenant && r.id == id)
+            .find(|r| r.tenant_id == tenant && r.id == id && r.live(Timestamp::now()))
             .cloned()
     }
 

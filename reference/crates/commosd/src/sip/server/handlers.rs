@@ -73,6 +73,7 @@ impl SipServer {
         let expires = msg.expires();
         let contact = msg.contact_uri().unwrap_or_else(|| format!("sip:{}", src));
 
+        let before = user_part(&aor).map(|u| !self.svc.registrations.for_user(self.cfg.tenant, u).is_empty());
         let reg = self.svc.registrations.register(
             self.cfg.tenant,
             aor.clone(),
@@ -91,10 +92,20 @@ impl SipServer {
 
         // A returning phone should light its message-waiting lamp, after the 200 OK so that the
         // response is never delayed.
-        if self.cfg.voicemail_enabled && expires > 0 {
-            let server = self.clone();
-            tokio::spawn(async move { server.show_waiting(reg.user(), true).await });
-        }
+        let (was_here, is_here) = (before == Some(true), expires > 0);
+        let server = self.clone();
+        tokio::spawn(async move {
+            match (was_here, is_here) {
+                (false, true) => server.svc.phones.came(&reg, src.ip()).await,
+                (true, false) if server.svc.registrations.for_user(reg.tenant_id, reg.user()).is_empty() => {
+                    server.svc.phones.left(&reg).await
+                }
+                _ => {}
+            }
+            if server.cfg.voicemail_enabled && is_here {
+                server.show_waiting(reg.user(), true).await;
+            }
+        });
         sent
     }
 }

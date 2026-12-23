@@ -17,6 +17,12 @@ pub mod dashboard;
 pub mod directory;
 pub mod conferences;
 mod documents;
+mod guard;
+mod platform;
+mod streams;
+#[cfg(test)]
+mod tests_v1;
+mod updates;
 pub mod health;
 pub mod introspect;
 pub mod messages;
@@ -123,9 +129,8 @@ fn basic_auth_password(headers: &HeaderMap) -> Option<String> {
 pub fn router(state: AppState) -> Router {
     // The versioned contract surface (Volume 4). Every route here is bearer-authenticated
     // and tenant-scoped via the `TenantContext` extractor.
-    // The frozen API expresses actions as `/calls/{id}:hold`. axum's matcher can't bind a
-    // path param followed by a literal `:action` in one segment, so actions are mounted as
-    // sub-paths (`/calls/:id/hold`) for now — same command, same event, same capability.
+    // The contract's actions, `/calls/{id}:hold`, are mounted as `/calls/:id/hold`, which is what
+    // `guard::plain_path` makes of them.
     let v1 = Router::new()
         .route("/calls", get(calls::list_calls).post(calls::create_calls))
         .route("/calls/:id", get(calls::get_call).patch(calls::patch_call))
@@ -171,6 +176,13 @@ pub fn router(state: AppState) -> Router {
         // `:action` sub-paths (`/publish`, `/rollback`) mirror the frozen `{id}:publish`.
         .merge(conferences::routes())
         .merge(documents::routes::<commos_core::entities::document::Policy>())
+        .merge(documents::routes::<commos_core::entities::document::Automation>())
+        .merge(documents::routes::<commos_core::entities::document::Capability>())
+        .merge(documents::routes::<commos_core::entities::document::CostCentre>())
+        .merge(documents::routes::<commos_core::entities::document::Department>())
+        .merge(platform::routes())
+        .merge(streams::routes())
+        .merge(updates::routes())
         .route("/call-flows", get(call_flows::list_call_flows).post(call_flows::create_call_flow))
         .route(
             "/call-flows/:id",
@@ -269,13 +281,15 @@ pub fn router(state: AppState) -> Router {
         .route("/_introspect/events/stream", get(introspect::stream_events))
         .layer(middleware::from_fn_with_state(state.clone(), console_guard));
 
-    let v1 = v1.layer(middleware::from_fn_with_state(state.clone(), around_v1));
+    let v1 = v1
+        .layer(middleware::from_fn_with_state(state.clone(), guard::guard))
+        .layer(middleware::from_fn_with_state(state.clone(), around_v1));
 
-    Router::new()
+    let app = Router::new()
         .nest("/v1", v1)
         // Admin authentication — login/logout/whoami gate the privileged setup operations
         // (onboarding apply, config import). Unauthenticated login; the rest need an admin.
-        .route("/admin/login", post(admin::login::<AppState>))
+        .route("/admin/login", post(admin::login::<AppState>).layer(middleware::from_fn_with_state(state.clone(), guard::logins)))
         .route("/admin/logout", post(admin::logout::<AppState>))
         .route("/admin/whoami", get(admin::whoami))
         // Liveness/readiness stay unauthenticated so load balancers can probe them.
@@ -290,7 +304,9 @@ pub fn router(state: AppState) -> Router {
         // memory; per-field length caps in the handlers bound the JSON surface more tightly.
         .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
         .layer(TraceLayer::new_for_http())
-        .with_state(state)
+        .with_state(state);
+    // Ahead of the routes, which are chosen by the path.
+    Router::new().fallback_service(tower::util::MapRequest::new(app, guard::plain_path))
 }
 
 /// The cursor of a list request.
@@ -311,6 +327,8 @@ async fn around_v1(State(state): State<AppState>, req: axum::extract::Request, n
     let resp = next.run(req).await;
     if changes {
         state.dial_table.invalidate();
+        state.webhooks.cache.invalidate();
+        state.automations.cache.invalidate();
     }
     resp
 }

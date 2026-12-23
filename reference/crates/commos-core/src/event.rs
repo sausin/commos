@@ -104,7 +104,13 @@ impl<T: EventPayload> Envelope<T> {
 
 impl<T: Serialize> Envelope<T> {
     /// Serialise to a `serde_json::Value` — the shape published to the Event Bus.
+    ///
+    /// A field of `data` that has no value is left out: the schemas have no nulls.
     pub fn to_json(&self) -> serde_json::Value {
-        serde_json::to_value(self).expect("envelope is always serialisable")
+        let mut event = serde_json::to_value(self).expect("envelope is always serialisable");
+        if let Some(data) = event["data"].as_object_mut() {
+            data.retain(|_, v| !v.is_null());
+        }
+        event
     }
 }

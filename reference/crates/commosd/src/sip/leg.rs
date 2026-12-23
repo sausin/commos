@@ -26,6 +26,8 @@ pub struct LegMedia {
     pub srtp: Option<SrtpSession>,
     /// Packets heard from this party. Shared with whoever watches for a phone that has gone.
     pub heard: Arc<AtomicU32>,
+    /// How well they are heard.
+    pub quality: super::quality::Quality,
     /// The keys they press.
     pub keys: super::dtmf::Keys,
     /// Encryption scratch space, reused across packets.
@@ -51,6 +53,7 @@ impl LegMedia {
             peer: None,
             srtp: None,
             heard: Arc::default(),
+            quality: Default::default(),
             keys: Default::default(),
             out: Vec::new(),
             ssrc: u32::from_be_bytes([r[0], r[1], r[2], r[3]]),
@@ -79,6 +82,7 @@ impl LegMedia {
             self.peer = Some(from);
         }
         self.heard.fetch_add(1, Ordering::Relaxed);
+        self.quality.hear(&buf[..n]);
         Ok(Some(n))
     }
 

@@ -61,6 +61,9 @@ impl Pbx {
         let policy = PolicyLimits { allow_international: o.international, max_concurrent_calls: Some(50) };
         let routing =
             Routing::new(store.clone(), Arc::new(SipMedia(commands)), signal.clone(), policy, "1");
+        let registrations = RegistrationRegistry::new();
+        let phones = crate::control::phones::Phones::new(store.clone(), routing.clone(), registrations.clone());
+        let identities = crate::control::identities::Identities::new(store.clone(), routing.clone(), b"key");
         let server = Arc::new(SipServer::new(
             Settings {
                 media_ip: "127.0.0.1".parse().unwrap(),
@@ -82,7 +85,9 @@ impl Pbx {
                 timezone: None,
             },
             Services {
-                registrations: RegistrationRegistry::new(),
+                registrations,
+                phones,
+                identities,
                 routing,
                 store: store.clone(),
                 table: Arc::new(DialTable::new(store.clone(), tenant)),
@@ -1458,4 +1463,97 @@ async fn a_call_placed_for_an_absent_phone_fails() {
     let routing = &pbx.server.svc.routing;
     routing.originate(pbx.tenant, from_200_to_201()).await.unwrap();
     pbx.call_becomes(CallState::Failed).await;
+}
+
+// --- who is calling -------------------------------------------------------------------------------
+
+/// The events of a type so far.
+async fn events_of(pbx: &Pbx, name: &str) -> Vec<serde_json::Value> {
+    let all = pbx.store.peek_outbox(10_000).await.unwrap();
+    all.into_iter().map(|r| r.event).filter(|e| e["type"] == name).collect()
+}
+
+#[tokio::test]
+async fn a_rule_can_ask_who_is_calling() {
+    use commos_core::entities::document::{Policy, PolicyEffect};
+    let pbx = Pbx::new(Options::default()).await;
+    pbx.extension("200", "sip:200@pbx").await;
+    let (a, carrier) = (pbx.phone("200").await, Phone::new("carrier", pbx.addr).await);
+    pbx.trunk(&carrier, false).await;
+    let mut user = commos_core::entities::user::User::new(pbx.tenant, "Ada");
+    user.state = commos_core::entities::user::UserState::Active;
+    let rule = Policy {
+        base: EntityBase::new(pbx.tenant),
+        subject: "extension:200".into(),
+        effect: PolicyEffect::RequireIdentity,
+        conditions: serde_json::json!({"destinations": ["NATIONAL"]}).as_object().cloned(),
+        priority: None,
+    };
+    pbx.commit(Tx { users: vec![user.clone()], documents: vec![Doc::of(&rule).unwrap()], ..Default::default() }).await;
+    pbx.server.svc.identities.set_pin(pbx.tenant, user.base.id, Some("2468")).await.unwrap();
+
+    let mut la = a.dial("4155551234").await;
+    a.connected(&mut la).await; // to be asked
+    for key in [1, 1, 1, 1, 11, 2, 4, 6, 8, 11] {
+        a.press(&la, key).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        if key == 11 {
+            tokio::time::sleep(Duration::from_millis(1500)).await; // told it is wrong, and asked again
+        }
+    }
+    let invite = carrier.expect("INVITE").await;
+    let lc = carrier.pick_up(&invite).await;
+    can_talk(&a, &la, &carrier, &lc).await;
+    a.hang_up(&mut la).await;
+    carrier.is_hung_up_on().await;
+    pbx.call_becomes(CallState::Ended).await;
+    let mut cdrs = Vec::new();
+    for _ in 0..50 {
+        cdrs = pbx.store.list_cdrs(pbx.tenant, 10, None).await.unwrap().items;
+        if !cdrs.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(cdrs[0].user_id, Some(user.base.id), "it is their call");
+    assert_eq!(events_of(&pbx, "AuthenticationFailed").await.len(), 1);
+
+    // Nobody has to say who they are to get help.
+    a.dial("911").await;
+    assert!(carrier.expect("INVITE").await.request_uri().unwrap().starts_with("sip:911@"));
+    let started = events_of(&pbx, "CallStarted").await;
+    let emergencies = started.iter().filter(|e| e["data"]["emergency"] == true).count();
+    assert_eq!((started.len(), emergencies), (2, 1));
+}
+
+#[tokio::test]
+async fn phones_are_noticed_coming_and_going() {
+    let pbx = Pbx::new(Options { voicemail: false, ..Default::default() }).await;
+    let a = pbx.phone("200").await;
+    a.register().await; // still there
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let came = events_of(&pbx, "RegistrationSucceeded").await;
+    assert_eq!(came.len(), 1);
+    assert_eq!(came[0]["data"]["extension"], "200");
+    pbx.server.svc.registrations.register(pbx.tenant, "sip:201@pbx".into(), "sip:201@127.0.0.1:9".into(), None, 1, None);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    pbx.server.svc.phones.sweep().await;
+    let left = events_of(&pbx, "RegistrationLost").await;
+    assert_eq!(left.len(), 1, "one ran out, and the other is still there");
+    assert_eq!(left[0]["data"]["extension"], "201");
+}
+
+#[tokio::test]
+async fn how_well_a_call_could_be_heard_is_on_its_record() {
+    let pbx = Pbx::new(Options::default()).await;
+    let (a, b) = (pbx.phone("200").await, pbx.phone("201").await);
+    let (mut la, _lb) = on_a_call(&a, &b).await;
+    a.say(&la, 0x55, 300).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    a.hang_up(&mut la).await;
+    b.is_hung_up_on().await;
+    let call = pbx.call_becomes(CallState::Ended).await;
+    let quality = call.quality.expect("enough was said to judge by");
+    assert!(quality.packet_loss < 5.0, "{quality:?}");
+    assert_eq!(events_of(&pbx, "MediaQualityReported").await.len(), 1);
 }

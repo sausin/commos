@@ -15,6 +15,7 @@ use super::party::{Party, Who};
 use super::routing::NoWayOut;
 use crate::audio::AudioFormat;
 use crate::control::dest::Dest;
+use crate::control::identities::{Claim, IdentityError};
 use crate::control::ringplan::{self, DialPlan, FinalAction, PlanOpts};
 use crate::control::routing::Outcome;
 use crate::media::MediaFact;
@@ -24,7 +25,8 @@ use crate::sip::g711::{self, G711};
 use crate::sip::ivr;
 use crate::sip::rtp::{self, HoldState, Leg, MohLoop, Relay};
 use commos_core::common::Timestamp;
-use commos_core::entities::call::Direction;
+use commos_core::entities::call::{Direction, Quality};
+use commos_core::entities::document::AuthMethod;
 use std::collections::VecDeque;
 use std::future::Future;
 
@@ -142,6 +144,8 @@ pub(super) struct Call {
     pub intercom: bool,
     /// It is we who called them.
     pub invited: bool,
+    /// The caller has said who they are.
+    identified: bool,
     recorder: Option<Recorder>,
     connected: bool,
 }
@@ -177,7 +181,8 @@ impl Call {
         } else {
             !server.is_blocked(&caller.who.number, &number).await
         };
-        let created = server.svc.routing.create_call(server.cfg.tenant, direction, from, to).await;
+        let emergency = matches!(&dest, Dest::External(n) if !is_did && server.is_emergency(n));
+        let created = server.svc.routing.create_call(server.cfg.tenant, direction, from, to, emergency).await;
         let id = match created {
             Ok(c) => c.base.id,
             Err(e) => {
@@ -211,7 +216,7 @@ impl Call {
     ) -> Call {
         caller.dialog.attach(&inbox.tx);
         let payer = if caller.who.internal { caller.who.number.clone() } else { String::new() };
-        Call { payer, server, id, caller, inbox, keys, dialled, via_did, intercom: false, invited: false, recorder: None, connected: false }
+        Call { payer, server, id, caller, inbox, keys, dialled, via_did, intercom: false, invited: false, identified: false, recorder: None, connected: false }
     }
 
     async fn rang(&self) {
@@ -402,9 +407,59 @@ impl Call {
         }
     }
 
+    /// Have the caller say who they are, with their PIN. Three tries.
+    async fn identify(&mut self) -> Result<bool, Next> {
+        let from = self.caller.who.number.clone();
+        if !self.caller.who.internal {
+            tracing::info!(call_id = %self.id, "nobody of ours is on the line to say who they are");
+            return Ok(false);
+        }
+        let g = self.answer().await?;
+        let ask = self.prompt("agent-pass", g).await.unwrap_or_else(|| g711::beep(400, g));
+        let wrong = self.prompt("pin-invalid", g).await.unwrap_or_else(|| g711::busy_tone(g)[..8000].to_vec());
+        let tenant = self.server.cfg.tenant;
+        for _ in 0..3 {
+            let pin = self.ask_number(&ask).await?.unwrap_or_default();
+            let claim = Claim {
+                method: AuthMethod::Pin,
+                user: None,
+                device: None,
+                pin,
+                from: format!("extension {from}"),
+                lasting: Duration::from_secs(60),
+            };
+            match self.server.svc.identities.authenticate(tenant, claim).await {
+                Ok(who) => {
+                    tracing::info!(call_id = %self.id, user = %who.user_id, "they said who they are");
+                    if let Err(e) = self.server.svc.routing.identified(tenant, self.id, who.base.id).await {
+                        tracing::error!(error = %e, call_id = %self.id, "cannot record who is calling");
+                        return Ok(false);
+                    }
+                    self.identified = true;
+                    return Ok(true);
+                }
+                Err(IdentityError::Wait(_)) => break,
+                Err(e) => tracing::info!(error = %e, call_id = %self.id, "PIN not accepted"),
+            }
+            self.play(&wrong).await?;
+        }
+        Ok(false)
+    }
+
     async fn external(&mut self, number: String) -> Next {
-        let (gateways, number) = match self.server.way_out(&number, &self.payer).await {
+        let mut way = self.server.way_out(&number, &self.payer, self.identified).await;
+        if matches!(way, Err(NoWayOut::WhoIsIt)) {
+            match self.identify().await {
+                Ok(true) => way = self.server.way_out(&number, &self.payer, true).await,
+                Ok(false) => {}
+                Err(next) => return next,
+            }
+        }
+        let (gateways, number) = match way {
             Ok(way) => way,
+            Err(NoWayOut::WhoIsIt) => {
+                return self.unobtainable(403, "Forbidden", Outcome::Rejected("NOT_IDENTIFIED")).await;
+            }
             Err(NoWayOut::Denied) => {
                 return self.unobtainable(403, "Forbidden", Outcome::Rejected("POLICY")).await;
             }
@@ -530,7 +585,10 @@ impl Call {
     pub async fn talk(&mut self, mut callee: Party) -> Next {
         loop {
             match self.talk_with(&mut callee).await {
-                Ok(next) => return next,
+                Ok(next) => {
+                    self.report_quality(&callee).await;
+                    return next;
+                }
                 // Somebody has taken the callee's place, or the caller's.
                 Err((true, party)) => self.caller = *party,
                 Err((false, party)) => callee = *party,
@@ -640,6 +698,19 @@ impl Call {
                 (false, true, false) => HoldState::Held(Leg::B),
                 _ => HoldState::Both,
             };
+        }
+    }
+
+    /// Report how well the two of them could be heard, going by the worse. Done by the time this
+    /// returns: the end of the call is recorded next, and must not get in the way of it.
+    async fn report_quality(&self, callee: &Party) {
+        let sides = [self.caller.media.quality.heard(), callee.media.quality.heard()];
+        let Some(heard) = sides.into_iter().flatten().reduce(|a, b| a.worse(b)) else { return };
+        let round = |x: f64| (x * 100.0).round() / 100.0;
+        let quality =
+            Quality { mos: round(heard.mos()), jitter_ms: round(heard.jitter_ms), packet_loss: round(heard.loss) };
+        if let Err(e) = self.server.svc.routing.heard(self.server.cfg.tenant, self.id, quality).await {
+            tracing::debug!(error = %e, call_id = %self.id, "cannot record a call's quality");
         }
     }
 

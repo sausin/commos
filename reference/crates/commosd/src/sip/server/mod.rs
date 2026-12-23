@@ -144,6 +144,8 @@ pub struct Services {
     pub trunking: TrunkingService,
     pub ringing: RingingService,
     pub provisioning: Provisioning,
+    pub phones: crate::control::phones::Phones,
+    pub identities: crate::control::identities::Identities,
 }
 
 pub struct SipServer {

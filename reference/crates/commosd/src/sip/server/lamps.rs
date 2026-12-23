@@ -6,6 +6,7 @@
 //! arrive out of order.
 
 use super::*;
+use crate::control::rules::Say;
 use crate::control::dest::Dest;
 use crate::control::parking;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -169,7 +170,7 @@ impl SipServer {
         let allowed = match about {
             About::Messages => number == from,
             // Whoever may not call somebody has no business knowing when they are on the phone.
-            About::Calls => parking::place(&number).is_some() || self.rule_for(&from, &number).await != Some(false),
+            About::Calls => parking::place(&number).is_some() || self.rule_for(&from, &number).await != Some(Say::No),
         };
         if !self.is_ours(&from).await || !allowed {
             return self.reply(resp, msg, 403, "Forbidden").await;

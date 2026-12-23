@@ -10,10 +10,14 @@ use crate::api::admin::{AdminAuth, HasAdminAuth};
 use crate::api::auth::{AuthConfig, HasAuthConfig};
 use crate::bus::EventBus;
 use crate::control::agents::AgentRegistry;
+use crate::control::audit::Audit;
+use crate::control::automations::Automations;
 use crate::control::callflow::CallFlowService;
+use crate::control::identities::Identities;
 use crate::control::ivr::IvrService;
 use crate::control::messaging::MessagingService;
 use crate::control::objects::ObjectService;
+use crate::control::phones::Phones;
 use crate::control::provisioning::Provisioning;
 use crate::control::queue::QueueService;
 use crate::control::realtime::RealtimeService;
@@ -86,84 +90,25 @@ pub struct AppState {
     /// Human-readable description of the system of record (e.g. the SQLite file path), surfaced
     /// to the operator at the end of onboarding so they know where their configuration lives.
     pub storage_location: String,
+    /// PINs, and who is who.
+    pub identities: Identities,
+    /// Who changed what.
+    pub audit: Audit,
+    /// Whenever this happens, do that.
+    pub automations: Automations,
+    /// Which phone is which extension's.
+    pub phones: Phones,
+    /// What each secret in the configuration is for, and where it is kept.
+    pub secret_refs: Arc<[(String, String)]>,
     pub bus: EventBus,
     pub recent: RecentEvents,
     /// Readiness flag — a node reports not-ready before it can serve and again while
     /// draining (CMOS-14-DEP-033), gating load-balancer membership.
-    ready: Arc<AtomicBool>,
+    pub ready: Arc<AtomicBool>,
     pub started_at: commos_core::common::Timestamp,
 }
 
 impl AppState {
-    // A wiring constructor called exactly once from `main`; each argument is a distinct
-    // shared handle, so bundling them into a struct would add indirection without clarity.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        store: Arc<dyn Store>,
-        routing: Routing,
-        messaging: MessagingService,
-        realtime: RealtimeService,
-        queues: QueueService,
-        ringing: RingingService,
-        call_flows: CallFlowService,
-        ivrs: IvrService,
-        trunking: TrunkingService,
-        provisioning: Provisioning,
-        webhooks: WebhookService,
-        objects: ObjectService,
-        recordings: RecordingService,
-        voicemails: VoicemailService,
-        metrics: Metrics,
-        agents: AgentRegistry,
-        registrations: RegistrationRegistry,
-        auth: AuthConfig,
-        admin: AdminAuth,
-        media_ip: std::net::IpAddr,
-        sip_port: u16,
-        dial_table: Arc<crate::control::dialtable::DialTable>,
-        ntp_server: Option<String>,
-        timezone: Option<String>,
-        phone_admin_password: Option<String>,
-        provision_dir: String,
-        storage_location: String,
-        bus: EventBus,
-        recent: RecentEvents,
-    ) -> Self {
-        AppState {
-            store,
-            routing,
-            messaging,
-            realtime,
-            queues,
-            ringing,
-            call_flows,
-            ivrs,
-            trunking,
-            provisioning,
-            webhooks,
-            objects,
-            recordings,
-            voicemails,
-            metrics,
-            agents,
-            registrations,
-            auth,
-            admin,
-            media_ip,
-            sip_port,
-            dial_table,
-            ntp_server,
-            timezone,
-            phone_admin_password,
-            provision_dir,
-            storage_location,
-            bus,
-            recent,
-            ready: Arc::new(AtomicBool::new(false)),
-            started_at: commos_core::common::Timestamp::now(),
-        }
-    }
-
     pub fn set_ready(&self, ready: bool) {
         self.ready.store(ready, Ordering::SeqCst);
     }

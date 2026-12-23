@@ -32,6 +32,7 @@ pub mod ivr;
 pub mod leg;
 pub mod message;
 pub mod mix;
+pub mod quality;
 pub mod moh;
 pub mod queuewait;
 pub mod reboot;

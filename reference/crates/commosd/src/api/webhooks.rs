@@ -26,6 +26,13 @@ fn oops(e: impl std::fmt::Display) -> Problem {
     Problem::internal(e.to_string())
 }
 
+pub(super) fn check_url(url: &str) -> Result<(), Problem> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(Problem::bad_request("url must be http:// or https://"));
+    }
+    Ok(())
+}
+
 #[derive(Serialize)]
 pub struct WebhookPage {
     pub items: Vec<Webhook>,
@@ -71,9 +78,7 @@ pub async fn create_webhook(
     _admin: AdminContext,
     Json(b): Json<CreateWebhookBody>,
 ) -> Result<impl IntoResponse, Problem> {
-    if !(b.url.starts_with("http://") || b.url.starts_with("https://")) {
-        return Err(Problem::bad_request("url must be http:// or https://"));
-    }
+    check_url(&b.url)?;
     let event_types = if b.event_types.is_empty() { vec!["*".to_string()] } else { b.event_types };
     let w = st
         .webhooks

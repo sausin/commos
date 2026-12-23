@@ -7,11 +7,11 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::common::EntityBase;
+use crate::common::{Currency, EntityBase, Timestamp, Uuid};
 
 /// An entity stored as a document.
 pub trait Document: Serialize + DeserializeOwned + Clone + Send + Sync + 'static {
-    /// Its table, which is also its path in the API.
+    /// Its table, which is also its path in the API (with `-` for `_`).
     const TABLE: &'static str;
     const NAME: &'static str;
     fn base(&self) -> &EntityBase;
@@ -49,6 +49,10 @@ macro_rules! documents {
     };
 }
 
+fn yes() -> bool {
+    true
+}
+
 /// What a [`Policy`] does when it applies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -68,7 +72,159 @@ pub enum ConferenceState {
     Ended,
 }
 
+macro_rules! states {
+    ($($(#[$doc:meta])* $name:ident { $first:ident $(, $rest:ident)* $(,)? })*) => {$(
+        $(#[$doc])*
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+        pub enum $name {
+            #[default]
+            $first,
+            $($rest,)*
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                Serialize::serialize(self, f)
+            }
+        }
+    )*};
+}
+
+states! {
+    /// How far an [`AIJob`] has got.
+    AIJobStatus { Queued, Running, Completed, Failed }
+    /// Where a [`Plugin`] is in its life.
+    PluginState { Installed, Enabled, Disabled, Failed, Uninstalled }
+    /// Where an [`Identity`] is in its life.
+    IdentityState { Requested, Authenticated, Active, Expired, Revoked }
+    /// How sure an [`Identity`] is.
+    AssuranceLevel { Low, Medium, High }
+}
+
+/// How somebody proves who they are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum AuthMethod {
+    Pin,
+    Rfid,
+    Nfc,
+    Qr,
+    Bluetooth,
+    Fido2,
+    Proximity,
+    Face,
+    Sso,
+    Oidc,
+    Saml,
+    Ldap,
+}
+
+impl std::fmt::Display for AuthMethod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Serialize::serialize(self, f)
+    }
+}
+
+/// An object of whatever the user likes.
+pub type Free = serde_json::Map<String, serde_json::Value>;
+
 documents! {
+    /// Work for a program outside CommOS (a transcriber, say): what to look at, and what came of it.
+    AIJob in "ai_jobs" {
+        kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        consumer_key: Option<String>,
+        #[serde(default)]
+        input_refs: Vec<String>,
+        #[serde(default)]
+        status: AIJobStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result_object_id: Option<Uuid>,
+    }
+    /// Something somebody did. The hashes tie it to the entry before: see `control::audit`.
+    AuditEntry in "audit" {
+        actor_ref: String,
+        action: String,
+        target_ref: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before_ref: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_ref: Option<String>,
+        at: Timestamp,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hash: Option<String>,
+    }
+    /// Something to do whenever something happens: see `control::automations`.
+    Automation in "automations" {
+        trigger: Free,
+        action: Free,
+        #[serde(default = "yes")]
+        enabled: bool,
+    }
+    /// The name of something a user may be allowed to do.
+    Capability in "capabilities" {
+        key: String,
+        #[serde(default)]
+        description: String,
+    }
+    /// Who pays.
+    CostCentre in "cost_centres" {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_id: Option<Uuid>,
+    }
+    /// A part of the organisation.
+    Department in "departments" {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost_centre_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_id: Option<Uuid>,
+    }
+    /// Proof that a user is who they say, for a while.
+    Identity in "identities" {
+        user_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_id: Option<Uuid>,
+        method: AuthMethod,
+        state: IdentityState,
+        assurance_level: AssuranceLevel,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at: Option<Timestamp>,
+    }
+    /// The tenant itself; its id is the tenant's.
+    Organisation in "organisations" {
+        name: String,
+        slug: String,
+        default_currency: Currency,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        region: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settings: Option<Free>,
+    }
+    /// A record of an extension to the platform.
+    Plugin in "plugins" {
+        name: String,
+        plugin_version: String,
+        #[serde(default)]
+        capabilities: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resource_limits: Option<Free>,
+        #[serde(default)]
+        state: PluginState,
+    }
+    /// Where a secret is kept; never the secret itself.
+    SecretReference in "secret_references" {
+        name: String,
+        secret_ref: String,
+    }
     /// A room that people call to talk together. `participants` is who is there now, and is not
     /// stored. Callers from outside are asked for the `pin`, if there is one.
     Conference in "conferences" {
@@ -90,7 +246,7 @@ documents! {
         subject: String,
         effect: PolicyEffect,
         #[serde(skip_serializing_if = "Option::is_none")]
-        conditions: Option<serde_json::Map<String, serde_json::Value>>,
+        conditions: Option<Free>,
         #[serde(skip_serializing_if = "Option::is_none")]
         priority: Option<i64>,
     }

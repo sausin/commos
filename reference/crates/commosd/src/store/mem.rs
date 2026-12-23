@@ -187,46 +187,32 @@ impl Store for MemStore {
                 });
             }
         }
-        // Messaging entities are created at version 0 → an id collision is a conflict.
         for ch in &tx.channels {
-            let key = (ch.base.tenant_id, ch.base.id);
-            if g.channels.contains_key(&key) || ch.base.version != 0 {
-                return Err(StoreError::VersionConflict {
-                    entity: "Channel",
-                    id: ch.base.id.to_string(),
-                    expected: 0,
-                });
+            let old = g.channels.get(&(ch.base.tenant_id, ch.base.id));
+            let expected = old.map_or(0, |o| o.base.version + 1);
+            if ch.base.version != expected {
+                return Err(StoreError::VersionConflict { entity: "Channel", id: ch.base.id.to_string(), expected });
             }
         }
         for th in &tx.threads {
-            let key = (th.base.tenant_id, th.base.id);
-            if g.threads.contains_key(&key) || th.base.version != 0 {
-                return Err(StoreError::VersionConflict {
-                    entity: "Thread",
-                    id: th.base.id.to_string(),
-                    expected: 0,
-                });
+            let old = g.threads.get(&(th.base.tenant_id, th.base.id));
+            let expected = old.map_or(0, |o| o.base.version + 1);
+            if th.base.version != expected {
+                return Err(StoreError::VersionConflict { entity: "Thread", id: th.base.id.to_string(), expected });
             }
         }
         for m in &tx.messages {
-            let key = (m.base.tenant_id, m.base.id);
-            if g.messages.contains_key(&key) || m.base.version != 0 {
-                return Err(StoreError::VersionConflict {
-                    entity: "Message",
-                    id: m.base.id.to_string(),
-                    expected: 0,
-                });
+            let old = g.messages.get(&(m.base.tenant_id, m.base.id));
+            let expected = old.map_or(0, |o| o.base.version + 1);
+            if m.base.version != expected {
+                return Err(StoreError::VersionConflict { entity: "Message", id: m.base.id.to_string(), expected });
             }
         }
-        // Real-time entities are created at version 0 → an id collision is a conflict.
         for vr in &tx.video_rooms {
-            let key = (vr.base.tenant_id, vr.base.id);
-            if g.video_rooms.contains_key(&key) || vr.base.version != 0 {
-                return Err(StoreError::VersionConflict {
-                    entity: "VideoRoom",
-                    id: vr.base.id.to_string(),
-                    expected: 0,
-                });
+            let old = g.video_rooms.get(&(vr.base.tenant_id, vr.base.id));
+            let expected = old.map_or(0, |o| o.base.version + 1);
+            if vr.base.version != expected {
+                return Err(StoreError::VersionConflict { entity: "VideoRoom", id: vr.base.id.to_string(), expected });
             }
         }
         // PresenceState is keyed by its own id and, for the MVP, inserted at version 0 like
@@ -451,23 +437,27 @@ impl Store for MemStore {
         }
         for ch in tx.channels {
             let key = (ch.base.tenant_id, ch.base.id);
-            g.channel_order.push(key);
-            g.channels.insert(key, ch);
+            if g.channels.insert(key, ch).is_none() {
+                g.channel_order.push(key);
+            }
         }
         for th in tx.threads {
             let key = (th.base.tenant_id, th.base.id);
-            g.thread_order.push(key);
-            g.threads.insert(key, th);
+            if g.threads.insert(key, th).is_none() {
+                g.thread_order.push(key);
+            }
         }
         for m in tx.messages {
             let key = (m.base.tenant_id, m.base.id);
-            g.message_order.push(key);
-            g.messages.insert(key, m);
+            if g.messages.insert(key, m).is_none() {
+                g.message_order.push(key);
+            }
         }
         for vr in tx.video_rooms {
             let key = (vr.base.tenant_id, vr.base.id);
-            g.video_room_order.push(key);
-            g.video_rooms.insert(key, vr);
+            if g.video_rooms.insert(key, vr).is_none() {
+                g.video_room_order.push(key);
+            }
         }
         for p in tx.presence {
             let key = (p.base.tenant_id, p.base.id);

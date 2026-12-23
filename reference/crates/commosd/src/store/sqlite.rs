@@ -320,30 +320,21 @@ impl Store for SqliteStore {
             }
         }
 
-        // Messaging + real-time entities are created at v0 (id collision ⇒ conflict).
         for c in &tx.channels {
             let data = serde_json::to_string(c).map_err(be)?;
-            if Self::insert_v0(&mut dbtx, "channels", &c.base, &data).await? == 0 {
-                return Err(StoreError::VersionConflict { entity: "Channel", id: c.base.id.to_string(), expected: 0 });
-            }
+            Self::upsert(&mut dbtx, "channels", "Channel", &c.base, &data).await?;
         }
         for t in &tx.threads {
             let data = serde_json::to_string(t).map_err(be)?;
-            if Self::insert_v0(&mut dbtx, "threads", &t.base, &data).await? == 0 {
-                return Err(StoreError::VersionConflict { entity: "Thread", id: t.base.id.to_string(), expected: 0 });
-            }
+            Self::upsert(&mut dbtx, "threads", "Thread", &t.base, &data).await?;
         }
         for m in &tx.messages {
             let data = serde_json::to_string(m).map_err(be)?;
-            if Self::insert_v0(&mut dbtx, "messages", &m.base, &data).await? == 0 {
-                return Err(StoreError::VersionConflict { entity: "Message", id: m.base.id.to_string(), expected: 0 });
-            }
+            Self::upsert(&mut dbtx, "messages", "Message", &m.base, &data).await?;
         }
         for v in &tx.video_rooms {
             let data = serde_json::to_string(v).map_err(be)?;
-            if Self::insert_v0(&mut dbtx, "video_rooms", &v.base, &data).await? == 0 {
-                return Err(StoreError::VersionConflict { entity: "VideoRoom", id: v.base.id.to_string(), expected: 0 });
-            }
+            Self::upsert(&mut dbtx, "video_rooms", "VideoRoom", &v.base, &data).await?;
         }
         for p in &tx.presence {
             let data = serde_json::to_string(p).map_err(be)?;
