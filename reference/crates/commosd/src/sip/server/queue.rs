@@ -1,7 +1,8 @@
 //! Waiting in a queue: music and announcements until a member answers, or a call back instead.
 //!
 //! Whoever came first is served first: a caller is put through only when there are more people free than
-//! callers before them. Somebody who asked to be called back keeps their place.
+//! callers before them. Somebody who asked to be called back keeps their place,
+//! unless they do not answer.
 
 use super::*;
 use super::call::{Call, Next};
@@ -230,7 +231,7 @@ impl SipServer {
 }
 
 /// When it is their turn, ring a member, and connect whoever answers to them.
-async fn call_back(place: Place, queue: Queue, who: Who) {
+async fn call_back(mut place: Place, queue: Queue, who: Who) {
     let (server, tenant) = (place.server.clone(), place.server.cfg.tenant);
     let (direction, to_ref) = match who.internal {
         true => (Direction::Internal, format!("sip:{}", who.number)),
@@ -271,7 +272,10 @@ async fn call_back(place: Place, queue: Queue, who: Who) {
             }
         }
         if tries < TRIES {
+            // Nobody waits for somebody who did not answer: next time it is behind those who came since.
+            drop(place);
             tokio::time::sleep(APART).await;
+            place = Place::take(&server, queue.base.id);
         }
     }
     tracing::warn!(queue = %queue.base.id, number = %who.number, "queue: gave up calling back");

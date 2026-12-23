@@ -791,6 +791,39 @@ async fn a_caller_can_be_called_back_instead_of_waiting() {
     can_talk(&a, &la, &b, &lb).await;
 }
 
+#[tokio::test]
+async fn somebody_who_cannot_be_called_back_does_not_hold_up_the_queue() {
+    let pbx = Pbx::new(Options { no_answer: PATIENCE, ..Default::default() }).await;
+    let offer = pbx.server.svc.objects.put(pbx.tenant, commos_core::entities::object::ObjectKind::Other, None, &[0x44; 1600]).await.unwrap();
+    queue_at_700(&pbx, &["201"], Some(offer.base.id)).await;
+    let (a, b, c) = (pbx.phone("200").await, pbx.phone("201").await, pbx.phone("203").await);
+    let (mut lb, _lc) = on_a_call(&b, &c).await;
+    let mut la = a.dial("700").await;
+    a.connected(&mut la).await;
+    assert!(a.hears(|p| p == [0x44; 160]).await, "the offer");
+    a.press(&la, 1).await;
+    a.is_hung_up_on().await;
+    b.hang_up(&mut lb).await;
+    c.is_hung_up_on().await;
+    let rings_b = || async {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if let Some(m) = b.try_recv(PATIENCE).await.filter(|m| m.method() == Some("INVITE")) {
+                    break m;
+                }
+            }
+        })
+        .await
+    };
+    b.pick_up(&rings_b().await.expect("rings whoever answers first")).await;
+    a.respond(&a.rings().await, 486, "").await;
+    b.is_hung_up_on().await;
+
+    let mut lc = c.dial("700").await;
+    c.connected(&mut lc).await;
+    b.pick_up(&rings_b().await.expect("the next caller is not kept waiting")).await;
+}
+
 // --- outside calls --------------------------------------------------------------------------------
 
 #[tokio::test]

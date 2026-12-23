@@ -37,7 +37,7 @@ presence, and AI agents without a redesign.
 
 | Spec requirement | Where |
 |------------------|-------|
-| Single self-contained binary, zero external deps by default (CMOS-14-DEP-001/021, ADR-0012) | `commosd` defaults to embedded SQLite (`store/sqlite.rs`) — durable with no server; PostgreSQL for multi-node |
+| Single self-contained binary, zero external deps by default (CMOS-14-DEP-001/021, ADR-0012) | `commosd` defaults to embedded SQLite (`store/sqlite.rs`) — durable with no server; PostgreSQL if you already run it |
 | System of record behind one interface (CMOS-14-DEP-020/042) | `store/{sqlite,postgres,mem}.rs` — drop-in bindings; entities stored as contract JSON with typed id/version columns |
 | Two planes over a typed interface, never shared memory (CMOS-03-ARCH-001/002) | `media.rs` — `MediaPlane` trait + `MediaCommand`/`MediaAck`; splittable to a media node unchanged |
 | Stateless control plane; all state in the store (CMOS-03-ARCH-010) | `store/` — `Store` trait; handlers hold only shared handles |
@@ -117,7 +117,7 @@ curl -s localhost:8080/_introspect/events         # watch the lifecycle flow thr
 Then open **`http://localhost:8080/dashboard`** — a self-contained live view of the
 platform (workloads, calls, and the event stream).
 
-### PostgreSQL (multi-node / HA)
+### PostgreSQL (optional)
 
 ```bash
 docker compose -f deploy/docker-compose.yml up -d postgres

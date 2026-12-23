@@ -31,6 +31,8 @@ top ten below has landed. The FreePBX **module / AGI / dialplan ecosystem is a d
   themselves.
 - **Certificates from a public authority** (ACME) are not requested; give CommOS one, or accept its own.
   Client certificates and revocation lists are not checked.
+- **Several boxes as one**: phones and live calls are known only to the box they are on, so sharing a PostgreSQL
+  database shares settings and history, not calls.
 - **Backups** hold the SQLite database, settings, secrets and local files, not PostgreSQL, S3 or a separate
   `recordings_dir`.
 - **Early media in G.722**. **Queue call-backs** are forgotten if the box restarts before they are made.

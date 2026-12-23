@@ -140,7 +140,7 @@ list:
   entities ride the same store, outbox, and API — proving voice is one workload of many.
 
 Everything is **multi-tenant** and runs from a **single binary** on either embedded SQLite
-(default, zero dependencies) or PostgreSQL (multi-node / HA).
+(default, zero dependencies, and right for nearly everybody) or a PostgreSQL server you already run.
 
 ## Capabilities
 
@@ -274,10 +274,10 @@ first-class **consumer**, not a dependency baked into the core.
 
 ## Scale
 
-The architecture is the same at every size. The control plane is **stateless** — all state lives
-in the store — so you scale out by adding nodes behind a load balancer and pointing them at one
-PostgreSQL. Start on a single Raspberry Pi with embedded SQLite; grow to a multi-node cluster
-without changing a line of application code.
+The architecture is meant to be the same at every size: start on a single Raspberry Pi with embedded
+SQLite, and grow without changing a line of application code. **Today that means one box.** Which phones are
+connected, and the calls in progress, are kept in the memory of the box they are on, so several boxes that
+share one PostgreSQL share their settings and history, but cannot yet put calls through to each other's phones.
 
 ```
 5  →  50  →  500  →  5,000  →  50,000  →  500,000 users
