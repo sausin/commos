@@ -36,7 +36,7 @@ pub mod webhooks;
 
 use std::net::SocketAddr;
 
-use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -151,7 +151,7 @@ pub fn router(state: AppState) -> Router {
         .route("/cdrs/:id", get(cdrs::get_cdr))
         // Contact-centre — call queues, agents, and enqueue (ACD).
         .route("/queues", get(queues::list_queues).post(queues::create_queue))
-        .route("/queues/:id", get(queues::get_queue))
+        .route("/queues/:id", get(queues::get_queue).patch(queues::patch_queue).delete(queues::delete_queue))
         .route("/queues/:id/enqueue", post(queues::enqueue_call))
         // Multi-destination routing — ring groups (fan-out) and per-extension forwarding /
         // follow-me. Reads tenant-scoped; writes admin-gated (config resources).
@@ -213,6 +213,7 @@ pub fn router(state: AppState) -> Router {
                 .patch(directory::patch_extension)
                 .delete(directory::delete_extension),
         )
+        .route("/extensions/:id/sip-credential", get(directory::get_sip_credential))
         .route("/devices", get(directory::list_devices).post(directory::create_device))
         .route(
             "/devices/:id",
@@ -260,7 +261,7 @@ pub fn router(state: AppState) -> Router {
         .route("/_introspect/events/stream", get(introspect::stream_events))
         .layer(middleware::from_fn_with_state(state.clone(), console_guard));
 
-    let v1 = v1.layer(middleware::from_fn_with_state(state.clone(), refresh_dial_table));
+    let v1 = v1.layer(middleware::from_fn_with_state(state.clone(), around_v1));
 
     Router::new()
         .nest("/v1", v1)
@@ -284,8 +285,20 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// A change made through the API takes effect on the very next call.
-async fn refresh_dial_table(State(state): State<AppState>, req: axum::extract::Request, next: Next) -> Response {
+/// The cursor of a list request.
+#[derive(serde::Deserialize)]
+struct Cursor {
+    cursor: Option<String>,
+}
+
+/// Around every `/v1` request: turn away a cursor we did not give out, and make a change take
+/// effect on the very next call.
+async fn around_v1(State(state): State<AppState>, req: axum::extract::Request, next: Next) -> Response {
+    if let Ok(Query(c)) = Query::<Cursor>::try_from_uri(req.uri()) {
+        if let Err(e) = crate::store::Position::parse(c.cursor.as_deref()) {
+            return problem::Problem::bad_request(e.to_string()).into_response();
+        }
+    }
     let changes = req.method() != axum::http::Method::GET;
     let resp = next.run(req).await;
     if changes {

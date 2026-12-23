@@ -20,6 +20,9 @@
     },
     "invalid_action": {
       "type": "string"
+    },
+    "label": {
+      "type": "string"
     }
   },
   "required": [

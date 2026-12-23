@@ -69,6 +69,7 @@ pub struct CreateIvr {
     pub prompt_object_id: Option<String>,
     pub timeout_ms: Option<i64>,
     pub invalid_action: Option<String>,
+    pub label: Option<String>,
 }
 
 /// `POST /v1/ivrs` — create an IVR menu (admin).
@@ -80,7 +81,7 @@ pub async fn create_ivr(
     let prompt = opt_id(body.prompt_object_id, "prompt_object_id")?;
     let ivr = st
         .ivrs
-        .create(admin.tenant_id, body.options, prompt, body.timeout_ms, body.invalid_action)
+        .create(admin.tenant_id, body.options, prompt, body.timeout_ms, body.invalid_action, body.label)
         .await
         .map_err(ierr)?;
     Ok((StatusCode::CREATED, Json(ivr)))
@@ -103,6 +104,7 @@ pub struct PatchIvr {
     pub prompt_object_id: Option<String>,
     pub timeout_ms: Option<i64>,
     pub invalid_action: Option<String>,
+    pub label: Option<String>,
 }
 
 /// `PATCH /v1/ivrs/{id}`
@@ -117,6 +119,7 @@ pub async fn patch_ivr(
         options: body.options,
         timeout_ms: body.timeout_ms,
         invalid_action: body.invalid_action,
+        label: body.label,
     };
     let ivr = st.ivrs.update(admin.tenant_id, iid(&id)?, patch).await.map_err(ierr)?;
     Ok(Json(ivr))

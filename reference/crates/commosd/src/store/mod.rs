@@ -104,6 +104,47 @@ pub struct OutboxRecord {
     pub event: serde_json::Value,
 }
 
+/// Where in a listing to carry on from. Lists run oldest first; the cursor `newest` starts at the
+/// other end instead, and the cursors that follow from it keep going backwards.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Position {
+    After(Option<Uuid>),
+    Before(Option<Uuid>),
+}
+
+impl Position {
+    pub fn parse(cursor: Option<&str>) -> Result<Position, StoreError> {
+        let id = |s: &str| Uuid::parse(s).map(Some).map_err(|_| StoreError::BadCursor);
+        match cursor {
+            None | Some("") => Ok(Position::After(None)),
+            Some("newest") => Ok(Position::Before(None)),
+            Some(c) => match c.strip_prefix("before:") {
+                Some(c) => id(c).map(Position::Before),
+                None => id(c).map(Position::After),
+            },
+        }
+    }
+
+    /// The cursor for whatever follows `id`.
+    pub fn next(&self, id: &str) -> String {
+        match self {
+            Position::After(_) => id.to_string(),
+            Position::Before(_) => format!("before:{id}"),
+        }
+    }
+
+    /// The SQL comparison and order that go with this direction, and the id to compare against.
+    fn sql(&self) -> (&'static str, &'static str, Uuid) {
+        const LAST: &str = "ffffffff-ffff-7fff-bfff-ffffffffffff";
+        const FIRST: &str = "00000000-0000-7000-8000-000000000000";
+        let end = |s| Uuid::parse(s).expect("valid UUIDv7");
+        match self {
+            Position::After(id) => (">", "ASC", id.unwrap_or_else(|| end(FIRST))),
+            Position::Before(id) => ("<", "DESC", id.unwrap_or_else(|| end(LAST))),
+        }
+    }
+}
+
 /// A page of a cursor-paginated listing (Volume 4 pagination: `{items, next_cursor}`).
 pub struct Page<T> {
     pub items: Vec<T>,
@@ -112,6 +153,8 @@ pub struct Page<T> {
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
+    #[error("the cursor is not one this server gave out")]
+    BadCursor,
     #[error("optimistic-concurrency conflict on {entity} {id}: expected version {expected}")]
     VersionConflict {
         entity: &'static str,
@@ -216,6 +259,7 @@ pub trait Store: Send + Sync {
         limit: usize,
         cursor: Option<String>,
     ) -> Result<Page<RingGroup>, StoreError>;
+    async fn delete_queue(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError>;
     async fn delete_ring_group(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError>;
 
     // Per-extension forwarding / follow-me rules — config CRUD, tenant-scoped.

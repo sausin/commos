@@ -117,6 +117,19 @@ impl AdminAuth {
         self.attempts.lock().expect("admin attempts mutex").remove(&ip);
     }
 
+    /// Start a session for somebody who has already proved they know the password.
+    pub fn start_session(&self) -> String {
+        // Opaque 256-bit token from two UUIDv7s (getrandom-backed via the uuid crate);
+        // dashes stripped so it is a single hex-ish opaque string with no structure to
+        // parse or guess. ~148 bits of randomness, which is ample for a session token.
+        let token = format!("{}{}", Uuid::now_v7(), Uuid::now_v7()).replace('-', "");
+        let now = now_unix();
+        let mut sessions = self.sessions.lock().expect("admin session mutex not poisoned");
+        sessions.retain(|_, &mut exp| exp > now);
+        sessions.insert(token.clone(), now + SESSION_TTL_SECS);
+        token
+    }
+
     /// Attempt a login. On a constant-time match against the configured password hash, mint a
     /// fresh opaque token, store it with a 12h expiry, and return it. Returns `None` if no
     /// password is configured (dev mode) or the password does not match.
@@ -126,14 +139,7 @@ impl AdminAuth {
         if !constant_time_eq_bytes(&presented, configured) {
             return None;
         }
-        // Opaque 256-bit token from two UUIDv7s (getrandom-backed via the uuid crate);
-        // dashes stripped so it is a single hex-ish opaque string with no structure to
-        // parse or guess. ~148 bits of randomness, which is ample for a session token.
-        let token = format!("{}{}", Uuid::now_v7(), Uuid::now_v7()).replace('-', "");
-        let expires = now_unix() + SESSION_TTL_SECS;
-        let mut sessions = self.sessions.lock().expect("admin session mutex not poisoned");
-        sessions.insert(token.clone(), expires);
-        Some(token)
+        Some(self.start_session())
     }
 
     /// Constant-time check of a plaintext password against the configured one **without** minting

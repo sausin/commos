@@ -114,6 +114,8 @@ data_dir: "."   # SQLite DB (commos.db) + local object store live here. Use an a
 
 # ── Dialplan ─────────────────────────────────────────────────────────────────
 default_country_code: "1"    # digits, no '+'. National vs international classification for trunk routing / E.164.
+# emergency_numbers: ["117"]  # Extra numbers that call the emergency services, besides those of default_country_code
+#                             # (911, 112, 999…). They go straight out through a trunk, whatever else is configured.
 allow_international:   false  # permit dialing outside default_country_code.
 # max_concurrent_calls: 100  # per-tenant in-progress-call cap. Unset → no cap.
 

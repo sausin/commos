@@ -12,11 +12,13 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use commos_core::common::Uuid;
-use commos_core::entities::queue::{Queue, QueueStrategy};
+use commos_core::entities::queue::Queue;
 
+use super::admin::AdminContext;
 use super::auth::TenantContext;
 use super::problem::Problem;
 use crate::control::agents::{Assignment, EnqueueError};
+use crate::control::queue::QueueInput;
 use crate::state::AppState;
 
 /// Query params for `list_queues` (OpenAPI `Limit` default 50 / max 200, `Cursor`).
@@ -50,45 +52,61 @@ pub async fn list_queues(
     }))
 }
 
-/// Body for `create_queue`. Server-managed fields (id, version, timestamps) are assigned by
-/// the platform; a client supplies only intent.
-#[derive(Deserialize)]
-pub struct CreateQueue {
-    pub strategy: QueueStrategy,
-    #[serde(default)]
-    pub members: Vec<String>,
-    pub sla_seconds: Option<i64>,
-    pub max_wait_ms: Option<i64>,
-    pub overflow_ref: Option<String>,
+/// Bound the member set so a single request cannot store an unbounded blob.
+fn check(q: &QueueInput) -> Result<(), Problem> {
+    if q.members.len() > 1024 {
+        return Err(Problem::bad_request("members must be at most 1024 entries"));
+    }
+    if q.members.iter().chain(&q.overflow_ref).chain(&q.label).any(|m| m.len() > 512) {
+        return Err(Problem::bad_request("each member, overflow_ref and label must be at most 512 characters"));
+    }
+    Ok(())
 }
 
 /// `POST /v1/queues` — create a Queue.
 pub async fn create_queue(
     State(st): State<AppState>,
     tenant: TenantContext,
-    Json(body): Json<CreateQueue>,
+    Json(body): Json<QueueInput>,
 ) -> Result<impl IntoResponse, Problem> {
-    // Bound the member set so a single request cannot store an unbounded blob.
-    if body.members.len() > 1024 {
-        return Err(Problem::bad_request("members must be at most 1024 entries"));
-    }
-    if body.members.iter().any(|m| m.len() > 512) {
-        return Err(Problem::bad_request("each member ref must be at most 512 characters"));
-    }
+    check(&body)?;
     let queue = st
         .queues
-        .create_queue(
-            tenant.tenant_id,
-            body.strategy,
-            body.members,
-            body.sla_seconds,
-            body.max_wait_ms,
-            body.overflow_ref,
-        )
+        .create_queue(tenant.tenant_id, body)
         .await
         .map_err(|e| Problem::internal(e.to_string()))?;
 
     Ok((StatusCode::CREATED, Json(queue)))
+}
+
+/// `PATCH /v1/queues/{id}` — full replace of the mutable fields.
+pub async fn patch_queue(
+    State(st): State<AppState>,
+    admin: AdminContext,
+    Path(id): Path<String>,
+    Json(body): Json<QueueInput>,
+) -> Result<Json<Queue>, Problem> {
+    check(&body)?;
+    let id = Uuid::parse(&id).map_err(|_| Problem::bad_request("id is not a valid UUIDv7"))?;
+    match st.queues.update_queue(admin.tenant_id, id, body).await {
+        Ok(Some(q)) => Ok(Json(q)),
+        Ok(None) => Err(Problem::not_found("no such queue")),
+        Err(e) => Err(Problem::internal(e.to_string())),
+    }
+}
+
+/// `DELETE /v1/queues/{id}`
+pub async fn delete_queue(
+    State(st): State<AppState>,
+    admin: AdminContext,
+    Path(id): Path<String>,
+) -> Result<StatusCode, Problem> {
+    let id = Uuid::parse(&id).map_err(|_| Problem::bad_request("id is not a valid UUIDv7"))?;
+    match st.queues.delete_queue(admin.tenant_id, id).await {
+        Ok(true) => Ok(StatusCode::NO_CONTENT),
+        Ok(false) => Err(Problem::not_found("no such queue")),
+        Err(e) => Err(Problem::internal(e.to_string())),
+    }
 }
 
 /// `GET /v1/queues/{id}`

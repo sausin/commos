@@ -37,7 +37,7 @@ use commos_core::entities::video_room::VideoRoom;
 use commos_core::entities::voicemail::Voicemail;
 use commos_core::entities::webhook::Webhook;
 
-use super::{OutboxRecord, Page, Store, StoreError, Tx};
+use super::{OutboxRecord, Page, Position, Store, StoreError, Tx};
 
 /// Deserialise an entity from its `data` jsonb column (the lossless contract image).
 fn entity_from_row<T: serde::de::DeserializeOwned>(
@@ -354,43 +354,36 @@ impl PgStore {
     /// Keyset-paginated read of a messaging entity table (`table` is a fixed literal from
     /// this module, never caller input). UUIDv7 ids sort by creation time, so `id > cursor`
     /// resumes strictly after the last row — the same stable cursor as `list_calls`.
-    async fn list_entities<T: serde::de::DeserializeOwned>(
+    async fn page<T: serde::de::DeserializeOwned>(
         &self,
         table: &str,
         tenant: Uuid,
         limit: usize,
         cursor: Option<String>,
-    ) -> Result<Vec<T>, StoreError> {
-        let limit_i = limit as i64;
-        let rows = match cursor {
-            Some(c) => {
-                let cur = uuid::Uuid::parse_str(&c)
-                    .map_err(|_| StoreError::Backend("invalid cursor".into()))?;
-                let sql = format!(
-                    "SELECT data FROM {table} WHERE tenant_id = $1 AND id > $2 \
-                     ORDER BY id ASC LIMIT $3"
-                );
-                sqlx::query(&sql)
-                    .bind(tenant.as_uuid())
-                    .bind(cur)
-                    .bind(limit_i)
-                    .fetch_all(&self.pool)
-                    .await
+    ) -> Result<Page<T>, StoreError> {
+        // UUIDv7 ids sort by creation time, so comparing them is a stable keyset.
+        let position = Position::parse(cursor.as_deref())?;
+        let (cmp, order, from) = position.sql();
+        let sql = format!(
+            "SELECT id, data FROM {table} WHERE tenant_id = $1 AND id {cmp} $2 ORDER BY id {order} LIMIT $3"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(tenant.as_uuid())
+            .bind(from.as_uuid())
+            .bind(limit as i64)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(be)?;
+        let items = rows.iter().map(entity_from_row).collect::<Result<Vec<T>, _>>()?;
+        // Offer a cursor only when the page was full (more may remain).
+        let next_cursor = match rows.last() {
+            Some(r) if items.len() == limit => {
+                let id: uuid::Uuid = r.try_get("id").map_err(be)?;
+                Some(position.next(&id.to_string()))
             }
-            None => {
-                let sql = format!(
-                    "SELECT data FROM {table} WHERE tenant_id = $1 ORDER BY id ASC LIMIT $2"
-                );
-                sqlx::query(&sql)
-                    .bind(tenant.as_uuid())
-                    .bind(limit_i)
-                    .fetch_all(&self.pool)
-                    .await
-            }
-        }
-        .map_err(be)?;
-
-        rows.iter().map(entity_from_row).collect()
+            _ => None,
+        };
+        Ok(Page { items, next_cursor })
     }
 }
 
@@ -719,44 +712,7 @@ impl Store for PgStore {
         limit: usize,
         cursor: Option<String>,
     ) -> Result<Page<Call>, StoreError> {
-        // UUIDv7 ids sort by creation time, so `id > cursor` resumes strictly after the last
-        // row returned — a stable keyset cursor.
-        let limit_i = limit as i64;
-        let rows = match cursor {
-            Some(c) => {
-                let cur = uuid::Uuid::parse_str(&c)
-                    .map_err(|_| StoreError::Backend("invalid cursor".into()))?;
-                sqlx::query(
-                    "SELECT data FROM calls WHERE tenant_id = $1 AND id > $2 \
-                     ORDER BY id ASC LIMIT $3",
-                )
-                .bind(tenant.as_uuid())
-                .bind(cur)
-                .bind(limit_i)
-                .fetch_all(&self.pool)
-                .await
-            }
-            None => {
-                sqlx::query("SELECT data FROM calls WHERE tenant_id = $1 ORDER BY id ASC LIMIT $2")
-                    .bind(tenant.as_uuid())
-                    .bind(limit_i)
-                    .fetch_all(&self.pool)
-                    .await
-            }
-        }
-        .map_err(be)?;
-
-        let items = rows
-            .iter()
-            .map(Self::call_from_row)
-            .collect::<Result<Vec<_>, _>>()?;
-        // Offer a cursor only when the page was full (more may remain).
-        let next_cursor = if items.len() == limit {
-            items.last().map(|c| c.base.id.to_string())
-        } else {
-            None
-        };
-        Ok(Page { items, next_cursor })
+        self.page("calls", tenant, limit, cursor).await
     }
 
     async fn get_channel(&self, tenant: Uuid, id: Uuid) -> Result<Option<Channel>, StoreError> {
@@ -775,15 +731,7 @@ impl Store for PgStore {
         limit: usize,
         cursor: Option<String>,
     ) -> Result<Page<Channel>, StoreError> {
-        let items = self
-            .list_entities::<Channel>("channels", tenant, limit, cursor)
-            .await?;
-        let next_cursor = if items.len() == limit {
-            items.last().map(|c| c.base.id.to_string())
-        } else {
-            None
-        };
-        Ok(Page { items, next_cursor })
+        self.page("channels", tenant, limit, cursor).await
     }
 
     async fn get_thread(&self, tenant: Uuid, id: Uuid) -> Result<Option<Thread>, StoreError> {
@@ -802,15 +750,7 @@ impl Store for PgStore {
         limit: usize,
         cursor: Option<String>,
     ) -> Result<Page<Thread>, StoreError> {
-        let items = self
-            .list_entities::<Thread>("threads", tenant, limit, cursor)
-            .await?;
-        let next_cursor = if items.len() == limit {
-            items.last().map(|t| t.base.id.to_string())
-        } else {
-            None
-        };
-        Ok(Page { items, next_cursor })
+        self.page("threads", tenant, limit, cursor).await
     }
 
     async fn get_message(&self, tenant: Uuid, id: Uuid) -> Result<Option<Message>, StoreError> {
@@ -829,15 +769,7 @@ impl Store for PgStore {
         limit: usize,
         cursor: Option<String>,
     ) -> Result<Page<Message>, StoreError> {
-        let items = self
-            .list_entities::<Message>("messages", tenant, limit, cursor)
-            .await?;
-        let next_cursor = if items.len() == limit {
-            items.last().map(|m| m.base.id.to_string())
-        } else {
-            None
-        };
-        Ok(Page { items, next_cursor })
+        self.page("messages", tenant, limit, cursor).await
     }
 
     async fn get_video_room(
@@ -860,15 +792,7 @@ impl Store for PgStore {
         limit: usize,
         cursor: Option<String>,
     ) -> Result<Page<VideoRoom>, StoreError> {
-        let items = self
-            .list_entities::<VideoRoom>("video_rooms", tenant, limit, cursor)
-            .await?;
-        let next_cursor = if items.len() == limit {
-            items.last().map(|v| v.base.id.to_string())
-        } else {
-            None
-        };
-        Ok(Page { items, next_cursor })
+        self.page("video_rooms", tenant, limit, cursor).await
     }
 
     async fn get_presence(
@@ -891,15 +815,7 @@ impl Store for PgStore {
         limit: usize,
         cursor: Option<String>,
     ) -> Result<Page<PresenceState>, StoreError> {
-        let items = self
-            .list_entities::<PresenceState>("presence", tenant, limit, cursor)
-            .await?;
-        let next_cursor = if items.len() == limit {
-            items.last().map(|p| p.base.id.to_string())
-        } else {
-            None
-        };
-        Ok(Page { items, next_cursor })
+        self.page("presence", tenant, limit, cursor).await
     }
 
     async fn get_cdr(&self, tenant: Uuid, id: Uuid) -> Result<Option<Cdr>, StoreError> {
@@ -913,13 +829,7 @@ impl Store for PgStore {
     }
 
     async fn list_cdrs(&self, tenant: Uuid, limit: usize, cursor: Option<String>) -> Result<Page<Cdr>, StoreError> {
-        let items = self.list_entities::<Cdr>("cdrs", tenant, limit, cursor).await?;
-        let next_cursor = if items.len() == limit {
-            items.last().map(|c| c.base.id.to_string())
-        } else {
-            None
-        };
-        Ok(Page { items, next_cursor })
+        self.page("cdrs", tenant, limit, cursor).await
     }
 
     async fn get_queue(&self, tenant: Uuid, id: Uuid) -> Result<Option<Queue>, StoreError> {
@@ -933,13 +843,7 @@ impl Store for PgStore {
     }
 
     async fn list_queues(&self, tenant: Uuid, limit: usize, cursor: Option<String>) -> Result<Page<Queue>, StoreError> {
-        let items = self.list_entities::<Queue>("queues", tenant, limit, cursor).await?;
-        let next_cursor = if items.len() == limit {
-            items.last().map(|q| q.base.id.to_string())
-        } else {
-            None
-        };
-        Ok(Page { items, next_cursor })
+        self.page("queues", tenant, limit, cursor).await
     }
 
     async fn get_ring_group(&self, tenant: Uuid, id: Uuid) -> Result<Option<RingGroup>, StoreError> {
@@ -949,13 +853,13 @@ impl Store for PgStore {
         row.as_ref().map(entity_from_row).transpose()
     }
     async fn list_ring_groups(&self, tenant: Uuid, limit: usize, cursor: Option<String>) -> Result<Page<RingGroup>, StoreError> {
-        let items = self.list_entities::<RingGroup>("ring_groups", tenant, limit, cursor).await?;
-        let next_cursor = if items.len() == limit {
-            items.last().map(|rg| rg.base.id.to_string())
-        } else {
-            None
-        };
-        Ok(Page { items, next_cursor })
+        self.page("ring_groups", tenant, limit, cursor).await
+    }
+    async fn delete_queue(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
+        let res = sqlx::query("DELETE FROM queues WHERE tenant_id = $1 AND id = $2")
+            .bind(tenant.as_uuid()).bind(id.as_uuid())
+            .execute(&self.pool).await.map_err(be)?;
+        Ok(res.rows_affected() > 0)
     }
     async fn delete_ring_group(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
         let res = sqlx::query("DELETE FROM ring_groups WHERE tenant_id = $1 AND id = $2")
@@ -971,13 +875,7 @@ impl Store for PgStore {
         row.as_ref().map(entity_from_row).transpose()
     }
     async fn list_forwardings(&self, tenant: Uuid, limit: usize, cursor: Option<String>) -> Result<Page<Forwarding>, StoreError> {
-        let items = self.list_entities::<Forwarding>("forwardings", tenant, limit, cursor).await?;
-        let next_cursor = if items.len() == limit {
-            items.last().map(|f| f.base.id.to_string())
-        } else {
-            None
-        };
-        Ok(Page { items, next_cursor })
+        self.page("forwardings", tenant, limit, cursor).await
     }
     async fn delete_forwarding(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
         let res = sqlx::query("DELETE FROM forwardings WHERE tenant_id = $1 AND id = $2")
@@ -993,9 +891,7 @@ impl Store for PgStore {
         row.as_ref().map(entity_from_row).transpose()
     }
     async fn list_call_flows(&self, tenant: Uuid, limit: usize, cursor: Option<String>) -> Result<Page<CallFlow>, StoreError> {
-        let items = self.list_entities::<CallFlow>("call_flows", tenant, limit, cursor).await?;
-        let next_cursor = if items.len() == limit { items.last().map(|c| c.base.id.to_string()) } else { None };
-        Ok(Page { items, next_cursor })
+        self.page("call_flows", tenant, limit, cursor).await
     }
 
     async fn get_ivr(&self, tenant: Uuid, id: Uuid) -> Result<Option<Ivr>, StoreError> {
@@ -1005,9 +901,7 @@ impl Store for PgStore {
         row.as_ref().map(entity_from_row).transpose()
     }
     async fn list_ivrs(&self, tenant: Uuid, limit: usize, cursor: Option<String>) -> Result<Page<Ivr>, StoreError> {
-        let items = self.list_entities::<Ivr>("ivrs", tenant, limit, cursor).await?;
-        let next_cursor = if items.len() == limit { items.last().map(|i| i.base.id.to_string()) } else { None };
-        Ok(Page { items, next_cursor })
+        self.page("ivrs", tenant, limit, cursor).await
     }
     async fn delete_ivr(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
         let res = sqlx::query("DELETE FROM ivrs WHERE tenant_id = $1 AND id = $2")
@@ -1039,9 +933,7 @@ impl Store for PgStore {
         row.as_ref().map(entity_from_row).transpose()
     }
     async fn list_carriers(&self, tenant: Uuid, limit: usize, cursor: Option<String>) -> Result<Page<Carrier>, StoreError> {
-        let items = self.list_entities::<Carrier>("carriers", tenant, limit, cursor).await?;
-        let next_cursor = if items.len() == limit { items.last().map(|c| c.base.id.to_string()) } else { None };
-        Ok(Page { items, next_cursor })
+        self.page("carriers", tenant, limit, cursor).await
     }
     async fn delete_carrier(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
         let res = sqlx::query("DELETE FROM carriers WHERE tenant_id = $1 AND id = $2")
@@ -1055,9 +947,7 @@ impl Store for PgStore {
         row.as_ref().map(entity_from_row).transpose()
     }
     async fn list_gateways(&self, tenant: Uuid, limit: usize, cursor: Option<String>) -> Result<Page<Gateway>, StoreError> {
-        let items = self.list_entities::<Gateway>("gateways", tenant, limit, cursor).await?;
-        let next_cursor = if items.len() == limit { items.last().map(|g| g.base.id.to_string()) } else { None };
-        Ok(Page { items, next_cursor })
+        self.page("gateways", tenant, limit, cursor).await
     }
     async fn delete_gateway(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
         let res = sqlx::query("DELETE FROM gateways WHERE tenant_id = $1 AND id = $2")
@@ -1071,9 +961,7 @@ impl Store for PgStore {
         row.as_ref().map(entity_from_row).transpose()
     }
     async fn list_trunks(&self, tenant: Uuid, limit: usize, cursor: Option<String>) -> Result<Page<Trunk>, StoreError> {
-        let items = self.list_entities::<Trunk>("trunks", tenant, limit, cursor).await?;
-        let next_cursor = if items.len() == limit { items.last().map(|t| t.base.id.to_string()) } else { None };
-        Ok(Page { items, next_cursor })
+        self.page("trunks", tenant, limit, cursor).await
     }
     async fn delete_trunk(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
         let res = sqlx::query("DELETE FROM trunks WHERE tenant_id = $1 AND id = $2")
@@ -1087,9 +975,7 @@ impl Store for PgStore {
         row.as_ref().map(entity_from_row).transpose()
     }
     async fn list_dids(&self, tenant: Uuid, limit: usize, cursor: Option<String>) -> Result<Page<Did>, StoreError> {
-        let items = self.list_entities::<Did>("dids", tenant, limit, cursor).await?;
-        let next_cursor = if items.len() == limit { items.last().map(|d| d.base.id.to_string()) } else { None };
-        Ok(Page { items, next_cursor })
+        self.page("dids", tenant, limit, cursor).await
     }
     async fn delete_did(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
         let res = sqlx::query("DELETE FROM dids WHERE tenant_id = $1 AND id = $2")
@@ -1104,9 +990,7 @@ impl Store for PgStore {
         row.as_ref().map(entity_from_row).transpose()
     }
     async fn list_users(&self, tenant: Uuid, limit: usize, cursor: Option<String>) -> Result<Page<User>, StoreError> {
-        let items = self.list_entities::<User>("users", tenant, limit, cursor).await?;
-        let next_cursor = if items.len() == limit { items.last().map(|u| u.base.id.to_string()) } else { None };
-        Ok(Page { items, next_cursor })
+        self.page("users", tenant, limit, cursor).await
     }
 
     async fn get_extension(&self, tenant: Uuid, id: Uuid) -> Result<Option<Extension>, StoreError> {
@@ -1116,9 +1000,7 @@ impl Store for PgStore {
         row.as_ref().map(entity_from_row).transpose()
     }
     async fn list_extensions(&self, tenant: Uuid, limit: usize, cursor: Option<String>) -> Result<Page<Extension>, StoreError> {
-        let items = self.list_entities::<Extension>("extensions", tenant, limit, cursor).await?;
-        let next_cursor = if items.len() == limit { items.last().map(|e| e.base.id.to_string()) } else { None };
-        Ok(Page { items, next_cursor })
+        self.page("extensions", tenant, limit, cursor).await
     }
 
     async fn get_device(&self, tenant: Uuid, id: Uuid) -> Result<Option<Device>, StoreError> {
@@ -1128,9 +1010,7 @@ impl Store for PgStore {
         row.as_ref().map(entity_from_row).transpose()
     }
     async fn list_devices(&self, tenant: Uuid, limit: usize, cursor: Option<String>) -> Result<Page<Device>, StoreError> {
-        let items = self.list_entities::<Device>("devices", tenant, limit, cursor).await?;
-        let next_cursor = if items.len() == limit { items.last().map(|d| d.base.id.to_string()) } else { None };
-        Ok(Page { items, next_cursor })
+        self.page("devices", tenant, limit, cursor).await
     }
 
     async fn get_route(&self, tenant: Uuid, id: Uuid) -> Result<Option<Route>, StoreError> {
@@ -1140,9 +1020,7 @@ impl Store for PgStore {
         row.as_ref().map(entity_from_row).transpose()
     }
     async fn list_routes(&self, tenant: Uuid, limit: usize, cursor: Option<String>) -> Result<Page<Route>, StoreError> {
-        let items = self.list_entities::<Route>("routes", tenant, limit, cursor).await?;
-        let next_cursor = if items.len() == limit { items.last().map(|r| r.base.id.to_string()) } else { None };
-        Ok(Page { items, next_cursor })
+        self.page("routes", tenant, limit, cursor).await
     }
 
     async fn delete_extension(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
@@ -1165,9 +1043,7 @@ impl Store for PgStore {
         row.as_ref().map(entity_from_row).transpose()
     }
     async fn list_webhooks(&self, tenant: Uuid, limit: usize, cursor: Option<String>) -> Result<Page<Webhook>, StoreError> {
-        let items = self.list_entities::<Webhook>("webhooks", tenant, limit, cursor).await?;
-        let next_cursor = if items.len() == limit { items.last().map(|w| w.base.id.to_string()) } else { None };
-        Ok(Page { items, next_cursor })
+        self.page("webhooks", tenant, limit, cursor).await
     }
     async fn delete_webhook(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
         let res = sqlx::query("DELETE FROM webhooks WHERE tenant_id = $1 AND id = $2")
@@ -1183,9 +1059,7 @@ impl Store for PgStore {
         row.as_ref().map(entity_from_row).transpose()
     }
     async fn list_objects(&self, tenant: Uuid, limit: usize, cursor: Option<String>) -> Result<Page<Object>, StoreError> {
-        let items = self.list_entities::<Object>("objects", tenant, limit, cursor).await?;
-        let next_cursor = if items.len() == limit { items.last().map(|o| o.base.id.to_string()) } else { None };
-        Ok(Page { items, next_cursor })
+        self.page("objects", tenant, limit, cursor).await
     }
     async fn delete_object(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
         let res = sqlx::query("DELETE FROM objects WHERE tenant_id = $1 AND id = $2")
@@ -1201,9 +1075,7 @@ impl Store for PgStore {
         row.as_ref().map(entity_from_row).transpose()
     }
     async fn list_recordings(&self, tenant: Uuid, limit: usize, cursor: Option<String>) -> Result<Page<Recording>, StoreError> {
-        let items = self.list_entities::<Recording>("recordings", tenant, limit, cursor).await?;
-        let next_cursor = if items.len() == limit { items.last().map(|r| r.base.id.to_string()) } else { None };
-        Ok(Page { items, next_cursor })
+        self.page("recordings", tenant, limit, cursor).await
     }
 
     async fn oldest_recordings(&self, after: Option<Uuid>, limit: usize) -> Result<Vec<Recording>, StoreError> {
@@ -1227,9 +1099,7 @@ impl Store for PgStore {
         row.as_ref().map(entity_from_row).transpose()
     }
     async fn list_voicemails(&self, tenant: Uuid, limit: usize, cursor: Option<String>) -> Result<Page<Voicemail>, StoreError> {
-        let items = self.list_entities::<Voicemail>("voicemails", tenant, limit, cursor).await?;
-        let next_cursor = if items.len() == limit { items.last().map(|r| r.base.id.to_string()) } else { None };
-        Ok(Page { items, next_cursor })
+        self.page("voicemails", tenant, limit, cursor).await
     }
     async fn delete_voicemail(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
         let res = sqlx::query("DELETE FROM voicemails WHERE tenant_id = $1 AND id = $2")

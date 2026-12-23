@@ -1,0 +1,600 @@
+"use strict";
+
+// ---- helpers ---------------------------------------------------------------------------------
+
+const $ = (id) => document.getElementById(id);
+
+/** Make an element. Text is always text, never markup. */
+function h(tag, attrs, ...kids) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k.startsWith("on")) n.addEventListener(k.slice(2), v);
+    else if (k === "value" || k === "checked") n[k] = v;
+    else n.setAttribute(k === "cls" ? "class" : k, v === true ? "" : v);
+  }
+  n.append(...kids.flat(9).filter((k) => k != null && k !== false));
+  return n;
+}
+
+async function api(method, path, body, type) {
+  const headers = { Authorization: "Bearer " + TOKEN };
+  if (body !== undefined) headers["Content-Type"] = type || "application/json";
+  const r = await fetch(path.startsWith("/_") || path === "/info" ? path : "/v1" + path, {
+    method, headers, body: body === undefined ? undefined : type ? body : JSON.stringify(body),
+  });
+  if (r.status === 401 && TOKEN.startsWith("admin:")) { location.reload(); throw new Error("Signing in again…"); }
+  if (!r.ok) {
+    const p = await r.json().catch(() => ({}));
+    throw new Error(p.detail || p.title || "The server said " + r.status);
+  }
+  if (r.status === 204) return null;
+  return (r.headers.get("content-type") || "").includes("json") ? r.json() : r.blob();
+}
+
+/** Every item of a list, across pages. */
+async function all(path) {
+  let items = [], cursor = null;
+  do {
+    const p = await api("GET", path + "?limit=200" + (cursor ? "&cursor=" + encodeURIComponent(cursor) : ""));
+    items = items.concat(p.items || []);
+    cursor = p.next_cursor;
+  } while (cursor && items.length < 2000);
+  return items;
+}
+
+/** What has been fetched, by name. Sections say which they need. */
+const D = {};
+const SOURCES = {
+  extensions: "/extensions", routes: "/routes", devices: "/devices", groups: "/ring-groups", queues: "/queues",
+  menus: "/ivrs", forwardings: "/forwardings", carriers: "/carriers", gateways: "/gateways", trunks: "/trunks",
+  dids: "/dids", registrations: "/registrations",
+};
+async function need(...names) {
+  await Promise.all(names.map(async (n) => {
+    D[n] = SOURCES[n] ? await all(SOURCES[n]) : (await api("GET", { calls: "/calls", voicemails: "/voicemails", recordings: "/recordings" }[n] + "?limit=100&cursor=newest")).items;
+  }));
+}
+
+let toastTimer;
+function toast(msg, bad) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.className = "toast show" + (bad ? " bad" : "");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (t.className = "toast"), bad ? 7000 : 3000);
+}
+
+/** A button that does something, shows if it failed, and refreshes the page. */
+function button(label, act, cls) {
+  const b = h("button", { type: "button", cls, onclick: async () => {
+    b.disabled = true;
+    try { const said = await act(); if (said) toast(said); if (said !== false) await show(); }
+    catch (e) { toast(e.message, true); }
+    b.disabled = false;
+  } }, label);
+  return b;
+}
+/** A button that only opens something. */
+const opens = (label, act, cls) => h("button", { type: "button", cls, onclick: () => Promise.resolve(act()).catch((e) => toast(e.message, true)) }, label);
+const removes = (what, act) => button("Delete", async () => {
+  if (!confirm("Delete " + what + "?")) return false;
+  await act();
+  return "Deleted";
+}, "danger");
+
+function badge(text, colour) {
+  const c = "var(--" + colour + ")";
+  return h("span", { cls: "badge", style: `color:${c};border-color:color-mix(in srgb,${c} 45%,transparent);background:color-mix(in srgb,${c} 13%,transparent)` }, text);
+}
+
+const time = (v) => {
+  const d = new Date(v), today = new Date().toDateString() === d.toDateString();
+  return d.toLocaleString([], today ? { hour: "2-digit", minute: "2-digit" } : { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+};
+const duration = (ms) => { const s = Math.max(0, Math.round(ms / 1000)); return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0"); };
+
+function card(title, hint, acts, ...body) {
+  return h("section", { cls: "card" },
+    h("div", { cls: "head" }, h("div", null, h("h2", null, title), hint && h("p", { cls: "hint" }, hint)), h("div", { cls: "acts" }, acts)), body);
+}
+function row({ num, title, sub, badges, acts }) {
+  return h("div", { cls: "row" }, num != null && h("div", { cls: "num" }, num),
+    h("div", { cls: "main" }, h("div", { cls: "t" }, title), sub && h("div", { cls: "s" }, sub)), badges, h("div", { cls: "acts" }, acts));
+}
+const list = (items, one, none) => items.length ? h("div", { cls: "scroll" }, items.map(one)) : h("div", { cls: "empty" }, none);
+
+/** A form in a dialog. `fields` are elements made by `field`; `save` gets nothing and reads them. */
+function form(title, hint, fields, save, saveLabel) {
+  const dlg = $("dlg"), problem = h("div", { cls: "problem", role: "alert" });
+  const ok = h("button", { type: "submit", cls: "primary" }, saveLabel || "Save");
+  dlg.replaceChildren(h("form", { onsubmit: async (ev) => {
+    ev.preventDefault();
+    ok.disabled = true; problem.textContent = "";
+    try { const said = await save(); dlg.close(); toast(typeof said === "string" ? said : "Saved"); await show(); }
+    catch (e) { problem.textContent = e.message; }
+    ok.disabled = false;
+  } }, h("h3", null, title), hint && h("p", { cls: "hint" }, hint), fields, problem,
+    h("div", { cls: "formacts" }, h("button", { type: "button", onclick: () => dlg.close() }, "Cancel"), save && ok)));
+  dlg.showModal();
+}
+let fieldId = 0;
+function field(label, input, help) {
+  const id = "f" + ++fieldId;
+  (input.matches("input,select,textarea") ? input : input.querySelector("input,select,textarea") || input).id = id;
+  return h("div", { cls: "field" }, h("label", { for: id }, label), input, help && h("div", { cls: "help" }, help));
+}
+const text = (value, attrs) => h("input", { value: value == null ? "" : value, ...attrs });
+const choice = (value, options) => {
+  const s = h("select", null, options.map(([v, t]) => h("option", { value: v }, t)));
+  s.value = value == null ? options[0][0] : value;
+  return s;
+};
+const tick = (label, on) => { const i = h("input", { type: "checkbox", checked: !!on }); const l = h("label", { cls: "check" }, i, label); l.box = i; return l; };
+
+// ---- where calls go --------------------------------------------------------------------------
+
+const PLACES = ["extensions", "groups", "queues", "menus"];
+const named = (x, what) => x.label || what + " " + x.id.slice(-4);
+const extName = (n) => { const e = (D.extensions || []).find((x) => x.number === n); return e && e.label ? e.label + " (" + n + ")" : n; };
+const user = (ref) => String(ref || "").replace(/^[a-z]+:/i, "").replace(/^\+?([^@]*)@.*$/, (m) => m.split("@")[0]);
+
+/** A `destination_ref` in words. */
+function where(ref) {
+  if (!ref) return "nowhere";
+  const [kind, rest] = ref.includes(":") ? [ref.slice(0, ref.indexOf(":")).toLowerCase(), ref.slice(ref.indexOf(":") + 1)] : ["sip", ref];
+  const find = (l, what) => { const x = (D[l] || []).find((y) => y.id === rest); return x ? what + " “" + named(x, what) + "”" : "a deleted " + what.toLowerCase(); };
+  switch (kind) {
+    case "ringgroup": return find("groups", "Group");
+    case "queue": return find("queues", "Queue");
+    case "ivr": return find("menus", "Menu");
+    case "voicemail": return rest ? "Voicemail of " + extName(user(rest)) : "Voicemail";
+    case "external": case "tel": return "Outside number " + rest;
+    case "hangup": return "Hang up";
+    default: return extName(user(ref));
+  }
+}
+
+/** Choose where a call goes. `.ref()` is the `destination_ref`, or "" for none. */
+function destination(value, { none, only } = {}) {
+  const groups = [
+    ["People", D.extensions.map((e) => ["sip:" + e.number, extName(e.number)])],
+    ["Groups", D.groups.map((g) => ["ringgroup:" + g.id, named(g, "Group")])],
+    ["Queues", D.queues.map((q) => ["queue:" + q.id, named(q, "Queue")])],
+    ["Menus", D.menus.map((m) => ["ivr:" + m.id, named(m, "Menu")])],
+    ["Voicemail", D.extensions.map((e) => ["voicemail:" + e.number, "Voicemail of " + extName(e.number)])],
+  ].filter(([g, o]) => o.length && (!only || only.includes(g)));
+  const outside = text("", { type: "tel", placeholder: "+1 415 555 0100", "aria-label": "Outside number" });
+  const sel = h("select", { onchange: () => (outside.hidden = sel.value !== "external:") },
+    h("option", { value: "" }, none || "Choose…"),
+    groups.map(([g, o]) => h("optgroup", { label: g }, o.map(([v, t]) => h("option", { value: v }, t)))),
+    h("optgroup", { label: "Other" }, h("option", { value: "external:" }, "An outside number…"), !only && h("option", { value: "hangup" }, "Hang up")));
+  const v = value || "";
+  const same = groups.flatMap(([, o]) => o).find(([r]) => r === v || (r.startsWith("sip:") && r === "sip:" + user(v) && !/^(external|voicemail|ringgroup|queue|ivr|tel):/.test(v)));
+  if (/^(external|tel):/.test(v)) { sel.value = "external:"; outside.value = v.replace(/^\w+:/, ""); }
+  else if (same) sel.value = same[0];
+  else if (v === "hangup") sel.value = v;
+  else if (v) { sel.append(h("option", { value: v }, where(v))); sel.value = v; }
+  outside.hidden = sel.value !== "external:";
+  const box = h("div", null, sel, outside);
+  outside.style.marginTop = "8px";
+  box.ref = () => sel.value === "external:" ? (outside.value.trim() ? "external:" + outside.value.replace(/[^\d+]/g, "") : "") : sel.value;
+  return box;
+}
+function chosen(box, what) {
+  const r = box.ref();
+  if (!r) throw new Error("Choose " + what + ".");
+  return r;
+}
+
+/** An editable, ordered list of destinations. */
+function destinations(values, only) {
+  const box = h("div");
+  const add = (v) => {
+    const d = destination(v, { only });
+    const line = h("div", { cls: "line" }, d, h("button", { type: "button", "aria-label": "Remove", onclick: () => line.remove() }, "✕"));
+    d.style.flex = "1"; line.ref = d.ref;
+    box.insertBefore(line, more);
+  };
+  const more = h("button", { type: "button", onclick: () => add("") }, "+ Add");
+  box.append(more);
+  (values && values.length ? values : [""]).forEach(add);
+  box.refs = () => [...box.querySelectorAll(".line")].map((l) => l.ref()).filter(Boolean);
+  return box;
+}
+
+// ---- Now -------------------------------------------------------------------------------------
+
+const LIVE = { INITIATED: ["Connecting", "info"], RINGING: ["Ringing", "warn"], ANSWERED: ["Talking", "ok"], HELD: ["On hold", "purple"] };
+const DONE = { ENDED: ["Ended", "grey"], NO_ANSWER: ["No answer", "warn"], BUSY: ["Busy", "warn"], REJECTED: ["Refused", "err"], FAILED: ["Failed", "err"] };
+const WHY = {
+  NO_TRUNK: "no outside line is set up or working", POLICY: "not allowed by the calling rules", UNALLOCATED_NUMBER: "nobody has that number",
+  TRUNK_UNAVAILABLE: "the phone company did not respond", REFUSED_BY_CARRIER: "the phone company refused it", CALLER_OFFLINE: "that phone is not connected",
+  CALLER_DECLINED: "declined at the phone", NO_COMMON_CODEC: "the phones have no audio format in common", LOOP: "forwarding goes round in circles", INVALID_NUMBER: "not a valid number",
+};
+
+function placeCall(from) {
+  const a = choice(from, D.extensions.map((e) => [e.number, extName(e.number)]));
+  const b = destination("");
+  form("Place a call", "The first phone rings. When it is picked up, it calls the second.",
+    [field("Ring this phone", a), field("Then call", b)], async () => {
+      const to = chosen(b, "who to call");
+      await api("POST", "/calls", { direction: to.startsWith("external:") ? "OUTBOUND" : "INTERNAL", from_ref: "sip:" + a.value, to_ref: to });
+      return "Ringing " + extName(a.value);
+    }, "Call");
+}
+
+function transferCall(c) {
+  const to = destination(""), who = choice(c.to_ref, [[c.from_ref, where(c.from_ref) + " lets go"], [c.to_ref, where(c.to_ref) + " lets go"]]);
+  form("Transfer this call", null, [field("Send the call to", to), field("Who is done with the call?", who)], async () => {
+    await api("POST", `/calls/${c.id}/transfer`, { to_ref: chosen(to, "where to send the call"), from_ref: who.value });
+    return "Transferred";
+  }, "Transfer");
+}
+
+const callTitle = (c) => where(c.from_ref) + " → " + where(c.to_ref);
+
+async function nowTab() {
+  await need(...PLACES, "calls", "registrations", "gateways");
+  const live = D.calls.filter((c) => LIVE[c.state]);
+  const past = D.calls.filter((c) => DONE[c.state]);
+  const online = new Set(D.registrations.map((r) => user(r.aor)));
+  const missing = D.extensions.filter((e) => !online.has(e.number) && user(routeOf(e)) === e.number);
+  return [
+    !D.extensions.length && h("div", { cls: "notice" }, "No phones are set up yet. ", h("a", { href: "/onboarding" }, "Run the setup wizard"), " to find the phones on your network."),
+    card("Calls now", null, [D.extensions.length > 0 && opens("Place a call", () => placeCall(), "primary")],
+      list(live, (c) => row({
+        title: callTitle(c), sub: c.answered_at ? duration(Date.now() - new Date(c.answered_at)) : "since " + time(c.created_at),
+        badges: badge(...LIVE[c.state]),
+        acts: [
+          c.state === "ANSWERED" && button("Hold", () => api("POST", `/calls/${c.id}/hold`, {}).then(() => "On hold")),
+          c.state === "HELD" && button("Resume", () => api("POST", `/calls/${c.id}/resume`, {}).then(() => "Resumed")),
+          c.state !== "INITIATED" && opens("Transfer", () => transferCall(c)),
+          button("Hang up", () => api("POST", `/calls/${c.id}/hangup`, {}).then(() => "Hung up"), "danger"),
+        ],
+      }), "Nobody is on a call.")),
+    h("div", { cls: "two" },
+      card("Recent calls", null, null, list(past, (c) => row({
+        title: callTitle(c),
+        sub: [time(c.created_at), c.answered_at && c.ended_at && "talked " + duration(new Date(c.ended_at) - new Date(c.answered_at)), WHY[c.hangup_cause]].filter(Boolean).join(" · "),
+        badges: badge(...DONE[c.state]),
+      }), "No calls yet.")),
+      card("Phones", null, null, h("div", { cls: "scroll" },
+        D.extensions.length === 0 && h("div", { cls: "empty" }, "None yet."),
+        missing.map((e) => row({ num: e.number, title: e.label || "Extension " + e.number, sub: "Not connected: check that the phone has power and network", badges: badge("Offline", "err") })),
+        D.registrations.map((r) => row({ num: user(r.aor), title: ((D.extensions.find((e) => e.number === user(r.aor)) || {}).label) || "Extension " + user(r.aor), sub: r.user_agent || r.contact, badges: badge("Ready", "ok") }))))),
+  ];
+}
+
+// ---- People & phones -------------------------------------------------------------------------
+
+const routeOf = (e) => ((D.routes || []).find((r) => r.id === e.route_id) || {}).destination_ref || "sip:" + e.number;
+const FORWARD = [["OFF", "Off"], ["ALWAYS", "Always"], ["BUSY", "When busy"], ["NO_ANSWER", "When not answered"], ["UNAVAILABLE", "When the phone is off"]];
+
+function editExtension(e) {
+  const number = text(e && e.number, { required: true, inputmode: "numeric", pattern: "[0-9]{1,12}", title: "digits only" });
+  const label = text(e && e.label, { placeholder: "Front desk" });
+  const own = !e || user(routeOf(e)) === e.number;
+  const dest = destination(own ? "" : routeOf(e), { none: "Its own phone" });
+  form(e ? "Extension " + e.number : "Add an extension", null, [
+    field("Number", number), field("Name", label, "Shown on other phones when it calls."),
+    field("Calls to this number ring", dest, "Usually its own phone. A number can also stand for a group, queue or menu."),
+  ], async () => {
+    const body = { number: number.value, label: label.value, destination_ref: dest.ref() || "sip:" + number.value };
+    e ? await api("PATCH", "/extensions/" + e.id, body) : await api("POST", "/extensions", body);
+  });
+}
+
+function editForwarding(e) {
+  const f = D.forwardings.find((x) => x.number === e.number);
+  const mode = choice(f && f.enabled ? f.mode : "OFF", FORWARD);
+  const targets = destinations(f && f.targets), secs = text((f && f.ring_seconds) || 20, { type: "number", min: 5, max: 120 });
+  form("Forward calls for " + extName(e.number), "If there are several, they are tried in order.",
+    [field("Forward", mode), field("To", targets), field("Seconds to ring each", secs)], async () => {
+      const refs = targets.refs();
+      if (mode.value === "OFF") { if (f) await api("DELETE", "/forwardings/" + f.id); return "Forwarding is off"; }
+      if (!refs.length) throw new Error("Choose where to forward to.");
+      const body = { number: e.number, enabled: true, mode: mode.value, targets: refs, ring_seconds: Number(secs.value) };
+      f ? await api("PATCH", "/forwardings/" + f.id, body) : await api("POST", "/forwardings", body);
+    });
+}
+
+async function showLogin(e) {
+  const c = await api("GET", `/extensions/${e.id}/sip-credential`);
+  form("Connect a phone or app as " + extName(e.number), "Enter these in the phone's SIP account settings. Keep the password private: it lets a phone make calls as this extension.",
+    [h("div", { cls: "kv" }, [["Server", c.server], ["Username", c.username], ["Password", c.password]].flatMap(([k, v]) => [h("span", null, k), h("code", null, v)]))]);
+}
+
+let filter = "";
+async function peopleTab() {
+  await need(...PLACES, "routes", "forwardings", "registrations");
+  const online = new Set(D.registrations.map((r) => user(r.aor)));
+  const rows = h("div");
+  const draw = () => rows.replaceChildren(list(
+    D.extensions.filter((e) => (e.number + " " + (e.label || "")).toLowerCase().includes(filter)).sort((a, b) => a.number.localeCompare(b.number, undefined, { numeric: true })),
+    (e) => {
+      const fwd = D.forwardings.find((f) => f.number === e.number && f.enabled && (f.targets || []).length), dest = routeOf(e), own = user(dest) === e.number;
+      return row({
+        num: e.number, title: e.label || "Extension " + e.number,
+        sub: [!own && "Goes to " + where(dest), fwd && "Forwarded " + FORWARD.find(([m]) => m === fwd.mode)[1].toLowerCase() + " to " + fwd.targets.map(where).join(", then ")].filter(Boolean).join(" · "),
+        badges: own && (online.has(e.number) ? badge("Ready", "ok") : badge("Offline", "grey")),
+        acts: [
+          opens("Edit", () => editExtension(e)), opens("Forward", () => editForwarding(e)),
+          own && opens("Connect a phone", () => showLogin(e)),
+          online.has(e.number) && button("Restart phone", async () => {
+            if (!confirm("Restart the phone at " + extName(e.number) + "? It takes a minute or two.")) return false;
+            await api("POST", "/onboarding/reboot-extension", { number: e.number });
+            return "The phone is restarting";
+          }),
+          removes("extension " + extName(e.number), () => api("DELETE", "/extensions/" + e.id)),
+        ],
+      });
+    }, filter ? "Nobody matches." : "No extensions yet."));
+  draw();
+  return card("People & phones", "Everybody who can be called, and the phones they use.", [
+    h("input", { cls: "search", type: "search", placeholder: "Find…", "aria-label": "Find an extension", value: filter, oninput: (ev) => { filter = ev.target.value.toLowerCase(); draw(); } }),
+    h("a", { cls: "button", href: "/onboarding" }, "Find phones"), opens("Add extension", () => editExtension(), "primary"),
+  ], rows);
+}
+
+// ---- Answering -------------------------------------------------------------------------------
+
+const RING = [["RING_ALL", "All at once"], ["SEQUENTIAL", "One after another"], ["ROUND_ROBIN", "Take turns"], ["RANDOM", "In random order"]];
+const SHARE = [["RINGALL", "All at once"], ["ROUND_ROBIN", "Take turns"]];
+
+/** Give something that is not a phone a number people can dial. */
+function numberField(ref) {
+  const e = ref && D.extensions.find((x) => routeOf(x) === ref);
+  const i = text(e && e.number, { inputmode: "numeric", pattern: "[0-9]{1,12}", placeholder: "none" });
+  const f = field("Number to dial", i, "Optional. Lets people inside call it directly.");
+  f.save = async (r, label) => {
+    if (e && !i.value) return api("DELETE", "/extensions/" + e.id);
+    if (!i.value) return;
+    const body = { number: i.value, label, destination_ref: r };
+    if (e) await api("PATCH", "/extensions/" + e.id, body); else await api("POST", "/extensions", body);
+  };
+  return f;
+}
+const dialled = (ref) => { const e = D.extensions.find((x) => routeOf(x) === ref); return e && e.number; };
+
+function editGroup(g) {
+  const label = text(g && g.label, { required: true, placeholder: "Sales" }), strategy = choice(g && g.strategy, RING);
+  const members = destinations(g && g.members, ["People"]), secs = text((g && g.ring_seconds) || 20, { type: "number", min: 5, max: 300 });
+  const after = destination(g && g.no_answer_ref, { none: "Voicemail of the number dialled" }), num = numberField(g && "ringgroup:" + g.id);
+  form(g ? "Edit group" : "Add a group", "Several phones that ring together.", [field("Name", label), num, field("Phones", members), field("Ring them", strategy), field("Seconds to ring", secs), field("If nobody answers", after)], async () => {
+    const body = { label: label.value, strategy: strategy.value, members: members.refs(), ring_seconds: Number(secs.value), no_answer_ref: after.ref() || null };
+    if (!body.members.length) throw new Error("Choose at least one phone.");
+    const r = g ? await api("PATCH", "/ring-groups/" + g.id, body) : await api("POST", "/ring-groups", body);
+    await num.save("ringgroup:" + r.id, label.value);
+  });
+}
+
+function editQueue(q) {
+  const label = text(q && q.label, { required: true, placeholder: "Support" }), strategy = choice(q && q.strategy, SHARE);
+  const members = destinations(q && q.members, ["People"]), mins = text(q && q.max_wait_ms ? q.max_wait_ms / 60000 : 5, { type: "number", min: 0.5, max: 120, step: 0.5 });
+  const after = destination(q && q.overflow_ref, { none: "Hang up" }), num = numberField(q && "queue:" + q.id);
+  form(q ? "Edit queue" : "Add a queue", "Callers hear music until somebody is free.", [field("Name", label), num, field("Who answers", members), field("Ring them", strategy), field("Longest wait (minutes)", mins), field("After that", after)], async () => {
+    const body = { label: label.value, strategy: strategy.value, members: members.refs(), max_wait_ms: Math.round(mins.value * 60000), overflow_ref: after.ref() || null };
+    if (!body.members.length) throw new Error("Choose at least one person.");
+    const r = q ? await api("PATCH", "/queues/" + q.id, body) : await api("POST", "/queues", body);
+    await num.save("queue:" + r.id, label.value);
+  });
+}
+
+/** Any audio file the browser can read, as 8 kHz μ-law, which is what phones play. */
+async function phoneAudio(file) {
+  const Ctx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  let src;
+  try { src = await new Ctx(1, 1, 44100).decodeAudioData(await file.arrayBuffer()); }
+  catch (e) { throw new Error("That file is not audio the browser can read. Try MP3 or WAV."); }
+  const ctx = new Ctx(1, Math.ceil(src.duration * 8000), 8000), node = ctx.createBufferSource();
+  node.buffer = src; node.connect(ctx.destination); node.start();
+  const pcm = (await ctx.startRendering()).getChannelData(0);
+  return Uint8Array.from(pcm, (x) => {
+    let s = Math.max(-1, Math.min(1, x)) * 32767;
+    const sign = s < 0 ? 0x80 : 0;
+    s = Math.min(Math.abs(s) + 132, 32767);
+    const exp = Math.max(0, 31 - Math.clz32(s) - 7);
+    return ~(sign | (exp << 4) | ((s >> (exp + 3)) & 15)) & 0xff;
+  });
+}
+/** Choose a sound. `.id()` uploads it if there is a new one. */
+function sound(existing) {
+  const file = h("input", { type: "file", accept: "audio/*" });
+  const box = h("div", null, file, existing && h("div", { cls: "help" }, "One is set already; choose a file to replace it. ", player("/objects/" + existing + "/content", "Listen")));
+  box.id_ = async () => {
+    if (!file.files[0]) return existing;
+    return (await api("POST", "/objects?kind=OTHER", await phoneAudio(file.files[0]), "audio/basic")).id;
+  };
+  return box;
+}
+
+function editMenu(m) {
+  const label = text(m && m.label, { required: true, placeholder: "Main menu" }), prompt = sound(m && m.prompt_object_id);
+  const secs = text(m && m.timeout_ms ? m.timeout_ms / 1000 : 6, { type: "number", min: 2, max: 60 }), num = numberField(m && "ivr:" + m.id);
+  const invalid = choice(m && m.invalid_action === "hangup" ? "hangup" : "repeat", [["repeat", "Play the menu again"], ["hangup", "Hang up"]]);
+  const box = h("div");
+  const add = (k, v) => {
+    const key = choice(k, [..."1234567890*#"].map((x) => [x, "Press " + x])), d = destination(v);
+    key.style.width = "104px"; key.style.flex = "none"; d.style.flex = "1"; key.setAttribute("aria-label", "Key");
+    const line = h("div", { cls: "line" }, key, d, h("button", { type: "button", "aria-label": "Remove", onclick: () => line.remove() }, "✕"));
+    line.pair = () => [key.value, d.ref()];
+    box.insertBefore(line, more);
+  };
+  const more = h("button", { type: "button", onclick: () => add(String(box.querySelectorAll(".line").length + 1)) }, "+ Add a choice");
+  box.append(more);
+  Object.entries((m && m.options) || { 1: "" }).forEach(([k, v]) => add(k, v));
+  form(m ? "Edit menu" : "Add a menu", "“For sales, press 1…”", [
+    field("Name", label), num, field("Announcement", prompt, "What callers hear. MP3 or WAV. Without one they hear a tone."),
+    field("Choices", box), field("Seconds to wait for a key", secs), field("If they press nothing, or a wrong key", invalid),
+  ], async () => {
+    const pairs = [...box.querySelectorAll(".line")].map((l) => l.pair()).filter(([, v]) => v);
+    if (!pairs.length) throw new Error("Add at least one choice.");
+    if (new Set(pairs.map(([k]) => k)).size < pairs.length) throw new Error("Two choices use the same key.");
+    const body = { label: label.value, options: Object.fromEntries(pairs), timeout_ms: Math.round(secs.value * 1000), invalid_action: invalid.value };
+    const id = await prompt.id_();
+    if (id) body.prompt_object_id = id;
+    const r = m ? await api("PATCH", "/ivrs/" + m.id, body) : await api("POST", "/ivrs", body);
+    await num.save("ivr:" + r.id, label.value);
+  });
+}
+
+async function removeWithNumber(ref, path) {
+  await api("DELETE", path);
+  const e = D.extensions.find((x) => routeOf(x) === ref);
+  if (e) await api("DELETE", "/extensions/" + e.id);
+}
+
+async function answeringTab() {
+  await need(...PLACES, "routes");
+  const people = (l) => (l || []).map(where).join(", ") || "nobody yet";
+  return [
+    card("Groups", "Ring several phones at once.", [opens("Add group", () => editGroup(), "primary")], list(D.groups, (g) => row({
+      num: dialled("ringgroup:" + g.id), title: named(g, "Group"), sub: (RING.find(([s]) => s === g.strategy) || ["", ""])[1] + ": " + people(g.members),
+      acts: [opens("Edit", () => editGroup(g)), removes("group “" + named(g, "Group") + "”", () => removeWithNumber("ringgroup:" + g.id, "/ring-groups/" + g.id))],
+    }), "No groups yet.")),
+    card("Queues", "Callers wait, with music, until somebody is free.", [opens("Add queue", () => editQueue(), "primary")], list(D.queues, (q) => row({
+      num: dialled("queue:" + q.id), title: named(q, "Queue"), sub: "Answered by " + people(q.members),
+      acts: [opens("Edit", () => editQueue(q)), removes("queue “" + named(q, "Queue") + "”", () => removeWithNumber("queue:" + q.id, "/queues/" + q.id))],
+    }), "No queues yet.")),
+    card("Menus", "Let callers choose by pressing a key.", [opens("Add menu", () => editMenu(), "primary")], list(D.menus, (m) => row({
+      num: dialled("ivr:" + m.id), title: named(m, "Menu"), sub: Object.entries(m.options || {}).map(([k, v]) => k + ": " + where(v)).join(" · "),
+      acts: [opens("Edit", () => editMenu(m)), removes("menu “" + named(m, "Menu") + "”", () => removeWithNumber("ivr:" + m.id, "/ivrs/" + m.id))],
+    }), "No menus yet.")),
+  ];
+}
+
+// ---- Outside lines ---------------------------------------------------------------------------
+
+function addLine() {
+  const name = text("", { required: true, placeholder: "My phone company" }), server = text("", { required: true, placeholder: "sip.example.com" });
+  const userName = text("", { autocomplete: "off" }), pass = text("", { type: "password", autocomplete: "new-password" });
+  form("Add an outside line", "Your phone company (SIP provider) gives you these.", [
+    field("Name", name), field("Server", server, "Add :port if it is not 5060."), field("Username", userName, "Leave empty if they know you by your address."), field("Password", pass),
+  ], async () => {
+    if (!!userName.value !== !!pass.value) throw new Error("Give both a username and a password, or neither.");
+    const c = await api("POST", "/carriers", { name: name.value, kind: "SIP_TRUNK" });
+    try {
+      const auth = userName.value ? { username: userName.value.trim(), password: pass.value } : undefined;
+      await api("POST", "/trunks", { carrier_id: c.id, auth });
+      await api("POST", "/gateways", { carrier_id: c.id, kind: "SIP", address: server.value.trim() });
+    } catch (e) { await removeLine(c.id); throw e; }
+  });
+}
+async function removeLine(id) {
+  await need("gateways", "trunks", "dids");
+  for (const [l, p] of [["gateways", "/gateways/"], ["trunks", "/trunks/"], ["dids", "/dids/"]])
+    for (const x of D[l].filter((y) => y.carrier_id === id)) await api("DELETE", p + x.id);
+  await api("DELETE", "/carriers/" + id);
+}
+function editNumber(d) {
+  const n = text(d && d.e164, { required: true, type: "tel", placeholder: "+14155550100" }), dest = destination(d && d.destination_ref);
+  const line = choice(d && d.carrier_id, D.carriers.map((c) => [c.id, c.name]));
+  form(d ? "Edit number" : "Add a phone number", "One of your outside numbers, and who answers it.", [field("Number", n, "With country code, starting with +."), field("From", line), field("Calls go to", dest)], async () => {
+    const e164 = n.value.replace(/[^\d+]/g, "");
+    if (!/^\+\d{6,15}$/.test(e164)) throw new Error("Write the number with its country code, like +14155550100.");
+    const body = { e164, carrier_id: line.value, destination_ref: chosen(dest, "where calls go") };
+    if (d) await api("DELETE", "/dids/" + d.id);
+    await api("POST", "/dids", body);
+  });
+}
+
+async function linesTab() {
+  await need(...PLACES, "carriers", "gateways", "trunks", "dids");
+  return [
+    card("Outside lines", "Connections to the phone companies that carry your calls. If one is down, the next is tried.", [opens("Add outside line", addLine, "primary")], list(D.carriers, (c) => {
+      const gws = D.gateways.filter((g) => g.carrier_id === c.id), up = gws.some((g) => g.health === "ONLINE");
+      const auth = D.trunks.some((t) => t.carrier_id === c.id && t.auth);
+      return row({
+        title: c.name, sub: (gws.map((g) => g.address).join(", ") || "no server") + (auth ? " · logs in" : ""), badges: gws.length ? badge(up ? "In use" : "Off", up ? "ok" : "grey") : null,
+        acts: [
+          gws.length > 0 && button(up ? "Turn off" : "Turn on", async () => { for (const g of gws) await api("PATCH", "/gateways/" + g.id, { health: up ? "OFFLINE" : "ONLINE" }); return up ? "Turned off" : "Turned on"; }),
+          removes("“" + c.name + "” and its phone numbers", () => removeLine(c.id)),
+        ],
+      });
+    }, "No outside lines yet, so only calls between your own phones work. Emergency calls need one too.")),
+    card("Phone numbers", "Your outside numbers, and who answers them. A person's own number is also what they show when they call out.", [D.carriers.length > 0 && opens("Add number", () => editNumber(), "primary")],
+      list(D.dids, (d) => row({ title: d.e164, sub: "Goes to " + where(d.destination_ref), acts: [opens("Edit", () => editNumber(d)), removes("number " + d.e164, () => api("DELETE", "/dids/" + d.id))] }), "No numbers yet.")),
+  ];
+}
+
+// ---- Messages --------------------------------------------------------------------------------
+
+/** Audio needs the session to fetch, so load it when asked. */
+function player(path, label) {
+  const box = h("span");
+  box.append(h("button", { type: "button", onclick: async () => {
+    try { box.replaceChildren(h("audio", { controls: true, autoplay: true, src: URL.createObjectURL(await api("GET", path)) })); }
+    catch (e) { toast(e.message, true); }
+  } }, label || "▶ Play"));
+  return box;
+}
+
+async function messagesTab() {
+  await need(...PLACES, "voicemails", "recordings", "calls");
+  const calls = new Map(D.calls.map((c) => [c.id, c]));
+  return h("div", { cls: "two" },
+    card("Voicemail", "People also hear theirs by dialling *97 from their phone.", null, list(D.voicemails, (v) => {
+      const c = calls.get(v.call_id);
+      return row({ title: (v.mailbox ? "For " + extName(v.mailbox) : "Message") + (c ? ", from " + where(c.from_ref) : ""), sub: time(v.created_at) + (v.duration_ms ? " · " + duration(v.duration_ms) : ""),
+        badges: !v.read && badge("New", "info"), acts: [player(`/voicemails/${v.id}/content`), !v.read && button("Mark heard", () => api("POST", `/voicemails/${v.id}/read`, {}).then(() => "Marked heard"))] });
+    }, "No messages.")),
+    card("Call recordings", "Kept when record_calls is on in the configuration file.", null, list(D.recordings, (r) => {
+      const c = calls.get(r.call_id);
+      return row({ title: c ? callTitle(c) : "Recording", sub: time(r.created_at) + (r.duration_ms ? " · " + duration(r.duration_ms) : ""), acts: player(`/recordings/${r.id}/content`) });
+    }, "No recordings.")));
+}
+
+// ---- System ----------------------------------------------------------------------------------
+
+async function systemTab() {
+  const [info, events] = await Promise.all([api("GET", "/info"), api("GET", "/_introspect/events")]);
+  const up = (Date.now() - new Date(info.started_at)) / 60000;
+  const cell = (k, v) => h("div", { cls: "infocell" }, h("div", { cls: "k" }, k), h("div", { cls: "v" }, v || "–"));
+  return [
+    card("This system", null, [h("a", { cls: "button", href: "/onboarding" }, "Setup wizard"), h("a", { cls: "button", href: "/metrics" }, "Metrics")],
+      h("div", { cls: "infobar" }, cell("Version", info.version), cell("Running for", up > 2880 ? Math.floor(up / 1440) + " days" : up > 120 ? Math.floor(up / 60) + " hours" : Math.floor(up) + " minutes"), cell("Machine", info.arch + " / " + info.os), cell("Layout", info.topology), cell("Spec", info.spec_version))),
+    card("What just happened", "The latest events, newest first. For troubleshooting.", null, list([...events].reverse(), (e) => row({ title: e.type, sub: time(e.time) + " · " + (e.subject || "") }), "Nothing yet.")),
+  ];
+}
+
+// ---- the page --------------------------------------------------------------------------------
+
+/** [address, title, what to show, seconds between refreshes] */
+const TABS = [
+  ["now", "Now", nowTab, 2],
+  ["people", "People & phones", peopleTab, 15],
+  ["answering", "Answering", answeringTab, 0],
+  ["lines", "Outside lines", linesTab, 15],
+  ["messages", "Messages", messagesTab, 0],
+  ["system", "System", systemTab, 5],
+];
+const tab = () => TABS.find(([id]) => "#" + id === location.hash) || TABS[0];
+let drawn = 0;
+
+async function show() {
+  const [id, title, draw] = tab(), mine = ++drawn;
+  $("nav").replaceChildren(...TABS.map(([t, name]) => h("a", { href: "#" + t, cls: t === id ? "on" : null, "aria-current": t === id ? "page" : null }, name)));
+  document.title = title + " · CommOS";
+  try {
+    const page = await draw();
+    if (mine !== drawn) return; // somewhere else by now
+    const keep = [...document.querySelectorAll(".scroll")].map((s) => s.scrollTop);
+    $("main").replaceChildren(...[page].flat().filter(Boolean));
+    document.querySelectorAll(".scroll").forEach((s, i) => (s.scrollTop = keep[i] || 0));
+    $("dot").className = "dot live"; $("conn").textContent = "Connected";
+  } catch (e) {
+    $("dot").className = "dot down"; $("conn").textContent = "Not connected";
+    if (!$("main").childElementCount) $("main").replaceChildren(h("div", { cls: "empty" }, e.message));
+  }
+}
+
+let last = Date.now();
+setInterval(() => {
+  const every = tab()[3];
+  // Leave the page alone while somebody is using it.
+  const busy = document.hidden || $("dlg").open || $("main").contains(document.activeElement) || document.querySelector("audio");
+  if (every && !busy && Date.now() - last >= every * 1000) { last = Date.now(); show(); }
+}, 500);
+addEventListener("hashchange", () => { $("main").replaceChildren(); show(); });
+show();

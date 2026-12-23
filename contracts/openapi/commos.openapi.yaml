@@ -3374,6 +3374,8 @@ components:
     Cursor:
       name: cursor
       in: query
+      description: The next_cursor of the previous page. Lists run oldest first; start with the value 'newest' to run
+        newest first.
       schema:
         type: string
     IdempotencyKey:

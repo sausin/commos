@@ -33,6 +33,9 @@
     },
     "overflow_ref": {
       "type": "string"
+    },
+    "label": {
+      "type": "string"
     }
   },
   "required": [

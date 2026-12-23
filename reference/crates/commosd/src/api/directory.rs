@@ -471,3 +471,28 @@ pub async fn delete_route(
     st.provisioning.delete_route(admin.tenant_id, id(&i)?).await.map_err(prob)?;
     Ok(StatusCode::NO_CONTENT)
 }
+
+/// What to type into a phone or app that is set up by hand.
+#[derive(Serialize)]
+pub struct SipLogin {
+    pub server: String,
+    pub username: String,
+    pub password: String,
+}
+
+/// `GET /v1/extensions/{id}/sip-credential`
+pub async fn get_sip_credential(
+    State(st): State<AppState>,
+    admin: AdminContext,
+    Path(i): Path<String>,
+) -> Result<impl IntoResponse, Problem> {
+    let ext = st.store.get_extension(admin.tenant_id, id(&i)?).await.map_err(internal)?;
+    let ext = ext.ok_or_else(|| Problem::not_found("no such extension"))?;
+    let password = st.provisioning.ensure_credential(admin.tenant_id, &ext.number).await.map_err(prob)?;
+    let server = match st.sip_port {
+        5060 => st.media_ip.to_string(),
+        port => format!("{}:{port}", st.media_ip),
+    };
+    let login = SipLogin { server, username: ext.number, password };
+    Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], Json(login)))
+}

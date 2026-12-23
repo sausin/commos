@@ -47,7 +47,7 @@ use commos_core::entities::video_room::VideoRoom;
 use commos_core::entities::voicemail::Voicemail;
 use commos_core::entities::webhook::Webhook;
 
-use super::{OutboxRecord, Page, Store, StoreError, Tx};
+use super::{OutboxRecord, Page, Position, Store, StoreError, Tx};
 
 /// Schema, applied idempotently at boot. TEXT ids/timestamps/data; INTEGER versions.
 /// Backward-compatible `IF NOT EXISTS` DDL (CMOS-14-DEP-052).
@@ -246,33 +246,19 @@ impl SqliteStore {
         limit: usize,
         cursor: Option<String>,
     ) -> Result<Page<T>, StoreError> {
-        // UUIDv7 ids are TEXT that sorts by creation time, so `id > cursor` is a stable keyset.
-        let limit_i = limit as i64;
-        let rows = match cursor {
-            Some(c) => {
-                let sql = format!(
-                    "SELECT id, data FROM {table} WHERE tenant_id = ?1 AND id > ?2 \
-                     ORDER BY id ASC LIMIT ?3"
-                );
-                sqlx::query(&sql)
-                    .bind(tenant.to_string())
-                    .bind(c)
-                    .bind(limit_i)
-                    .fetch_all(&self.pool)
-                    .await
-            }
-            None => {
-                let sql = format!(
-                    "SELECT id, data FROM {table} WHERE tenant_id = ?1 ORDER BY id ASC LIMIT ?2"
-                );
-                sqlx::query(&sql)
-                    .bind(tenant.to_string())
-                    .bind(limit_i)
-                    .fetch_all(&self.pool)
-                    .await
-            }
-        }
-        .map_err(be)?;
+        // UUIDv7 ids are TEXT that sorts by creation time, so comparing them is a stable keyset.
+        let position = Position::parse(cursor.as_deref())?;
+        let (cmp, order, from) = position.sql();
+        let sql = format!(
+            "SELECT id, data FROM {table} WHERE tenant_id = ?1 AND id {cmp} ?2 ORDER BY id {order} LIMIT ?3"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(tenant.to_string())
+            .bind(from.to_string())
+            .bind(limit as i64)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(be)?;
 
         let mut items = Vec::with_capacity(rows.len());
         let mut last_id: Option<String> = None;
@@ -281,7 +267,7 @@ impl SqliteStore {
             items.push(serde_json::from_str(&data).map_err(be)?);
             last_id = Some(r.try_get("id").map_err(be)?);
         }
-        let next_cursor = if items.len() == limit { last_id } else { None };
+        let next_cursor = last_id.filter(|_| items.len() == limit).map(|id| position.next(&id));
         Ok(Page { items, next_cursor })
     }
 }
@@ -544,6 +530,9 @@ impl Store for SqliteStore {
     }
     async fn list_ring_groups(&self, tenant: Uuid, limit: usize, cursor: Option<String>) -> Result<Page<RingGroup>, StoreError> {
         self.list("ring_groups", tenant, limit, cursor).await
+    }
+    async fn delete_queue(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
+        self.delete_row("queues", tenant, id).await
     }
     async fn delete_ring_group(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
         self.delete_row("ring_groups", tenant, id).await

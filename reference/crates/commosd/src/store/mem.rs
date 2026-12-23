@@ -33,53 +33,36 @@ use commos_core::entities::video_room::VideoRoom;
 use commos_core::entities::voicemail::Voicemail;
 use commos_core::entities::webhook::Webhook;
 
-use super::{OutboxRecord, Page, Store, StoreError, Tx};
+use super::{OutboxRecord, Page, Position, Store, StoreError, Tx};
 
 /// Shared cursor-paging over an insertion-ordered index, keyed by (tenant, id). Mirrors
 /// `list_calls`: resume strictly after the cursor id, tenant-scoped, and offer a next
 /// cursor only when more rows remain for the tenant.
-fn page_from<T: Clone>(
+fn page_from<T>(
     order: &[(Uuid, Uuid)],
     lookup: impl Fn(&(Uuid, Uuid)) -> Option<T>,
     tenant: Uuid,
     limit: usize,
     cursor: Option<String>,
-) -> Page<T> {
-    let start = match cursor.as_deref() {
-        None => 0,
-        Some(c) => order
-            .iter()
-            .position(|(t, id)| *t == tenant && id.to_string() == c)
-            .map(|p| p + 1)
-            .unwrap_or(0),
+) -> Result<Page<T>, StoreError> {
+    let position = Position::parse(cursor.as_deref())?;
+    let place = |id: &Uuid| order.iter().position(|k| *k == (tenant, *id));
+    let (keys, skip): (Box<dyn Iterator<Item = &(Uuid, Uuid)>>, usize) = match &position {
+        Position::After(id) => (Box::new(order.iter()), id.as_ref().and_then(place).map_or(0, |p| p + 1)),
+        Position::Before(id) => {
+            (Box::new(order.iter().rev()), id.as_ref().and_then(place).map_or(0, |p| order.len() - p))
+        }
     };
-
+    let mut found = keys.skip(skip).filter(|k| k.0 == tenant).filter_map(|k| Some((k.1, lookup(k)?)));
     let mut items = Vec::new();
-    let mut last_key: Option<(Uuid, Uuid)> = None;
-    for key in order.iter().skip(start) {
-        if key.0 != tenant {
-            continue;
-        }
-        if items.len() == limit {
-            break;
-        }
-        if let Some(item) = lookup(key) {
-            items.push(item);
-            last_key = Some(*key);
-        }
+    let mut last = None;
+    for (id, item) in found.by_ref().take(limit) {
+        items.push(item);
+        last = Some(id);
     }
-
-    let more_remain = last_key
-        .and_then(|lk| order.iter().position(|k| k == &lk))
-        .map(|p| order.iter().skip(p + 1).any(|(t, _)| *t == tenant))
-        .unwrap_or(false);
-    let next_cursor = if more_remain {
-        last_key.map(|(_, id)| id.to_string())
-    } else {
-        None
-    };
-
-    Page { items, next_cursor }
+    // Only offer a cursor if more remain for this tenant beyond what we returned.
+    let next_cursor = last.filter(|_| found.next().is_some()).map(|id| position.next(&id.to_string()));
+    Ok(Page { items, next_cursor })
 }
 
 /// In-memory system of record + outbox. State is not durable across restarts.
@@ -627,44 +610,7 @@ impl Store for MemStore {
         cursor: Option<String>,
     ) -> Result<Page<Call>, StoreError> {
         let g = self.inner.lock().expect("store mutex not poisoned");
-        // Cursor is the last id returned; resume strictly after it in insertion order.
-        let start = match cursor.as_deref() {
-            None => 0,
-            Some(c) => g
-                .order
-                .iter()
-                .position(|(t, id)| *t == tenant && id.to_string() == c)
-                .map(|p| p + 1)
-                .unwrap_or(0),
-        };
-
-        let mut items = Vec::new();
-        let mut last_key: Option<(Uuid, Uuid)> = None;
-        for key in g.order.iter().skip(start) {
-            if key.0 != tenant {
-                continue;
-            }
-            if items.len() == limit {
-                break;
-            }
-            if let Some(call) = g.calls.get(key) {
-                items.push(call.clone());
-                last_key = Some(*key);
-            }
-        }
-
-        // Only offer a cursor if more remain for this tenant beyond what we returned.
-        let more_remain = last_key
-            .and_then(|lk| g.order.iter().position(|k| k == &lk))
-            .map(|p| g.order.iter().skip(p + 1).any(|(t, _)| *t == tenant))
-            .unwrap_or(false);
-        let next_cursor = if more_remain {
-            last_key.map(|(_, id)| id.to_string())
-        } else {
-            None
-        };
-
-        Ok(Page { items, next_cursor })
+        page_from(&g.order, |k| g.calls.get(k).cloned(), tenant, limit, cursor)
     }
 
     async fn get_channel(&self, tenant: Uuid, id: Uuid) -> Result<Option<Channel>, StoreError> {
@@ -679,13 +625,13 @@ impl Store for MemStore {
         cursor: Option<String>,
     ) -> Result<Page<Channel>, StoreError> {
         let g = self.inner.lock().expect("store mutex not poisoned");
-        Ok(page_from(
+        page_from(
             &g.channel_order,
             |k| g.channels.get(k).cloned(),
             tenant,
             limit,
             cursor,
-        ))
+        )
     }
 
     async fn get_thread(&self, tenant: Uuid, id: Uuid) -> Result<Option<Thread>, StoreError> {
@@ -700,13 +646,13 @@ impl Store for MemStore {
         cursor: Option<String>,
     ) -> Result<Page<Thread>, StoreError> {
         let g = self.inner.lock().expect("store mutex not poisoned");
-        Ok(page_from(
+        page_from(
             &g.thread_order,
             |k| g.threads.get(k).cloned(),
             tenant,
             limit,
             cursor,
-        ))
+        )
     }
 
     async fn get_message(&self, tenant: Uuid, id: Uuid) -> Result<Option<Message>, StoreError> {
@@ -721,13 +667,13 @@ impl Store for MemStore {
         cursor: Option<String>,
     ) -> Result<Page<Message>, StoreError> {
         let g = self.inner.lock().expect("store mutex not poisoned");
-        Ok(page_from(
+        page_from(
             &g.message_order,
             |k| g.messages.get(k).cloned(),
             tenant,
             limit,
             cursor,
-        ))
+        )
     }
 
     async fn get_video_room(
@@ -746,13 +692,13 @@ impl Store for MemStore {
         cursor: Option<String>,
     ) -> Result<Page<VideoRoom>, StoreError> {
         let g = self.inner.lock().expect("store mutex not poisoned");
-        Ok(page_from(
+        page_from(
             &g.video_room_order,
             |k| g.video_rooms.get(k).cloned(),
             tenant,
             limit,
             cursor,
-        ))
+        )
     }
 
     async fn get_presence(
@@ -771,13 +717,13 @@ impl Store for MemStore {
         cursor: Option<String>,
     ) -> Result<Page<PresenceState>, StoreError> {
         let g = self.inner.lock().expect("store mutex not poisoned");
-        Ok(page_from(
+        page_from(
             &g.presence_order,
             |k| g.presence.get(k).cloned(),
             tenant,
             limit,
             cursor,
-        ))
+        )
     }
 
     async fn get_cdr(&self, tenant: Uuid, id: Uuid) -> Result<Option<Cdr>, StoreError> {
@@ -786,7 +732,7 @@ impl Store for MemStore {
     }
     async fn list_cdrs(&self, tenant: Uuid, limit: usize, cursor: Option<String>) -> Result<Page<Cdr>, StoreError> {
         let g = self.inner.lock().expect("store mutex not poisoned");
-        Ok(page_from(&g.cdr_order, |k| g.cdrs.get(k).cloned(), tenant, limit, cursor))
+        page_from(&g.cdr_order, |k| g.cdrs.get(k).cloned(), tenant, limit, cursor)
     }
 
     async fn get_queue(&self, tenant: Uuid, id: Uuid) -> Result<Option<Queue>, StoreError> {
@@ -795,7 +741,7 @@ impl Store for MemStore {
     }
     async fn list_queues(&self, tenant: Uuid, limit: usize, cursor: Option<String>) -> Result<Page<Queue>, StoreError> {
         let g = self.inner.lock().expect("store mutex not poisoned");
-        Ok(page_from(&g.queue_order, |k| g.queues.get(k).cloned(), tenant, limit, cursor))
+        page_from(&g.queue_order, |k| g.queues.get(k).cloned(), tenant, limit, cursor)
     }
 
     async fn get_ring_group(&self, tenant: Uuid, id: Uuid) -> Result<Option<RingGroup>, StoreError> {
@@ -804,7 +750,16 @@ impl Store for MemStore {
     }
     async fn list_ring_groups(&self, tenant: Uuid, limit: usize, cursor: Option<String>) -> Result<Page<RingGroup>, StoreError> {
         let g = self.inner.lock().expect("store mutex not poisoned");
-        Ok(page_from(&g.ring_group_order, |k| g.ring_groups.get(k).cloned(), tenant, limit, cursor))
+        page_from(&g.ring_group_order, |k| g.ring_groups.get(k).cloned(), tenant, limit, cursor)
+    }
+    async fn delete_queue(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
+        let mut g = self.inner.lock().expect("store mutex not poisoned");
+        let key = (tenant, id);
+        let removed = g.queues.remove(&key).is_some();
+        if removed {
+            g.queue_order.retain(|k| k != &key);
+        }
+        Ok(removed)
     }
     async fn delete_ring_group(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
         let mut g = self.inner.lock().expect("store mutex not poisoned");
@@ -822,7 +777,7 @@ impl Store for MemStore {
     }
     async fn list_forwardings(&self, tenant: Uuid, limit: usize, cursor: Option<String>) -> Result<Page<Forwarding>, StoreError> {
         let g = self.inner.lock().expect("store mutex not poisoned");
-        Ok(page_from(&g.forwarding_order, |k| g.forwardings.get(k).cloned(), tenant, limit, cursor))
+        page_from(&g.forwarding_order, |k| g.forwardings.get(k).cloned(), tenant, limit, cursor)
     }
     async fn delete_forwarding(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
         let mut g = self.inner.lock().expect("store mutex not poisoned");
@@ -840,7 +795,7 @@ impl Store for MemStore {
     }
     async fn list_call_flows(&self, tenant: Uuid, limit: usize, cursor: Option<String>) -> Result<Page<CallFlow>, StoreError> {
         let g = self.inner.lock().expect("store mutex not poisoned");
-        Ok(page_from(&g.call_flow_order, |k| g.call_flows.get(k).cloned(), tenant, limit, cursor))
+        page_from(&g.call_flow_order, |k| g.call_flows.get(k).cloned(), tenant, limit, cursor)
     }
 
     async fn get_ivr(&self, tenant: Uuid, id: Uuid) -> Result<Option<Ivr>, StoreError> {
@@ -849,7 +804,7 @@ impl Store for MemStore {
     }
     async fn list_ivrs(&self, tenant: Uuid, limit: usize, cursor: Option<String>) -> Result<Page<Ivr>, StoreError> {
         let g = self.inner.lock().expect("store mutex not poisoned");
-        Ok(page_from(&g.ivr_order, |k| g.ivrs.get(k).cloned(), tenant, limit, cursor))
+        page_from(&g.ivr_order, |k| g.ivrs.get(k).cloned(), tenant, limit, cursor)
     }
     async fn delete_ivr(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
         let mut g = self.inner.lock().expect("store mutex not poisoned");
@@ -883,7 +838,7 @@ impl Store for MemStore {
     }
     async fn list_carriers(&self, tenant: Uuid, limit: usize, cursor: Option<String>) -> Result<Page<Carrier>, StoreError> {
         let g = self.inner.lock().expect("store mutex not poisoned");
-        Ok(page_from(&g.carrier_order, |k| g.carriers.get(k).cloned(), tenant, limit, cursor))
+        page_from(&g.carrier_order, |k| g.carriers.get(k).cloned(), tenant, limit, cursor)
     }
     async fn delete_carrier(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
         let mut g = self.inner.lock().expect("store mutex not poisoned");
@@ -899,7 +854,7 @@ impl Store for MemStore {
     }
     async fn list_gateways(&self, tenant: Uuid, limit: usize, cursor: Option<String>) -> Result<Page<Gateway>, StoreError> {
         let g = self.inner.lock().expect("store mutex not poisoned");
-        Ok(page_from(&g.gateway_order, |k| g.gateways.get(k).cloned(), tenant, limit, cursor))
+        page_from(&g.gateway_order, |k| g.gateways.get(k).cloned(), tenant, limit, cursor)
     }
     async fn delete_gateway(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
         let mut g = self.inner.lock().expect("store mutex not poisoned");
@@ -915,7 +870,7 @@ impl Store for MemStore {
     }
     async fn list_trunks(&self, tenant: Uuid, limit: usize, cursor: Option<String>) -> Result<Page<Trunk>, StoreError> {
         let g = self.inner.lock().expect("store mutex not poisoned");
-        Ok(page_from(&g.trunk_order, |k| g.trunks.get(k).cloned(), tenant, limit, cursor))
+        page_from(&g.trunk_order, |k| g.trunks.get(k).cloned(), tenant, limit, cursor)
     }
     async fn delete_trunk(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
         let mut g = self.inner.lock().expect("store mutex not poisoned");
@@ -931,7 +886,7 @@ impl Store for MemStore {
     }
     async fn list_dids(&self, tenant: Uuid, limit: usize, cursor: Option<String>) -> Result<Page<Did>, StoreError> {
         let g = self.inner.lock().expect("store mutex not poisoned");
-        Ok(page_from(&g.did_order, |k| g.dids.get(k).cloned(), tenant, limit, cursor))
+        page_from(&g.did_order, |k| g.dids.get(k).cloned(), tenant, limit, cursor)
     }
     async fn delete_did(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
         let mut g = self.inner.lock().expect("store mutex not poisoned");
@@ -947,7 +902,7 @@ impl Store for MemStore {
     }
     async fn list_users(&self, tenant: Uuid, limit: usize, cursor: Option<String>) -> Result<Page<User>, StoreError> {
         let g = self.inner.lock().expect("store mutex not poisoned");
-        Ok(page_from(&g.user_order, |k| g.users.get(k).cloned(), tenant, limit, cursor))
+        page_from(&g.user_order, |k| g.users.get(k).cloned(), tenant, limit, cursor)
     }
 
     async fn get_extension(&self, tenant: Uuid, id: Uuid) -> Result<Option<Extension>, StoreError> {
@@ -956,7 +911,7 @@ impl Store for MemStore {
     }
     async fn list_extensions(&self, tenant: Uuid, limit: usize, cursor: Option<String>) -> Result<Page<Extension>, StoreError> {
         let g = self.inner.lock().expect("store mutex not poisoned");
-        Ok(page_from(&g.extension_order, |k| g.extensions.get(k).cloned(), tenant, limit, cursor))
+        page_from(&g.extension_order, |k| g.extensions.get(k).cloned(), tenant, limit, cursor)
     }
 
     async fn get_device(&self, tenant: Uuid, id: Uuid) -> Result<Option<Device>, StoreError> {
@@ -965,7 +920,7 @@ impl Store for MemStore {
     }
     async fn list_devices(&self, tenant: Uuid, limit: usize, cursor: Option<String>) -> Result<Page<Device>, StoreError> {
         let g = self.inner.lock().expect("store mutex not poisoned");
-        Ok(page_from(&g.device_order, |k| g.devices.get(k).cloned(), tenant, limit, cursor))
+        page_from(&g.device_order, |k| g.devices.get(k).cloned(), tenant, limit, cursor)
     }
 
     async fn get_route(&self, tenant: Uuid, id: Uuid) -> Result<Option<Route>, StoreError> {
@@ -974,7 +929,7 @@ impl Store for MemStore {
     }
     async fn list_routes(&self, tenant: Uuid, limit: usize, cursor: Option<String>) -> Result<Page<Route>, StoreError> {
         let g = self.inner.lock().expect("store mutex not poisoned");
-        Ok(page_from(&g.route_order, |k| g.routes.get(k).cloned(), tenant, limit, cursor))
+        page_from(&g.route_order, |k| g.routes.get(k).cloned(), tenant, limit, cursor)
     }
 
     async fn delete_extension(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
@@ -1002,7 +957,7 @@ impl Store for MemStore {
     }
     async fn list_webhooks(&self, tenant: Uuid, limit: usize, cursor: Option<String>) -> Result<Page<Webhook>, StoreError> {
         let g = self.inner.lock().expect("store mutex not poisoned");
-        Ok(page_from(&g.webhook_order, |k| g.webhooks.get(k).cloned(), tenant, limit, cursor))
+        page_from(&g.webhook_order, |k| g.webhooks.get(k).cloned(), tenant, limit, cursor)
     }
     async fn delete_webhook(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
         let mut g = self.inner.lock().expect("store mutex not poisoned");
@@ -1020,7 +975,7 @@ impl Store for MemStore {
     }
     async fn list_objects(&self, tenant: Uuid, limit: usize, cursor: Option<String>) -> Result<Page<Object>, StoreError> {
         let g = self.inner.lock().expect("store mutex not poisoned");
-        Ok(page_from(&g.object_order, |k| g.objects.get(k).cloned(), tenant, limit, cursor))
+        page_from(&g.object_order, |k| g.objects.get(k).cloned(), tenant, limit, cursor)
     }
     async fn delete_object(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
         let mut g = self.inner.lock().expect("store mutex not poisoned");
@@ -1038,7 +993,7 @@ impl Store for MemStore {
     }
     async fn list_recordings(&self, tenant: Uuid, limit: usize, cursor: Option<String>) -> Result<Page<Recording>, StoreError> {
         let g = self.inner.lock().expect("store mutex not poisoned");
-        Ok(page_from(&g.recording_order, |k| g.recordings.get(k).cloned(), tenant, limit, cursor))
+        page_from(&g.recording_order, |k| g.recordings.get(k).cloned(), tenant, limit, cursor)
     }
 
     async fn oldest_recordings(&self, after: Option<Uuid>, limit: usize) -> Result<Vec<Recording>, StoreError> {
@@ -1069,7 +1024,7 @@ impl Store for MemStore {
     }
     async fn list_voicemails(&self, tenant: Uuid, limit: usize, cursor: Option<String>) -> Result<Page<Voicemail>, StoreError> {
         let g = self.inner.lock().expect("store mutex not poisoned");
-        Ok(page_from(&g.voicemail_order, |k| g.voicemails.get(k).cloned(), tenant, limit, cursor))
+        page_from(&g.voicemail_order, |k| g.voicemails.get(k).cloned(), tenant, limit, cursor)
     }
     async fn delete_voicemail(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
         let mut g = self.inner.lock().expect("store mutex not poisoned");
@@ -1126,6 +1081,30 @@ mod tests {
 
     fn call(tenant: Uuid) -> Call {
         Call::originate(tenant, Direction::Outbound, "sip:100", "+14155550100")
+    }
+
+    #[tokio::test]
+    async fn lists_run_from_either_end() {
+        let store = MemStore::new();
+        let t = Uuid::now_v7();
+        for i in 0..5 {
+            let e = Extension::new(t, i.to_string(), Uuid::now_v7());
+            store.commit(Tx { extensions: vec![e], ..Default::default() }).await.unwrap();
+        }
+        for (start, want) in [(None, "01|23|4"), (Some("newest"), "43|21|0")] {
+            let mut cursor = start.map(str::to_string);
+            let mut got = Vec::new();
+            loop {
+                let p = store.list_extensions(t, 2, cursor).await.unwrap();
+                got.push(p.items.iter().map(|e| e.number.as_str()).collect::<String>());
+                cursor = p.next_cursor;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(got.join("|"), want);
+        }
+        assert!(store.list_extensions(t, 2, Some("junk".into())).await.is_err());
     }
 
     #[tokio::test]

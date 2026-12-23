@@ -42,6 +42,9 @@ pub struct Queue {
     pub max_wait_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overflow_ref: Option<String>,
+    /// What people call it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 impl Queue {
@@ -56,6 +59,7 @@ impl Queue {
             sla_seconds: None,
             max_wait_ms: None,
             overflow_ref: None,
+            label: None,
         }
     }
 }

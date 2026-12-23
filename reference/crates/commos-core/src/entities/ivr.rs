@@ -30,6 +30,9 @@ pub struct Ivr {
     /// What to do on an unmatched digit (e.g. `repeat`, `hangup`, a `destination_ref`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub invalid_action: Option<String>,
+    /// What people call it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 impl Ivr {
@@ -42,6 +45,7 @@ impl Ivr {
             options,
             timeout_ms: None,
             invalid_action: None,
+            label: None,
         }
     }
 }
