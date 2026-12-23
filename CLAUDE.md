@@ -28,6 +28,8 @@ All commands run from `reference/`:
 
 - Build: `cargo build --release --bin commosd`  (features: `tls` for SIPS, `s3` for S3 objects)
 - Test:  `cargo test --bin commosd`  ·  Lint: `cargo clippy --bin commosd`
+- Bench: `cargo run --release --example hotpath [srtp|sip|all] [n]` (finite per-packet workload;
+  its checksums must not change across an optimisation)
 - Run:   `./target/release/commosd --config <pbx.yaml>`  (or `scripts/install.sh --build --systemd`)
 
 The binary's reported version (`--version`, `/metrics`, dashboard) comes from `crates/commosd/build.rs`
