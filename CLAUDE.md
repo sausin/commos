@@ -103,6 +103,12 @@ Config file itself is found via `default_config_path()` in `main.rs` (`$COMMOS_C
 - **Look** — `api/look/look.css`, inlined in every page, has the typeface, colours and parts. Rules: colour is for
   lamps only and always comes with a shape and a word; filled green means busy; on a panel use the same variables,
   which `.band` redefines; nothing on the switchboard may move by itself under the pointer.
+- **Other programs** — `control/keys.rs` (API keys, stored as a hash) + `api/keys.rs` (`/v1/api-keys`, and OAuth for programs that
+  ask by themselves; somebody answers in the dashboard at `#allow`). `api/mcp.rs` is `/mcp`: each tool makes requests to our own `/v1`
+  with the caller's key, so permissions and the activity log stay in `guard.rs`. A new `/v1` read must be placed in
+  `guard::key_needs`, or keys need `org.manage` for it; a new address belongs in the OpenAPI contract, which assistants read.
+- **Check-in** — `Extension.occupant`, `POST /v1/extensions/{id or number}:check-in` / `:check-out` (`api/directory.rs`).
+  `control/refresh.rs` has a phone fetch its settings (`check-sync`), and restarts it if it does not; Grandstreams restart at once.
 - **Voicemail-to-email** — `control/smtp.rs` (hand-rolled pure-Rust SMTP submission client, like
   `webhook_delivery.rs`) + `control/voicemail_email.rs` (a `VoicemailReceived` bus subscriber that
   resolves the mailbox → `smtp.mailboxes` recipient and emails a WAV). Config: `smtp:` section.

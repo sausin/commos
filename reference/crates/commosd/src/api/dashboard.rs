@@ -36,6 +36,7 @@ fn page() -> &'static str {
         [
             ("__LOOK__", super::look::CSS),
             ("__JS__", include_str!("dashboard.js")),
+            ("__CAPABILITIES__", &serde_json::json!(crate::control::keys::CAPABILITIES).to_string()),
             ("__NOW__", include_str!("now.js")),
             ("__SETTINGS__", include_str!("settings.js")),
             ("__SETUP__", include_str!("setup.js")),

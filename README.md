@@ -132,6 +132,10 @@ list:
   state.
 - **Directory** — people, extensions, phones, and routes, with lifecycle and config-as-code
   export/import (`GET|POST /v1/config`).
+- **Check-in** — a guest's or colleague's name, and a welcome, on the phone of their room or desk
+  within seconds; from the dashboard, the API or an assistant.
+- **Open to other programs** — API keys that may do only what they were given, and a built-in
+  **MCP** server, so assistants can use the phone system.
 - **Platform** — a REST API (bearer auth, tenant isolation, Problem Details, idempotency,
   cursor pagination), a **transactional outbox → event bus** (no state change without its event),
   outbound **webhooks**, pluggable **object storage** (local or any S3-compatible service),
@@ -150,14 +154,15 @@ Shipped ✓ · Partial ◐ · Planned ○
 | ------------------------ | ---------------------- | --------------------------- |
 | Users ✓                  | SIP / RTP ✓            | REST API ✓                  |
 | Multi-tenancy ✓          | Calls & bridging ✓     | Event bus + outbox ✓        |
-| Bearer / HS256 JWT ✓     | Voicemail + MWI ✓      | Webhooks ✓                  |
+| API keys, OAuth, JWT ✓   | Voicemail + MWI ✓      | Webhooks ✓                  |
 | Directory & lifecycle ✓  | IVR / Call Flows ✓     | Object storage (local/S3) ✓ |
 | Attribution chain ✓      | Recording ✓            | Billing / CDR + rating ✓    |
 | Capabilities / RBAC ◐    | Queues / ACD ✓         | Config-as-code ✓            |
 | OIDC / SSO ○             | Messaging · Presence ◐ | Metrics / observability ✓   |
 | WebAuthn / MFA ○         | Browser calling ✓      | Event streaming ◐           |
 | Device identity ○        | Conferences ✓          | Automation ✓                |
-| PIN ✓ · RFID ○           | PSTN / SIP trunking ✓  | WASM plugins ○              |
+| PIN ✓ · RFID ○           | PSTN / SIP trunking ✓  | MCP server ✓                |
+|                          | Hotel & desk check-in ✓ | WASM plugins ○             |
 
 ## Architecture
 
@@ -233,6 +238,21 @@ Message-key code (`*97`), an NTP time source + timezone, TR-069 turned off on Gr
 handset stops warning "CPE connection failed" against an ACS that isn't there), and — when you set
 `phone_admin_password` — a locked web UI so guests can't retune the phone.
 
+**Rooms and shared desks.** *Check in*, on the dashboard's *People & phones* page, puts a name on a
+phone, and a welcome on its own screen if you like; *Check out* takes it off, deletes the voicemail
+and ends forwarding. A booking system does the same by the room's number:
+
+```bash
+curl -X POST http://<box>:8080/v1/extensions/101:check-in -H "Authorization: Bearer $KEY" \
+  -H "Content-Type: application/json" -d '{"name": "Ms Rao", "display": "Welcome, Ms Rao"}'
+curl -X POST http://<box>:8080/v1/extensions/101:check-out -H "Authorization: Bearer $KEY"
+```
+
+`GET /v1/extensions/101/phone` says when the phone shows it. Phones are asked to fetch their
+settings, and restarted if they do not; Grandstreams always restart, which takes a minute or two.
+Nothing happens to a phone while it is on a call. Guests stay out of the phonebook unless
+`"listed": true` says otherwise.
+
 **Phone clocks / NTP.** Phones sync time over NTP (which only carries UTC) and apply the
 configured `timezone` for local display. On an isolated phone LAN with no Internet they can't
 reach public NTP, so they need an *internal* source:
@@ -265,6 +285,29 @@ Device → Identity → Department → Cost Centre → Organisation
 so a CDR carries *who*, not just *which port* — enabling internal recharge, department reporting,
 and real accountability. Off-net destinations are normalised to E.164 and priced by a
 longest-prefix rating table; the record is produced atomically with the call's `CallEnded` event.
+
+## Letting other programs in
+
+**With a key.** In the dashboard, *System → Other programs → Let a program in*. Say what it is for and
+what it may do; the key is shown once and goes in `Authorization: Bearer …`. It works from anywhere
+that reaches the box, for one organisation only, and what is done with it is on record under its
+name. Withdraw it and it stops at once. No key can make keys, or touch settings and backups. The API
+describes itself at `/v1/openapi.json`.
+
+**An assistant, over MCP.** The address is `http://<box>:8080/mcp`. With a key, in Claude Code:
+
+```bash
+claude mcp add --transport http commos http://<box>:8080/mcp --header "Authorization: Bearer $KEY"
+```
+
+Without one, a client that supports OAuth opens the dashboard in your browser, where you choose what
+it may do. It gets tools for checking people in and out, seeing, placing, transferring and ending
+calls, voicemail and forwarding, and, if its key may set things up, for the rest of the API. It is
+only shown the tools it may use.
+
+Assistants that run on the web, such as claude.ai, need to reach the box over HTTPS under a public
+name, with a certificate they trust (`https_listen`, or a reverse proxy that passes on `Host` and
+sets `X-Forwarded-Proto`). Never put plain HTTP on the internet: keys travel in it.
 
 ## AI wasn't bolted on
 

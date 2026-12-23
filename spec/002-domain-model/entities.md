@@ -141,6 +141,7 @@ The billable projection of a Call. See [Volume 10](../010-billing/model.md).
 ## Webhook / Automation / AIJob / Plugin / AuditEntry
 | Entity | Key fields |
 |--------|-----------|
+| **ApiKey** | `name`, `capabilities[]`, `hash` (never returned), `expires_at?`, `last_used_at?` |
 | **Webhook** | `url`, `event_types[]`, `secret_ref`, `active`, delivery stats |
 | **Automation** | `trigger` (event type + filter), `action` (declarative), `enabled` |
 | **AIJob** | `kind`, `input_refs[]` (events/objects), `status`, `result_object_id`, `consumer_key` |

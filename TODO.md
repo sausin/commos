@@ -39,7 +39,10 @@ top ten below has landed. The FreePBX **module / AGI / dialplan ecosystem is a d
 - **Trickle ICE, video and Opus** for browsers. Calls use G.722 (HD) or G.711, which desk phones have too.
 - **OIDC / SSO, WebAuthn**: only passwords, tokens and PINs. **Plugins** can be registered but not run.
 - **Reports**: call records can be listed and downloaded as CSV; there is no charting.
-- **Check-out** keeps the room's call records, which billing needs.
+- **Check-out** keeps the room's call records, which billing needs. A phone that was to show a new name when CommOS
+  itself restarted is not asked again: it shows it when it next fetches its settings.
+- **Assistants on the web** (claude.ai and the like) reach `/mcp` only over HTTPS with a public name and a certificate
+  from a public authority. MCP answers requests; it does not push events, for which there are webhooks and `/v1/events`.
 
 - **Docker**: calls need the host's network (audio uses a port per party, chosen as calls come), so phones do
   not work with Docker Desktop on a Mac or Windows. No 32-bit ARM image.

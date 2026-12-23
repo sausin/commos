@@ -12,6 +12,7 @@ pub mod dest;
 pub mod dialplan;
 pub mod dialtable;
 pub mod ivr;
+pub mod keys;
 pub mod messaging;
 pub mod objects;
 pub mod onboarding;

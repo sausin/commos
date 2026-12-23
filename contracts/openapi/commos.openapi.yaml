@@ -3471,6 +3471,539 @@ paths:
       responses:
         '200':
           description: map of event type to JSON Schema
+  /api-keys:
+    get:
+      tags:
+      - security
+      operationId: list_api_keys
+      summary: List API keys. Capability iam.manage.
+      parameters:
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: page
+          content:
+            application/json:
+              schema:
+                type: object
+        default: *id001
+    post:
+      tags:
+      - security
+      operationId: create_api_keys
+      summary: 'Make an API key. The answer has it as `key`, this once. Capability iam.manage.'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - name
+              - capabilities
+              properties:
+                name:
+                  type: string
+                  description: What it is for.
+                capabilities:
+                  type: array
+                  items:
+                    type: string
+                expires_at:
+                  type: string
+                  description: 'A time; it never expires if left out.'
+      responses:
+        '201':
+          description: as it is now
+          content:
+            application/json:
+              schema:
+                type: object
+        default: *id001
+  /api-keys/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+    delete:
+      tags:
+      - security
+      operationId: delete_api_keys
+      summary: Withdraw an API key. It stops working at once. Capability iam.manage.
+      responses:
+        '204':
+          description: gone
+        default: *id001
+  /ring-groups:
+    get:
+      tags:
+      - routing
+      operationId: list_ring_groups
+      summary: List groups of extensions that ring together or in turn.
+      parameters:
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: page
+          content:
+            application/json:
+              schema:
+                type: object
+        default: *id001
+    post:
+      tags:
+      - routing
+      operationId: create_ring_groups
+      summary: Create a group. Capability routing.manage.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - strategy
+              properties:
+                label:
+                  type: string
+                strategy:
+                  type: string
+                  description: RING_ALL, SEQUENTIAL, ROUND_ROBIN or RANDOM
+                members:
+                  type: array
+                  items:
+                    type: string
+                ring_seconds:
+                  type: integer
+      responses:
+        '201':
+          description: as it is now
+          content:
+            application/json:
+              schema:
+                type: object
+        default: *id001
+  /ring-groups/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+    get:
+      tags:
+      - routing
+      operationId: get_ring_groups
+      summary: Get a group.
+      responses:
+        '200':
+          description: as it is now
+          content:
+            application/json:
+              schema:
+                type: object
+        default: *id001
+    patch:
+      tags:
+      - routing
+      operationId: change_ring_groups
+      summary: Change a group; what is left out is cleared. Capability routing.manage.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - strategy
+              properties:
+                label:
+                  type: string
+                strategy:
+                  type: string
+                  description: RING_ALL, SEQUENTIAL, ROUND_ROBIN or RANDOM
+                members:
+                  type: array
+                  items:
+                    type: string
+                ring_seconds:
+                  type: integer
+      responses:
+        '200':
+          description: as it is now
+          content:
+            application/json:
+              schema:
+                type: object
+        default: *id001
+    delete:
+      tags:
+      - routing
+      operationId: delete_ring_groups
+      summary: Delete a group. Capability routing.manage.
+      responses:
+        '204':
+          description: gone
+        default: *id001
+  /forwardings:
+    get:
+      tags:
+      - routing
+      operationId: list_forwardings
+      summary: List how extensions forward their calls.
+      parameters:
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: page
+          content:
+            application/json:
+              schema:
+                type: object
+        default: *id001
+    post:
+      tags:
+      - routing
+      operationId: create_forwardings
+      summary: Forward an extension's calls. Capability routing.manage.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - number
+              - mode
+              properties:
+                number:
+                  type: string
+                  description: The extension whose calls they are.
+                enabled:
+                  type: boolean
+                mode:
+                  type: string
+                  description: ALWAYS, BUSY, NO_ANSWER or UNAVAILABLE
+                targets:
+                  type: array
+                  items:
+                    type: string
+                ring_seconds:
+                  type: integer
+      responses:
+        '201':
+          description: as it is now
+          content:
+            application/json:
+              schema:
+                type: object
+        default: *id001
+  /forwardings/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+    get:
+      tags:
+      - routing
+      operationId: get_forwardings
+      summary: Get a forwarding.
+      responses:
+        '200':
+          description: as it is now
+          content:
+            application/json:
+              schema:
+                type: object
+        default: *id001
+    patch:
+      tags:
+      - routing
+      operationId: change_forwardings
+      summary: Change a forwarding; what is left out is cleared. Capability routing.manage.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - number
+              - mode
+              properties:
+                number:
+                  type: string
+                  description: The extension whose calls they are.
+                enabled:
+                  type: boolean
+                mode:
+                  type: string
+                  description: ALWAYS, BUSY, NO_ANSWER or UNAVAILABLE
+                targets:
+                  type: array
+                  items:
+                    type: string
+                ring_seconds:
+                  type: integer
+      responses:
+        '200':
+          description: as it is now
+          content:
+            application/json:
+              schema:
+                type: object
+        default: *id001
+    delete:
+      tags:
+      - routing
+      operationId: delete_forwardings
+      summary: Stop a forwarding. Capability routing.manage.
+      responses:
+        '204':
+          description: gone
+        default: *id001
+  /registrations:
+    get:
+      tags:
+      - devices
+      operationId: list_registrations
+      summary: List the phones that are connected. Capability devices.view.
+      parameters:
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: page
+          content:
+            application/json:
+              schema:
+                type: object
+        default: *id001
+  /lamps:
+    get:
+      tags:
+      - media
+      operationId: list_lamps
+      summary: Which extensions are ringing or busy right now, and who is talking to whom. Capability calls.view.
+      parameters:
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: page
+          content:
+            application/json:
+              schema:
+                type: object
+        default: *id001
+  /parked-calls:
+    get:
+      tags:
+      - media
+      operationId: list_parked_calls
+      summary: Calls waiting to be picked up from any phone. Capability calls.view.
+      parameters:
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: page
+          content:
+            application/json:
+              schema:
+                type: object
+        default: *id001
+  /voicemails/{id}:read:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+    post:
+      tags:
+      - media
+      operationId: do_voicemails_read
+      summary: Mark a message as heard. Capability voicemail.view.
+      responses:
+        '200':
+          description: as it is now
+          content:
+            application/json:
+              schema:
+                type: object
+        default: *id001
+  /voicemails/{id}/content:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+    get:
+      tags:
+      - media
+      operationId: get_voicemails_content
+      summary: The sound of a message, as a WAV file. Capability voicemail.view.
+      responses:
+        '200':
+          description: the file
+          content:
+            application/octet-stream: {}
+        default: *id001
+  /recordings/{id}/content:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+    get:
+      tags:
+      - media
+      operationId: get_recordings_content
+      summary: The sound of a recording, as a WAV file. Capability recordings.view.
+      responses:
+        '200':
+          description: the file
+          content:
+            application/octet-stream: {}
+        default: *id001
+  /objects/{id}/content:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+    get:
+      tags:
+      - media
+      operationId: get_objects_content
+      summary: What is in a stored file. Capability objects.rw.
+      responses:
+        '200':
+          description: the file
+          content:
+            application/octet-stream: {}
+        default: *id001
+  /gateway-status:
+    get:
+      tags:
+      - numbering
+      operationId: list_gateway_status
+      summary: Whether outside lines are working. Capability carriers.manage.
+      parameters:
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: page
+          content:
+            application/json:
+              schema:
+                type: object
+        default: *id001
+  /call-flow-status:
+    get:
+      tags:
+      - routing
+      operationId: list_call_flow_status
+      summary: Which opening hours are in force right now.
+      parameters:
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: page
+          content:
+            application/json:
+              schema:
+                type: object
+        default: *id001
+  /users/{id}:activate:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+    post:
+      tags:
+      - people
+      operationId: do_users_activate
+      summary: Let a user in. Capability users.manage.
+      responses:
+        '200':
+          description: as it is now
+          content:
+            application/json:
+              schema:
+                type: object
+        default: *id001
+  /users/{id}:deactivate:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+    post:
+      tags:
+      - people
+      operationId: do_users_deactivate
+      summary: Keep a user out for good. Capability users.manage.
+      responses:
+        '200':
+          description: as it is now
+          content:
+            application/json:
+              schema:
+                type: object
+        default: *id001
+  /users/{id}:suspend:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+    post:
+      tags:
+      - people
+      operationId: do_users_suspend
+      summary: Keep a user out for now. Capability users.manage.
+      responses:
+        '200':
+          description: as it is now
+          content:
+            application/json:
+              schema:
+                type: object
+        default: *id001
+  /extensions/{id}/sip-credential:
+    parameters:
+    - *id_or_number
+    get:
+      tags:
+      - numbering
+      operationId: get_extensions_sip_credential
+      summary: What a phone signs in with, password included. Capability numbering.manage.
+      responses:
+        '200':
+          description: as it is now
+          content:
+            application/json:
+              schema:
+                type: object
+        default: *id001
 components:
   securitySchemes:
     bearerAuth:

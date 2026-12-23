@@ -632,6 +632,7 @@ async fn run(cfg: Config, chosen: control::settings::Settings, config_path: Path
         provision_dir: cfg.provision_dir(),
         storage_location: describe_storage(&cfg),
         identities: identities.clone(),
+        keys: control::keys::Keys::new(store.clone()),
         audit,
         automations: automations.clone(),
         phones: phones.clone(),

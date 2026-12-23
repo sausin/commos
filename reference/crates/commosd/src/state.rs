@@ -17,6 +17,7 @@ use crate::control::automations::Automations;
 use crate::control::callflow::CallFlowService;
 use crate::control::identities::Identities;
 use crate::control::ivr::IvrService;
+use crate::control::keys::Keys;
 use crate::control::messaging::MessagingService;
 use crate::control::objects::ObjectService;
 use crate::control::phones::Phones;
@@ -116,6 +117,8 @@ pub struct AppState {
     pub storage_location: String,
     /// PINs, and who is who.
     pub identities: Identities,
+    /// How other programs sign in.
+    pub keys: Keys,
     /// Who changed what.
     pub audit: Audit,
     /// Whenever this happens, do that.

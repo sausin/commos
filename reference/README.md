@@ -138,6 +138,9 @@ ephemeral in-process store (tests), set `database_url` to `memory://`.
 - `GET /livez`, `GET /readyz`, `GET /info` — operational signals (unauthenticated).
 - `GET /dashboard` — the switchboard (who is on the phone with whom; hold, park, transfer, hang up) and everything to be set up; `GET /onboarding` leads to its *Find phones*. Self-contained: no outside fonts or scripts.
 - `GET /v1/lamps` — which extensions are busy or ringing, and who is connected to whom.
+- `GET|POST /v1/api-keys`, `DELETE /v1/api-keys/{id}` — access for other programs. `POST /mcp` — the same API as tools for
+  assistants (Model Context Protocol, streamable HTTP, no sessions). `/oauth/*` and `/.well-known/oauth-*` — how they ask for a key.
+- `POST /v1/extensions/{id or number}:check-in`, `:check-out`, `GET /v1/extensions/{id or number}/phone` — who is at a phone.
 - `GET /v1/onboarding/environments`, `GET /v1/onboarding/suggest`, `POST /v1/onboarding/apply` — the wizard's detect-and-apply API.
 - `GET|POST /v1/config` — export/import the `pbx.yaml`; `GET /provision/:file` — phone auto-provisioning (unauthenticated; accepts `<mac>.cfg`, `cfg<mac>`, `cfg<mac>.xml`).
 - `GET /v1/{users,extensions,devices}[/{id}]` — the provisioning directory.

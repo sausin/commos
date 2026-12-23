@@ -64,6 +64,7 @@ Legend: 🔒 requires the named capability · ⚡ emits event(s).
 ## Integration & extensibility
 | Method & path | Capability 🔒 | Emits ⚡ |
 |---------------|--------------|----------|
+| `GET/POST /api-keys` · `DELETE /api-keys/{id}` | `iam.manage` | — |
 | `GET/POST /webhooks` · `GET/PATCH/DELETE /webhooks/{id}` | `integrations.manage` | `WebhookDelivered\|Failed` |
 | `GET/POST /automations` | `integrations.manage` | `AutomationTriggered` |
 | `GET/POST /ai/jobs` · `GET /ai/jobs/{id}` | `ai.jobs` | `AIJobQueued`, `AIJobCompleted\|Failed` |

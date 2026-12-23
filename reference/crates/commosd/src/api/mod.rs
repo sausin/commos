@@ -28,7 +28,9 @@ mod tests_v1;
 mod updates;
 pub mod health;
 pub mod introspect;
+mod keys;
 mod look;
+mod mcp;
 pub mod messages;
 pub mod objects;
 pub mod onboarding;
@@ -91,6 +93,13 @@ async fn console_guard(
     req: axum::extract::Request,
     next: Next,
 ) -> Response {
+    let mut resp = console(st, peer, req, next).await;
+    // Nobody else's page may show this one inside it, to have somebody press its buttons unawares.
+    resp.headers_mut().insert(header::X_FRAME_OPTIONS, header::HeaderValue::from_static("DENY"));
+    resp
+}
+
+async fn console(st: AppState, peer: SocketAddr, req: axum::extract::Request, next: Next) -> Response {
     let admin = &st.admin;
     if admin.is_dev_mode() {
         // No credential to demand — admit trusted peers, refuse the public internet outright
@@ -188,6 +197,7 @@ pub fn router(state: AppState) -> Router {
         .merge(documents::routes::<commos_core::entities::document::Department>())
         .merge(platform::routes())
         .merge(system::routes())
+        .merge(keys::routes())
         .merge(streams::routes())
         .merge(updates::routes())
         .route("/call-flows", get(call_flows::list_call_flows).post(call_flows::create_call_flow))
@@ -295,8 +305,14 @@ pub fn router(state: AppState) -> Router {
         .layer(middleware::from_fn_with_state(state.clone(), guard::guard))
         .layer(middleware::from_fn_with_state(state.clone(), around_v1));
 
+    // Assistants use the same API, by way of tools.
+    let ours: Router = Router::new().nest("/v1", v1.clone()).with_state(state.clone());
+    let tools = post(move |st, from, at, headers, body| mcp::handle(ours.clone(), st, from, at, headers, body));
+
     let app = Router::new()
         .nest("/v1", v1)
+        .route("/mcp", tools)
+        .merge(keys::open_routes())
         // Admin authentication — login/logout/whoami gate the privileged setup operations
         // (onboarding apply, config import). Unauthenticated login; the rest need an admin.
         .route("/admin/login", post(admin::login::<AppState>).layer(middleware::from_fn_with_state(state.clone(), guard::logins)))

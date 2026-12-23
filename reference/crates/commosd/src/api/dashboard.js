@@ -934,17 +934,102 @@ function alertRow(a) {
   ] });
 }
 
-const THINGS = { extensions: "extension", "ring-groups": "group", queues: "queue", ivrs: "menu", "call-flows": "opening hours", conferences: "conference", forwardings: "forwarding", carriers: "outside line", gateways: "outside line's server", trunks: "outside line's settings", dids: "phone number", policies: "calling rule", users: "person", devices: "phone", automations: "alert", objects: "file", webhooks: "webhook", calls: "call", routes: "route", backups: "backup", "blocked-addresses": "blocked address", certificates: "certificate", organisations: "organisation" };
+// ---- other programs --------------------------------------------------------------------------
+
+const EVERYTHING = __CAPABILITIES__;
+/** What another program may do, in words. What is not here comes only with everything. */
+const MAY = [
+  ["Check people in and out of rooms and desks", "desks.manage"], ["See calls: who, when and with whom", "calls.view"], ["Place calls", "calls.originate"],
+  ["Transfer, hold and end calls", "calls.control"], ["Voicemail", "voicemail.view"], ["Call recordings", "recordings.view"],
+  ["See which phones are connected", "devices.view"], ["Add, change and delete extensions", "numbering.manage"],
+  ["Change groups, queues, menus and forwarding", "routing.manage"], ["Conferences", "conf.manage"], ["Outside lines", "carriers.manage"],
+  ["See what calls cost", "billing.view"], ["Be told of everything that happens", "integrations.manage"],
+];
+const ROLES = {
+  desk: ["Check people in and out", ["desks.manage"]],
+  calls: ["See, place and end calls, and see voicemail", ["calls.view", "calls.originate", "calls.control", "voicemail.view", "devices.view"]],
+  both: ["Check people in and out, and handle calls and voicemail", ["desks.manage", "calls.view", "calls.originate", "calls.control", "voicemail.view", "devices.view"]],
+  look: ["Only look: calls, voicemail, phones and costs", ["calls.view", "voicemail.view", "devices.view", "billing.view"]],
+  all: ["Everything but giving access, the settings and backups", EVERYTHING],
+};
+const roleOf = (caps) => (Object.values(ROLES).find(([, c]) => c.length === caps.length && c.every((x) => caps.includes(x))) || [caps.map((c) => (MAY.find(([, m]) => m === c) || [c])[0]).join("; ") || "Only see the phones' names and numbers"])[0];
+/** Choosing what a program may do. */
+function mayDo() {
+  const how = choice("", [["", "Choose…"], ...Object.entries(ROLES).map(([k, [t]]) => [k, t]), ["own", "Choose one by one"]]);
+  const ticks = MAY.map(([t, c]) => Object.assign(tick(t), { cap: c })), own = h("div", { hidden: true }, ticks);
+  how.onchange = () => (own.hidden = how.value !== "own");
+  const node = [field("It may", how, "Give it no more than it needs. It can always see the phones' names and numbers."), own];
+  return { node, get: () => {
+    if (!how.value) throw new Error("Choose what it may do.");
+    return how.value === "own" ? ticks.filter((t) => t.box.checked).map((t) => t.cap) : ROLES[how.value][1];
+  } };
+}
+const copies = (label, what) => h("button", { type: "button", onclick: async (ev) => {
+  const b = ev.currentTarget;
+  try { await navigator.clipboard.writeText(what); b.textContent = "Copied"; } catch { prompt("Copy this:", what); }
+} }, label);
+const codeLine = (what) => h("div", { cls: "line" }, h("code", { cls: "long" }, what), copies("Copy", what));
+
+function makeKey() {
+  const name = text("", { required: true, maxlength: 80, placeholder: "Booking system" }), may = mayDo();
+  const until = text("", { type: "date" });
+  form("Let another program in", null, [field("What is it for?", name), may.node, field("Until", until, "Empty: until you withdraw it.")], async () => {
+    const end = until.value && new Date(until.value + "T00:00");
+    if (end) end.setDate(end.getDate() + 1);
+    const made = await api("POST", "/api-keys", { name: name.value.trim(), capabilities: may.get(), ...(end && { expires_at: end.toISOString() }) });
+    setTimeout(() => showKey(made));
+    return "Made";
+  }, "Make a key");
+}
+function showKey(k) {
+  form("The key for “" + k.name + "”", "Copy it now: it cannot be shown again. Whoever has it can do what you allowed.", [
+    codeLine(k.key),
+    h("h4", null, "For a program that uses the API"),
+    h("p", { cls: "hint" }, "It goes with every request, as shown here. ", h("a", { href: "#", onclick: (ev) => { ev.preventDefault(); api("GET", "/openapi.json").then((d) => keep(new Blob([JSON.stringify(d, null, 1)]), "commos-openapi.json")).catch((e) => toast(e.message, true)); } }, "Download the API's description"), "."),
+    codeLine(`curl -H "Authorization: Bearer ${k.key}" ${location.origin}/v1/extensions`),
+    h("h4", null, "For an assistant (MCP)"),
+    h("p", { cls: "hint" }, "The address is ", h("code", null, location.origin + "/mcp"), ", with the same header. In Claude Code:"),
+    codeLine(`claude mcp add --transport http commos ${location.origin}/mcp --header "Authorization: Bearer ${k.key}"`),
+  ], null);
+}
+async function programsCard() {
+  const keys = await all("/api-keys");
+  return card("Other programs", "Let a booking system, a customer database or an assistant use the phone system. Assistants that speak MCP can also ask for access by themselves: give them the address " + location.origin + "/mcp.", opens("Let a program in", makeKey, "primary"),
+    list(keys, (k) => {
+      const ended = k.expires_at && new Date(k.expires_at) < new Date();
+      return row({
+        title: k.name, sub: [roleOf(k.capabilities), k.last_used_at ? "Last used " + time(k.last_used_at) : "Not used yet", k.expires_at && !ended && "Until " + time(k.expires_at)].filter(Boolean).join(" · "),
+        badges: ended && badge("Expired", "grey"),
+        acts: button("Withdraw", async () => { if (!confirm("Withdraw the key of “" + k.name + "”? It stops working at once.")) return false; await api("DELETE", "/api-keys/" + k.id); return "Withdrawn"; }, "danger"),
+      });
+    }, "None yet."));
+}
+/** A program has sent somebody here to ask for access. */
+async function allowTab() {
+  const q = location.hash.split("?").slice(1).join("?"), asked = Object.fromEntries(new URLSearchParams(q)), who = await api("GET", "/api-keys/allow?" + q), may = mayDo();
+  const go = async (more) => {
+    const { go: to } = await api("POST", "/api-keys/allow", { ...asked, ...more });
+    $("main").replaceChildren(card(more.refuse ? "Refused" : "“" + who.asks + "” may come in", "You can close this page and go back to where you came from.", null));
+    location.href = to;
+    return false;
+  };
+  return [card("“" + who.asks + "” asks to use this phone system", null, null, h("div", { cls: "ask" },
+    h("p", null, "Go on only if you have just started this yourself. The answer goes to ", h("b", null, /:$/.test(who.to) ? "the app “" + who.to.slice(0, -1) + "” on this device" : /^(localhost|127\.|\[::1)/.test(who.to) ? "a program on this computer" : who.to), "."),
+    may.node, h("div", { cls: "formacts" }, button("Refuse", () => go({ refuse: true })), button("Allow", () => go({ capabilities: may.get() }), "primary"))))];
+}
+
+const THINGS = { "api-keys": "access for", extensions: "extension", "ring-groups": "group", queues: "queue", ivrs: "menu", "call-flows": "opening hours", conferences: "conference", forwardings: "forwarding", carriers: "outside line", gateways: "outside line's server", trunks: "outside line's settings", dids: "phone number", policies: "calling rule", users: "person", devices: "phone", automations: "alert", objects: "file", webhooks: "webhook", calls: "call", routes: "route", backups: "backup", "blocked-addresses": "blocked address", certificates: "certificate", organisations: "organisation" };
 const DID = { create: "added", change: "changed", delete: "deleted", hangup: "ended", "check-out": "checked out", activate: "made active", deactivate: "deleted", replace: "uploaded", restore: "restored", renew: "renewed", revoke: "withdrawn", pin: "given a new PIN or none" };
 function deedRow(d) {
   const about = d.action.startsWith("backups.") ? "" : d.target_name || (D.users.find((u) => "users/" + u.id === d.target_ref) || {}).display_name, cut = d.action.lastIndexOf("."), thing = d.action.slice(0, cut), verb = d.action.slice(cut + 1);
   const title = d.action === "admin.login" ? "Signed in" : d.action === "admin.login-refused" ? "Wrong administrator password"
+    : d.action === "api-keys.allow.create" ? (about ? "Allowed “" + about + "” in" : "Refused a program access")
     : d.action === "billing.exports.create" ? "Downloaded the list of calls"
     : d.action === "settings.change" ? "Settings changed: " + about.split(", ").map((k) => (OPTIONS.find((o) => o.key === k) || { label: k }).label).join(", ")
     : d.action === "settings.apply.create" ? "Restarted the phone system" : d.action === "settings.test-email.create" ? "Sent a test email"
     : ((THINGS[thing] || thing) + " " + (about ? "“" + (thing === "calls" ? user(about) : about) + "” " : "") + (DID[verb] || verb.replace(/-/g, " "))).replace(/^./, (c) => c.toUpperCase());
   const [who, ip] = d.actor_ref.split("@"), person = (D.users.find((u) => "user:" + u.id === who) || {}).display_name;
-  return row({ title, sub: time(d.at) + " · " + (person || { admin: "Administrator", service: "Another program" }[who] || who) + (ip ? " · from " + ip : ""), badges: verb === "login-refused" && badge("Refused", "err") });
+  return row({ title, sub: time(d.at) + " · " + (person || (who.startsWith("key:") && who.slice(4) + ", a program") || { admin: "Administrator", service: "Another program" }[who] || who) + (ip ? " · from " + ip : ""), badges: verb === "login-refused" && badge("Refused", "err") });
 }
 
 // ---- System ----------------------------------------------------------------------------------
@@ -1044,13 +1129,14 @@ async function boxCards() {
 
 async function systemTab() {
   const [info, events, log] = await Promise.all([api("GET", "/info"), api("GET", "/_introspect/events"), api("GET", "/audit?limit=100&cursor=newest"), need("extensions", "users", "automations")]);
-  const box = org ? [] : await boxCards();
+  const [box, programs] = await Promise.all([org ? [] : boxCards(), programsCard()]);
   const up = (Date.now() - new Date(info.started_at)) / 60000;
   const cell = (k, v) => h("div", { cls: "infocell" }, h("div", { cls: "k" }, k), h("div", { cls: "v" }, v || "–"));
   return [
     card("This system", null, [h("a", { cls: "button", href: "#setup" }, "Find phones"), h("a", { cls: "button", href: "/metrics" }, "Metrics")],
       h("div", { cls: "infobar" }, cell("Version", info.version), cell("Running for", up > 2880 ? Math.floor(up / 1440) + " days" : up > 120 ? Math.floor(up / 60) + " hours" : Math.floor(up) + " minutes"), cell("Machine", info.arch + " / " + info.os), cell("Layout", info.topology), cell("Spec", info.spec_version))),
     card("Tell me when…", "Get an email, or tell another program, when something happens.", opens("Add an alert", () => editAlert(), "primary"), list(D.automations, alertRow, "No alerts yet. A good first one is an outside line that stops working.")),
+    programs,
     box,
     card("Who changed what", "Every change and sign-in. Entries cannot be edited, and it shows if somebody has tampered with them.", button("Check it is complete", async () => {
       const c = await api("GET", "/audit/check");
@@ -1079,7 +1165,8 @@ const TABS = [
 ];
 // Reached from elsewhere, and then belonging to that.
 const SETUP_TAB = ["setup", "Find phones", setupTab, 0];
-const tab = () => [...TABS, SETUP_TAB].find(([id]) => "#" + id === location.hash) || TABS[0];
+const ALLOW_TAB = ["allow", "Access", allowTab, 0];
+const tab = () => [...TABS, SETUP_TAB, ALLOW_TAB].find(([id]) => "#" + id === location.hash.split("?")[0]) || TABS[0];
 let drawn = 0;
 
 const ICONS = {
@@ -1095,7 +1182,7 @@ function icon(name) {
 }
 /** The tabs at the top; on a narrow screen, the most used at the bottom, where a thumb is. */
 function drawNav(at) {
-  at = at === "setup" ? "people" : at;
+  at = { setup: "people", allow: "system" }[at] || at;
   const unheard = (D.voicemails || []).filter((v) => !v.read).length, sig = at + unheard;
   if (drawNav.sig === sig) return;
   drawNav.sig = sig;

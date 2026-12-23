@@ -207,6 +207,9 @@ where
     type Rejection = Problem;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        if let Some(k) = parts.extensions.get::<super::guard::Keyed>() {
+            return Ok(TenantContext { tenant_id: k.0, subject: None });
+        }
         let trusted = super::peer::is_trusted_peer(parts);
         let header = parts
             .headers

@@ -64,6 +64,7 @@ fn state() -> AppState {
         provision_dir: String::new(),
         storage_location: String::new(),
         identities: identities::Identities::new(s(), routing.clone(), b"pins"),
+        keys: keys::Keys::new(s()),
         audit: audit::Audit::new(s(), routing.clone()),
         automations: automations::Automations::new(s(), routing.clone(), None),
         phones: phones::Phones::new(s(), routing.clone(), registrations.clone()),
@@ -247,6 +248,196 @@ async fn whoever_checks_in_is_on_the_phone() {
     admin.post(&format!("/v1/users/{}/grant", id(&user)), json!({"capability": "desks.manage"})).await;
     assert_eq!(desk.status(Method::POST, "/v1/extensions/101/check-in", Some(who)).await, 200);
     assert_eq!(desk.status(Method::DELETE, &format!("/v1/extensions/{}", id(&ext)), None).await, 403);
+}
+
+#[tokio::test]
+async fn a_key_may_do_what_it_was_given_and_no_more() {
+    let st = state();
+    let admin = Client::admin(&st).await;
+    let ext = admin.post("/v1/extensions", json!({"number": "101", "destination_ref": "sip:101", "label": "Room 101"})).await;
+    for bad in [json!({"name": "", "capabilities": []}), json!({"name": "x", "capabilities": ["iam.manage"]}), json!({"name": "x", "capabilities": ["system.manage"]})] {
+        assert_eq!(admin.status(Method::POST, "/v1/api-keys", Some(bad)).await, 400);
+    }
+    let made = admin.post("/v1/api-keys", json!({"name": "Bookings", "capabilities": ["desks.manage"]})).await;
+    assert!(made.get("hash").is_none());
+    let key = Client { token: made["key"].as_str().unwrap().into(), ..admin.clone() };
+
+    assert_eq!(key.post("/v1/extensions/101:check-in", json!({"name": "Ms Rao"})).await["occupant"]["name"], "Ms Rao");
+    assert_eq!(key.get("/v1/extensions").await["items"].as_array().unwrap().len(), 1);
+    for (m, path) in [
+        (Method::GET, "/v1/voicemails"), (Method::GET, "/v1/calls"), (Method::GET, "/v1/events"), (Method::GET, "/v1/api-keys"), (Method::GET, "/v1/config"),
+        (Method::GET, "/v1/users"), (Method::GET, "/v1/backups"), (Method::GET, "/v1/settings"), (Method::GET, "/v1/conferences"),
+    ] {
+        assert_eq!(key.status(m, path, None).await, 403, "{path}");
+    }
+    assert_eq!(key.status(Method::DELETE, &format!("/v1/extensions/{}", id(&ext)), None).await, 403);
+    // It is for one organisation, whatever the request says.
+    let elsewhere = Client { acts_for: Some(Uuid::now_v7().to_string()), ..key.clone() };
+    assert_eq!(elsewhere.get("/v1/extensions").await["items"].as_array().unwrap().len(), 1);
+    // The console is not the API.
+    assert_eq!(key.status(Method::GET, "/dashboard", None).await, 401);
+    assert_eq!(key.status(Method::GET, "/admin/whoami", None).await, 401);
+
+    // What it did is on record under its name, and it can be seen to be in use.
+    let log = admin.get("/v1/audit?cursor=newest").await;
+    assert!(log["items"].as_array().unwrap().iter().any(|d| d["action"] == "extensions.check-in" && d["actor_ref"] == "key:Bookings@127.0.0.1"), "{log}");
+    let all = admin.get("/v1/api-keys").await;
+    assert!(all["items"][0]["last_used_at"].is_string() && all["items"][0].get("hash").is_none() && !all.to_string().contains("cmos_"));
+
+    // Even everything a key can be given does not make more keys.
+    let all = admin.post("/v1/api-keys", json!({"name": "All", "capabilities": keys::CAPABILITIES})).await;
+    let all = Client { token: all["key"].as_str().unwrap().into(), ..admin.clone() };
+    assert_eq!(all.status(Method::POST, "/v1/api-keys", Some(json!({"name": "x", "capabilities": []}))).await, 403);
+    assert_eq!(all.status(Method::POST, "/v1/ring-groups", Some(json!({"label": "Desk", "strategy": "RING_ALL", "members": ["sip:101"], "ring_seconds": 20}))).await, 201);
+
+    assert_eq!(admin.status(Method::DELETE, &format!("/v1/api-keys/{}", id(&made)), None).await, 204);
+    assert_eq!(key.status(Method::GET, "/v1/extensions", None).await, 401);
+}
+
+/// Ask `/mcp` for something, with this key.
+async fn mcp(c: &Client, method: &str, params: Value) -> Value {
+    let (status, said) = c.send(Method::POST, "/mcp", Some(json!({"jsonrpc": "2.0", "id": 7, "method": method, "params": params}))).await;
+    assert_eq!((status, &said["id"]), (StatusCode::OK, &json!(7)), "{said}");
+    said
+}
+
+/// What a tool says, and whether that is that it failed.
+async fn tool(c: &Client, name: &str, arguments: Value) -> (bool, Value) {
+    let said = mcp(c, "tools/call", json!({"name": name, "arguments": arguments})).await["result"].take();
+    let text = said["content"][0]["text"].as_str().unwrap().to_string();
+    (said["isError"] == true, serde_json::from_str(&text).unwrap_or(Value::String(text)))
+}
+
+#[tokio::test]
+async fn an_assistant_uses_the_phone_system() {
+    let st = state();
+    let admin = Client::admin(&st).await;
+    for (n, name) in [("101", "Room 101"), ("102", "Room 102")] {
+        admin.post("/v1/extensions", json!({"number": n, "destination_ref": format!("sip:{n}"), "label": name})).await;
+    }
+    let with = |name: &'static str, caps: Value| {
+        let admin = admin.clone();
+        async move {
+            let made = admin.post("/v1/api-keys", json!({"name": name, "capabilities": caps})).await;
+            Client { token: made["key"].as_str().unwrap().into(), ..admin }
+        }
+    };
+    let desk = with("Desk", json!(["desks.manage"])).await;
+    let hello = mcp(&desk, "initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})).await;
+    assert_eq!((&hello["result"]["protocolVersion"], &hello["result"]["serverInfo"]["name"]), (&json!("2025-06-18"), &json!("commos")));
+    assert_eq!(desk.status(Method::POST, "/mcp", Some(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))).await, 202);
+    let names = |v: Value| v["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(names(mcp(&desk, "tools/list", json!({})).await), ["list_phones", "list_destinations", "phone_status", "check_in", "check_out"]);
+
+    let (failed, said) = tool(&desk, "check_in", json!({"number": "101", "name": "Ms Rao", "display": "Welcome, Ms Rao"})).await;
+    assert!(!failed && said["occupant"]["display"] == "Welcome, Ms Rao", "{said}");
+    let (failed, said) = tool(&desk, "check_in", json!({"number": "101", "name": "Mr Bo"})).await;
+    assert!(failed && said.as_str().unwrap().contains("checked in"), "{said}");
+    let (_, said) = tool(&desk, "list_phones", json!({"find": "rao"})).await;
+    assert_eq!((said["phones"].as_array().unwrap().len(), &said["phones"][0]["number"]), (1, &json!("101")));
+    assert!(tool(&desk, "check_in", json!({"number": "101"})).await.0, "no name");
+    assert!(tool(&desk, "check_in", json!({"number": "101", "name": "x", "room": 1})).await.0, "something it does not take");
+    assert!(tool(&desk, "current_calls", json!({})).await.0, "not allowed");
+    assert!(!tool(&desk, "check_out", json!({"number": "101"})).await.0);
+    let log = admin.get("/v1/audit?cursor=newest").await;
+    assert!(log["items"].as_array().unwrap().iter().any(|d| d["action"] == "extensions.check-out" && d["actor_ref"] == "key:Desk@127.0.0.1"));
+
+    let calls = with("Calls", json!(["calls.view", "calls.originate", "calls.control", "voicemail.view"])).await;
+    let (failed, made) = tool(&calls, "place_call", json!({"from": "101", "to": "102"})).await;
+    assert!(!failed && made["from"] == "101" && made["to"] == "102", "{made}");
+    assert_eq!(tool(&calls, "current_calls", json!({})).await.1["calls"][0]["call_id"], made["call_id"]);
+    assert!(!tool(&calls, "hang_up", json!({"call_id": made["call_id"]})).await.0);
+    assert_eq!(tool(&calls, "current_calls", json!({})).await.1["calls"], json!([]));
+    let (_, past) = tool(&calls, "call_history", json!({"number": "102"})).await;
+    assert_eq!((past["calls"].as_array().unwrap().len(), &past["calls"][0]["call_id"]), (1, &made["call_id"]));
+    assert_eq!(tool(&calls, "call_history", json!({"number": "103"})).await.1["calls"], json!([]));
+    assert_eq!(tool(&calls, "call_history", json!({"since": "2199-01-01T00:00:00Z"})).await.1["calls"], json!([]));
+    assert!(tool(&calls, "place_call", json!({"from": "101", "to": "999"})).await.1.as_str().unwrap().contains("no extension 999"));
+    assert_eq!(tool(&calls, "list_voicemails", json!({})).await.1["voicemails"], json!([]));
+
+    let boss = with("Boss", json!(["numbering.manage", "routing.manage"])).await;
+    let (failed, said) = tool(&boss, "call_api", json!({"method": "POST", "path": "/ring-groups", "body": {"label": "Desk", "strategy": "RING_ALL", "members": ["sip:101"], "ring_seconds": 20}})).await;
+    assert!(!failed, "{said}");
+    let (_, there) = tool(&boss, "list_destinations", json!({})).await;
+    let group = format!("ringgroup:{}", id(&said));
+    assert_eq!(there["destinations"][0], json!({"kind": "group", "name": "Desk", "to": group}));
+    assert!(!tool(&boss, "set_forwarding", json!({"number": "101", "when": "busy", "to": group})).await.0);
+    assert!(!tool(&boss, "set_forwarding", json!({"number": "101", "when": "BUSY", "to": "102"})).await.0);
+    let all = admin.get("/v1/forwardings").await;
+    assert_eq!((all["items"].as_array().unwrap().len(), &all["items"][0]["targets"]), (1, &json!(["sip:102"])));
+    assert!(!tool(&boss, "set_forwarding", json!({"number": "101", "when": "BUSY"})).await.0);
+    assert_eq!(admin.get("/v1/forwardings").await["items"], json!([]));
+    assert!(!tool(&boss, "set_do_not_disturb", json!({"number": "102", "on": true})).await.0);
+    assert!(tool(&boss, "describe_api", json!({})).await.1.to_string().contains("POST /ring-groups"));
+    assert!(tool(&boss, "describe_api", json!({"path": "/extensions/{id}:check-in"})).await.1["about"]["post"].is_object());
+    assert!(tool(&boss, "call_api", json!({"method": "GET", "path": "/api-keys"})).await.0);
+
+    // Without a key, it says where to get one.
+    let nobody = Client { token: format!("tenant:{ADMIN_DEV_TENANT}"), ..admin.clone() };
+    assert_eq!(nobody.status(Method::POST, "/mcp", Some(json!({}))).await, 401);
+    assert_eq!(desk.status(Method::GET, "/mcp", None).await, 405);
+}
+
+#[tokio::test]
+async fn a_program_asks_for_a_key_by_itself() {
+    let st = state();
+    let admin = Client::admin(&st).await;
+    let send = |method: Method, path: String, form: Option<&'static str>, body: Vec<u8>| {
+        let app = admin.app.clone();
+        async move {
+            let mut req = Request::builder().method(method).uri(path).header("host", "pbx.example").extension(ConnectInfo::<SocketAddr>("127.0.0.1:9".parse().unwrap()));
+            if let Some(t) = form {
+                req = req.header("content-type", t);
+            }
+            app.oneshot(req.body(Body::from(body)).unwrap()).await.unwrap()
+        }
+    };
+    let read = |r: axum::response::Response| async move { serde_json::from_slice::<Value>(&to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap() };
+    let resp = send(Method::POST, "/mcp".into(), None, vec![]).await;
+    assert_eq!(resp.status(), 401);
+    let how = resp.headers()["www-authenticate"].to_str().unwrap().to_string();
+    assert_eq!(how, "Bearer resource_metadata=\"http://pbx.example/.well-known/oauth-protected-resource/mcp\"");
+    let about = read(send(Method::GET, "/.well-known/oauth-protected-resource/mcp".into(), None, vec![]).await).await;
+    assert_eq!((&about["resource"], &about["authorization_servers"][0]), (&json!("http://pbx.example/mcp"), &json!("http://pbx.example")));
+
+    let json_ = Some("application/json");
+    let reg = |uri: &str| json!({"client_name": "Claude", "redirect_uris": [uri]}).to_string().into_bytes();
+    assert_eq!(send(Method::POST, "/oauth/register".into(), json_, reg("http://evil.example/")).await.status(), 400);
+    let client = read(send(Method::POST, "/oauth/register".into(), json_, reg("http://localhost/cb")).await).await["client_id"].as_str().unwrap().to_string();
+
+    let (verifier, challenge) = ("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+    let ask = |uri: &str| format!("/oauth/authorize?response_type=code&client_id={client}&redirect_uri={uri}&code_challenge={challenge}&code_challenge_method=S256&state=x%26y");
+    // The port may be another each time; the address may not.
+    let resp = send(Method::GET, ask("http://localhost:4000/cb"), None, vec![]).await;
+    assert!(resp.headers()["location"].to_str().unwrap().starts_with("/dashboard#allow?client_id="));
+    assert_eq!(send(Method::GET, ask("https://evil.example/cb"), None, vec![]).await.status(), 400);
+    let plain = ask("http://localhost:4000/cb").replace("S256", "plain");
+    let resp = send(Method::GET, plain, None, vec![]).await;
+    assert!(resp.headers()["location"].to_str().unwrap().starts_with("http://localhost:4000/cb?error=invalid_request&state=x%26y"));
+
+    let mut d = json!({"client_id": client, "redirect_uri": "http://localhost:4000/cb", "code_challenge": challenge, "state": "x&y"});
+    let nobody = Client { token: String::new(), ..admin.clone() };
+    assert_eq!(nobody.status(Method::POST, "/v1/api-keys/allow", Some(d.clone())).await, 401);
+    let q = format!("client_id={client}&redirect_uri=http://localhost:4000/cb&code_challenge={challenge}&state=x%26y");
+    assert_eq!(admin.get(&format!("/v1/api-keys/allow?{q}")).await, json!({"asks": "Claude", "to": "localhost:4000"}));
+    d["capabilities"] = json!(["iam.manage"]);
+    assert_eq!(admin.status(Method::POST, "/v1/api-keys/allow", Some(d.clone())).await, 400);
+    d["capabilities"] = json!(["calls.view"]);
+    let go = admin.post("/v1/api-keys/allow", d.clone()).await["go"].as_str().unwrap().to_string();
+    let code = go.strip_prefix("http://localhost:4000/cb?code=").unwrap().split('&').next().unwrap().to_string();
+    assert!(go.contains("&state=x%26y&iss="));
+
+    let form = Some("application/x-www-form-urlencoded");
+    let body = format!("grant_type=authorization_code&code={code}&client_id={client}&redirect_uri=http%3A%2F%2Flocalhost%3A4000%2Fcb&code_verifier={verifier}");
+    let got = read(send(Method::POST, "/oauth/token".into(), form, body.clone().into_bytes()).await).await;
+    assert_eq!(got["token_type"], "Bearer", "{got}");
+    assert_eq!(send(Method::POST, "/oauth/token".into(), form, body.into_bytes()).await.status(), 400, "once only");
+    let claude = Client { token: got["access_token"].as_str().unwrap().into(), ..admin.clone() };
+    assert_eq!(tool(&claude, "current_calls", json!({})).await.1["calls"], json!([]));
+    assert_eq!(admin.get("/v1/api-keys").await["items"][0]["name"], "Claude");
+
+    d["refuse"] = json!(true);
+    assert!(admin.post("/v1/api-keys/allow", d).await["go"].as_str().unwrap().contains("error=access_denied"));
 }
 
 #[tokio::test]
