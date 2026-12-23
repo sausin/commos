@@ -159,7 +159,14 @@ impl ObjectStore for LocalObjectStore {
         let path = self.path_for(tenant, uri)?;
         match tokio::fs::remove_file(&path).await {
             Ok(()) => Ok(true),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Without the tenant's directory the share is not mounted, and "already gone" would
+                // make the caller forget a file that is still there.
+                if self.root_must_exist && !tokio::fs::try_exists(path.with_file_name("")).await.unwrap_or(false) {
+                    return Err(ObjectStoreError::Backend("recordings directory is not available".into()));
+                }
+                Ok(false)
+            }
             Err(e) => Err(ObjectStoreError::Backend(e.to_string())),
         }
     }

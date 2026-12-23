@@ -15,6 +15,7 @@
 //!
 //! **A crash loses only the last chunk.** Audio lands in a `.partial/<node>/<run>/` spool under the
 //! storage root as the call proceeds; whatever an earlier run left there is recovered at startup.
+//! Recording stops, and calls carry on, when free space runs low (see [`SpoolRoot::min_free`]).
 //! Dropping the last [`Recorder`] handle finishes the file, so every way a call can end is covered.
 
 use std::collections::HashMap;
@@ -23,10 +24,13 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use commos_core::common::Uuid;
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc::UnboundedSender;
+
+use crate::audio::AudioFormat;
 
 /// Audio handed to the writer at a time: ~4 s of G.711, so storage sees one small sequential
 /// append per call every few seconds rather than 50 a second.
@@ -35,8 +39,8 @@ const CHUNK_BYTES: usize = 32 * 1024;
 pub const QUEUE_BYTES: usize = 32 * 1024 * 1024;
 /// Longest recording kept (12 h of G.711), so a call that is never hung up cannot fill the disk.
 const MAX_RECORDING_BYTES: u64 = 12 * 3600 * 8000;
-/// μ-law digital silence, written in place of audio that storage was too slow to take.
-const SILENCE: u8 = 0xFF;
+/// How long a free-space reading is trusted.
+const FREE_SPACE_TTL: Duration = Duration::from_secs(5);
 const PARTIAL_DIR: &str = ".partial";
 
 /// Identifies one recording; `object_id` becomes the stored Object's id.
@@ -45,17 +49,20 @@ pub struct RecordingKey {
     pub tenant: Uuid,
     pub call_id: Uuid,
     pub object_id: Uuid,
+    pub format: AudioFormat,
 }
 
 impl RecordingKey {
     fn file_name(&self) -> String {
-        format!("{}.{}.{}", self.tenant, self.call_id, self.object_id)
+        format!("{}.{}.{}.{}", self.tenant, self.call_id, self.object_id, self.format.tag())
     }
 
     fn from_file_name(name: &str) -> Option<Self> {
-        let mut ids = name.split('.').map(|s| Uuid::parse(s).ok());
-        let key = RecordingKey { tenant: ids.next()??, call_id: ids.next()??, object_id: ids.next()?? };
-        ids.next().is_none().then_some(key)
+        let mut parts = name.split('.');
+        let mut id = || parts.next().and_then(|s| Uuid::parse(s).ok());
+        let (tenant, call_id, object_id) = (id()?, id()?, id()?);
+        let format = AudioFormat::from_tag(parts.next()?)?;
+        parts.next().is_none().then_some(RecordingKey { tenant, call_id, object_id, format })
     }
 }
 
@@ -75,6 +82,30 @@ pub struct SpoolRoot {
     /// Refuse to create `path` itself. Set for an operator-chosen mount: if the share is not
     /// mounted the directory is missing, and creating it would silently fill the local disk.
     pub must_exist: bool,
+    /// Bytes to leave free on its filesystem; 0 for no limit. Below this no new recording starts
+    /// here. Calls already being recorded may use half of it before they are cut short.
+    pub min_free: u64,
+}
+
+/// Recent free-space readings by directory, so storage is not asked on every write.
+#[derive(Default)]
+struct FreeSpace(HashMap<PathBuf, (Instant, u64)>);
+
+impl FreeSpace {
+    /// Bytes available in `dir`. A filesystem that cannot say is taken to have room.
+    fn get(&mut self, dir: &Path) -> u64 {
+        if let Some((at, free)) = self.0.get(dir) {
+            if at.elapsed() < FREE_SPACE_TTL {
+                return *free;
+            }
+        }
+        let free = match rustix::fs::statvfs(dir) {
+            Ok(s) if s.f_blocks > 0 => s.f_bavail.saturating_mul(s.f_frsize),
+            _ => u64::MAX,
+        };
+        self.0.insert(dir.into(), (Instant::now(), free));
+        free
+    }
 }
 
 enum Msg {
@@ -123,7 +154,9 @@ impl RecordingWriter {
     pub fn recorder(&self, tenant: Uuid, call_id: Uuid) -> Recorder {
         Recorder(Arc::new(Inner {
             writer: self.clone(),
-            key: RecordingKey { tenant, call_id, object_id: Uuid::now_v7() },
+            tenant,
+            call_id,
+            object_id: Uuid::now_v7(),
             state: Mutex::new(State::default()),
         }))
     }
@@ -135,7 +168,9 @@ pub struct Recorder(Arc<Inner>);
 
 struct Inner {
     writer: RecordingWriter,
-    key: RecordingKey,
+    tenant: Uuid,
+    call_id: Uuid,
+    object_id: Uuid,
     state: Mutex<State>,
 }
 
@@ -145,9 +180,16 @@ struct State {
     /// Bytes dropped since the last chunk the queue accepted.
     gap: u64,
     total: u64,
+    format: AudioFormat,
 }
 
 impl Recorder {
+    /// Set what the audio is encoded as, once negotiated; call before the first
+    /// [`write`](Self::write).
+    pub fn set_format(&self, format: AudioFormat) {
+        self.0.state.lock().expect("recorder mutex not poisoned").format = format;
+    }
+
     /// Append audio. Never blocks on storage.
     pub fn write(&self, audio: &[u8]) {
         let mut st = self.0.state.lock().expect("recorder mutex not poisoned");
@@ -156,7 +198,7 @@ impl Recorder {
         }
         st.total += audio.len() as u64;
         if st.total >= MAX_RECORDING_BYTES {
-            tracing::warn!(call_id = %self.0.key.call_id, "recording reached its maximum length; stopping");
+            tracing::warn!(call_id = %self.0.call_id, "recording reached its maximum length; stopping");
         }
         if st.chunk.capacity() == 0 {
             st.chunk.reserve_exact(CHUNK_BYTES + 2048);
@@ -169,6 +211,10 @@ impl Recorder {
 }
 
 impl Inner {
+    fn key(&self, format: AudioFormat) -> RecordingKey {
+        RecordingKey { tenant: self.tenant, call_id: self.call_id, object_id: self.object_id, format }
+    }
+
     fn submit(&self, st: &mut State) {
         let data = std::mem::take(&mut st.chunk);
         let len = data.len();
@@ -176,13 +222,13 @@ impl Inner {
         if w.queued.fetch_add(len, Ordering::Relaxed) + len > w.limit {
             w.queued.fetch_sub(len, Ordering::Relaxed);
             if st.gap == 0 {
-                tracing::error!(call_id = %self.key.call_id, "recording storage is not keeping up; dropping audio");
+                tracing::error!(call_id = %self.call_id, "recording storage is not keeping up; dropping audio");
             }
             st.gap += len as u64;
             return;
         }
         let gap = std::mem::take(&mut st.gap);
-        let _ = w.tx.send(Msg::Chunk { key: self.key, gap, data });
+        let _ = w.tx.send(Msg::Chunk { key: self.key(st.format), gap, data });
     }
 }
 
@@ -191,7 +237,7 @@ impl Drop for Inner {
         let mut st = std::mem::take(self.state.get_mut().unwrap_or_else(|e| e.into_inner()));
         if st.total > 0 {
             self.submit(&mut st);
-            let _ = self.writer.tx.send(Msg::End(self.key));
+            let _ = self.writer.tx.send(Msg::End(self.key(st.format)));
         }
     }
 }
@@ -204,31 +250,58 @@ fn run_dir(root: &Path, node: &str, run: &str) -> PathBuf {
     root.join(PARTIAL_DIR).join(node).join(run)
 }
 
+fn low_space() -> std::io::Error {
+    std::io::Error::other("too little free space (recordings_min_free_mb)")
+}
+
 struct SpoolFile {
     file: File,
     path: PathBuf,
     sha: Sha256,
     bytes: u64,
+    root: SpoolRoot,
 }
 
 impl SpoolFile {
     /// Create the spool file under the first root that accepts it.
-    fn create(roots: &[SpoolRoot], node: &str, run: &str, key: &RecordingKey) -> Option<Self> {
+    fn create(
+        roots: &[SpoolRoot],
+        node: &str,
+        run: &str,
+        key: &RecordingKey,
+        space: &mut FreeSpace,
+    ) -> Option<Self> {
         for root in roots {
             let dir = run_dir(&root.path, node, run);
             let path = dir.join(key.file_name());
             let opened = if root.must_exist && !root.path.is_dir() {
                 Err(std::io::Error::new(std::io::ErrorKind::NotFound, "directory missing (not mounted?)"))
             } else {
-                std::fs::create_dir_all(&dir).and_then(|()| File::create(&path))
+                std::fs::create_dir_all(&dir).and_then(|()| {
+                    if space.get(&root.path) < root.min_free {
+                        return Err(low_space());
+                    }
+                    File::create(&path)
+                })
             };
             match opened {
-                Ok(file) => return Some(SpoolFile { file, path, sha: Sha256::new(), bytes: 0 }),
+                Ok(file) => {
+                    return Some(SpoolFile { file, path, sha: Sha256::new(), bytes: 0, root: root.clone() })
+                }
                 Err(e) => tracing::error!(error = %e, dir = %root.path.display(), call_id = %key.call_id,
                     "cannot record to this directory"),
             }
         }
         None
+    }
+
+    /// Append `gap` bytes of silence, then `data`, unless space has nearly run out.
+    fn append_chunk(&mut self, gap: u64, silence: u8, data: &[u8], space: &mut FreeSpace) -> std::io::Result<()> {
+        if space.get(&self.root.path) < self.root.min_free / 2 {
+            return Err(low_space());
+        }
+        self.append_silence(gap, silence)?;
+        self.append(data)
     }
 
     fn append(&mut self, data: &[u8]) -> std::io::Result<()> {
@@ -238,8 +311,8 @@ impl SpoolFile {
         Ok(())
     }
 
-    fn append_silence(&mut self, mut len: u64) -> std::io::Result<()> {
-        let block = [SILENCE; 4096];
+    fn append_silence(&mut self, mut len: u64, silence: u8) -> std::io::Result<()> {
+        let block = [silence; 4096];
         while len > 0 {
             let n = len.min(block.len() as u64);
             self.append(&block[..n as usize])?;
@@ -272,15 +345,16 @@ fn write_loop(
     done: &UnboundedSender<Finished>,
 ) {
     let mut active: HashMap<Uuid, Active> = HashMap::new();
+    let mut space = FreeSpace::default();
     for msg in rx {
         match msg {
             Msg::Chunk { key, gap, data } => {
                 let a = active.entry(key.object_id).or_insert_with(|| {
-                    let spool = SpoolFile::create(roots, node, run, &key);
+                    let spool = SpoolFile::create(roots, node, run, &key, &mut space);
                     Active { broken: spool.is_none(), spool }
                 });
                 if let (false, Some(f)) = (a.broken, a.spool.as_mut()) {
-                    if let Err(e) = f.append_silence(gap).and_then(|()| f.append(&data)) {
+                    if let Err(e) = f.append_chunk(gap, key.format.silence(), &data, &mut space) {
                         tracing::error!(error = %e, call_id = %key.call_id, path = %f.path.display(),
                             "recording write failed; keeping what was stored so far");
                         a.broken = true;
@@ -367,7 +441,7 @@ pub mod tests {
     }
 
     pub fn root(path: &Path, must_exist: bool) -> SpoolRoot {
-        SpoolRoot { path: path.into(), must_exist }
+        SpoolRoot { path: path.into(), must_exist, min_free: 0 }
     }
 
     async fn next(rx: &mut UnboundedReceiver<Finished>) -> Finished {
@@ -423,6 +497,7 @@ pub mod tests {
         let dir = tmp("stall");
         let (w, rx) = RecordingWriter::channel(2 * CHUNK_BYTES);
         let rec = w.recorder(Uuid::now_v7(), Uuid::now_v7());
+        rec.set_format(AudioFormat::Alaw);
         (0..5).for_each(|_| rec.write(&[7; CHUNK_BYTES])); // two fit, three are dropped
         assert_eq!(w.queued.load(Ordering::Relaxed), 2 * CHUNK_BYTES);
 
@@ -438,7 +513,7 @@ pub mod tests {
         let got = std::fs::read(&f.path).unwrap();
         assert_eq!(got.len(), 5 * CHUNK_BYTES + 160);
         assert!(got[..2 * CHUNK_BYTES].iter().all(|&b| b == 7));
-        assert!(got[2 * CHUNK_BYTES..5 * CHUNK_BYTES].iter().all(|&b| b == SILENCE));
+        assert!(got[2 * CHUNK_BYTES..5 * CHUNK_BYTES].iter().all(|&b| b == AudioFormat::Alaw.silence()));
         assert!(got[5 * CHUNK_BYTES..].iter().all(|&b| b == 9));
         std::fs::remove_dir_all(dir).ok();
     }
@@ -456,10 +531,56 @@ pub mod tests {
         std::fs::remove_dir_all(local).ok();
     }
 
+    /// A root without enough free space is passed over; with no root left the call goes unrecorded.
+    #[tokio::test]
+    async fn no_recording_starts_when_space_is_low() {
+        let (full, local) = (tmp("full"), tmp("spare"));
+        let full_root = SpoolRoot { min_free: u64::MAX - 1, ..root(&full, false) };
+        let (tx, mut rx) = unbounded_channel();
+        let w = RecordingWriter::start(vec![full_root.clone(), root(&local, false)], "n".into(), tx).unwrap();
+        w.recorder(Uuid::now_v7(), Uuid::now_v7()).write(b"audio");
+        assert!(next(&mut rx).await.path.starts_with(&local));
+
+        let (tx, mut rx) = unbounded_channel();
+        let w = RecordingWriter::start(vec![full_root], "n".into(), tx).unwrap();
+        w.recorder(Uuid::now_v7(), Uuid::now_v7()).write(b"audio");
+        drop(w);
+        assert!(rx.recv().await.is_none(), "nothing recorded");
+        for d in [full, local] {
+            std::fs::remove_dir_all(d).ok();
+        }
+    }
+
+    /// Space running out mid-call keeps what was recorded until then.
+    #[test]
+    fn a_running_recording_may_use_half_the_reserve() {
+        let dir = tmp("reserve");
+        let r = SpoolRoot { min_free: 1000, ..root(&dir, false) };
+        let key = RecordingKey {
+            tenant: Uuid::now_v7(),
+            call_id: Uuid::now_v7(),
+            object_id: Uuid::now_v7(),
+            format: AudioFormat::Ulaw,
+        };
+        let free = |n| FreeSpace(HashMap::from([(dir.clone(), (Instant::now(), n))]));
+        assert!(SpoolFile::create(std::slice::from_ref(&r), "n", "r", &key, &mut free(999)).is_none());
+        let mut f = SpoolFile::create(&[r], "n", "r", &key, &mut free(1000)).unwrap();
+        f.append_chunk(0, 0xFF, b"kept", &mut free(500)).unwrap();
+        assert!(f.append_chunk(0, 0xFF, b"lost", &mut free(499)).is_err());
+        let fin = f.finish(key).unwrap();
+        assert_eq!((fin.bytes, std::fs::read(fin.path).unwrap()), (4, b"kept".to_vec()));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     #[tokio::test]
     async fn recovers_earlier_runs_of_this_node_only() {
         let dir = tmp("recover");
-        let key = || RecordingKey { tenant: Uuid::now_v7(), call_id: Uuid::now_v7(), object_id: Uuid::now_v7() };
+        let key = || RecordingKey {
+            tenant: Uuid::now_v7(),
+            call_id: Uuid::now_v7(),
+            object_id: Uuid::now_v7(),
+            format: AudioFormat::G722,
+        };
         let (mine, theirs, live) = (key(), key(), key());
         for (node, run, k) in [("me", "old", mine), ("peer", "old", theirs), ("me", "now", live)] {
             let d = run_dir(&dir, node, run);

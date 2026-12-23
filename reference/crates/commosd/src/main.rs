@@ -10,6 +10,7 @@
 //! and a defined exit-code contract (see [`exit`]).
 
 mod api;
+mod audio;
 mod bus;
 mod config;
 mod control;
@@ -225,12 +226,17 @@ async fn run(cfg: Config) -> i32 {
         store.clone(),
         signal.clone(),
     );
+    if let Some(days) = cfg.recordings_keep_days() {
+        tracing::info!(days, "call recordings older than this will be deleted");
+        recordings.start_expiry(days);
+    }
     if cfg.record_calls {
+        let min_free = cfg.recordings_min_free_mb.saturating_mul(1024 * 1024);
         let mut spool: Vec<recorder::SpoolRoot> = Vec::new();
         if let Some(dir) = cfg.recordings_dir() {
-            spool.push(recorder::SpoolRoot { path: dir.into(), must_exist: true });
+            spool.push(recorder::SpoolRoot { path: dir.into(), must_exist: true, min_free });
         }
-        spool.push(recorder::SpoolRoot { path: cfg.objects_dir().into(), must_exist: false });
+        spool.push(recorder::SpoolRoot { path: cfg.objects_dir().into(), must_exist: false, min_free });
         let started = recorder::node_id(&cfg.data_dir).and_then(|node| recordings.start(spool, node));
         if let Err(e) = started {
             tracing::error!("cannot start call recording: {e}");

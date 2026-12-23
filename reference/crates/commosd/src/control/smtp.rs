@@ -24,6 +24,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
+use crate::audio::AudioFormat;
+
 /// How long any single SMTP command/response round-trip may take.
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -321,34 +323,7 @@ fn domain_of(addr: &str) -> String {
 /// container (`WAVE`, format tag 7 = μ-law) so the attachment plays directly in a mail
 /// client, instead of shipping headerless bytes no player recognises.
 pub fn wav_ulaw(ulaw: &[u8]) -> Vec<u8> {
-    const SAMPLE_RATE: u32 = 8000;
-    const CHANNELS: u16 = 1;
-    const BITS: u16 = 8;
-    const FMT_MULAW: u16 = 7;
-    let data_len = ulaw.len() as u32;
-    let byte_rate = SAMPLE_RATE * CHANNELS as u32 * (BITS as u32 / 8);
-    let block_align = CHANNELS * (BITS / 8);
-    // RIFF size = 4 ("WAVE") + (8 + 18 fmt) + (8 + data). fmt chunk is 18 bytes for non-PCM
-    // (includes the cbSize=0 field).
-    let riff_size = 4 + (8 + 18) + (8 + data_len);
-
-    let mut w = Vec::with_capacity(ulaw.len() + 58);
-    w.extend_from_slice(b"RIFF");
-    w.extend_from_slice(&riff_size.to_le_bytes());
-    w.extend_from_slice(b"WAVE");
-    // fmt chunk.
-    w.extend_from_slice(b"fmt ");
-    w.extend_from_slice(&18u32.to_le_bytes());
-    w.extend_from_slice(&FMT_MULAW.to_le_bytes());
-    w.extend_from_slice(&CHANNELS.to_le_bytes());
-    w.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
-    w.extend_from_slice(&byte_rate.to_le_bytes());
-    w.extend_from_slice(&block_align.to_le_bytes());
-    w.extend_from_slice(&BITS.to_le_bytes());
-    w.extend_from_slice(&0u16.to_le_bytes()); // cbSize
-    // data chunk.
-    w.extend_from_slice(b"data");
-    w.extend_from_slice(&data_len.to_le_bytes());
+    let mut w = AudioFormat::Ulaw.wav_header(ulaw.len() as u64).unwrap_or_default();
     w.extend_from_slice(ulaw);
     w
 }

@@ -56,6 +56,8 @@ record_calls:      false   # stream call audio to storage; listed under /v1/reco
 # recordings_dir: "/mnt/nas/commos"   # keep recordings here (e.g. a folder on a mounted NAS share). Must exist;
 #                          # if it is offline, recordings wait in {data_dir}/objects and move over later.
 #                          # Under systemd, also add ReadWritePaths=-/mnt/nas/commos to the unit.
+# recordings_keep_days: 90   # permanently delete recordings older than this. Unset = keep forever.
+recordings_min_free_mb: 500 # stop recording new calls below this much free space (calls carry on). 0 = off.
 voicemail_enabled: true    # record-on-no-answer for internal extensions, plus MWI.
 no_answer_rings:   5       # rings before an unanswered call diverts to voicemail (~6s each, so 5 ≈ 30s).
 on_decline:        announce # a caller whose call is *actively declined* (Decline/Reject button):

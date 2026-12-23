@@ -713,6 +713,25 @@ impl Store for SqliteStore {
         self.list("recordings", tenant, limit, cursor).await
     }
 
+    async fn oldest_recordings(&self, after: Option<Uuid>, limit: usize) -> Result<Vec<Recording>, StoreError> {
+        // Ids are UUIDv7 text, so id order is creation order; every id sorts after "".
+        let rows = sqlx::query("SELECT data FROM recordings WHERE id > ?1 ORDER BY id ASC LIMIT ?2")
+            .bind(after.map(|id| id.to_string()).unwrap_or_default())
+            .bind(limit as i64)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(be)?;
+        rows.iter()
+            .map(|r| {
+                let data: String = r.try_get("data").map_err(be)?;
+                serde_json::from_str(&data).map_err(|e| StoreError::Backend(e.to_string()))
+            })
+            .collect()
+    }
+    async fn delete_recording(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
+        self.delete_row("recordings", tenant, id).await
+    }
+
     async fn get_voicemail(&self, tenant: Uuid, id: Uuid) -> Result<Option<Voicemail>, StoreError> {
         self.get_one("voicemails", tenant, id).await
     }

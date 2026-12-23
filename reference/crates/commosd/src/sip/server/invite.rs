@@ -613,6 +613,9 @@ impl SipServer {
             Some((c, s)) => (Some(c), Some(s)),
             None => (None, None),
         };
+        if let Some(rec) = &recorder {
+            rec.set_format(AudioFormat::from_codec(&reflect.name));
+        }
         let (rtp_port, task) = match rtp::bind_echo(recorder.clone(), echo_srtp).await {
             Ok((port, task)) => (port, Some(task)),
             Err(e) => {
