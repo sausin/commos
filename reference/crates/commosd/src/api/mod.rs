@@ -15,6 +15,7 @@ pub mod config;
 pub mod ivrs;
 pub mod dashboard;
 pub mod directory;
+pub mod documents;
 pub mod health;
 pub mod introspect;
 pub mod messages;
@@ -167,10 +168,11 @@ pub fn router(state: AppState) -> Router {
         )
         // Routing programs — versioned CallFlows (publish/rollback) and IVR menu nodes.
         // `:action` sub-paths (`/publish`, `/rollback`) mirror the frozen `{id}:publish`.
+        .merge(documents::routes::<commos_core::entities::document::Policy>())
         .route("/call-flows", get(call_flows::list_call_flows).post(call_flows::create_call_flow))
         .route(
             "/call-flows/:id",
-            get(call_flows::get_call_flow).patch(call_flows::patch_call_flow),
+            get(call_flows::get_call_flow).patch(call_flows::patch_call_flow).delete(call_flows::delete_call_flow),
         )
         .route("/call-flows/:id/publish", post(call_flows::publish_call_flow))
         .route("/call-flows/:id/rollback", post(call_flows::rollback_call_flow))
@@ -181,6 +183,7 @@ pub fn router(state: AppState) -> Router {
         .route("/carriers", get(trunking::list_carriers).post(trunking::create_carrier))
         .route("/carriers/:id", get(trunking::get_carrier).patch(trunking::patch_carrier).delete(trunking::delete_carrier))
         .route("/gateways", get(trunking::list_gateways).post(trunking::create_gateway))
+        .route("/call-flow-status", get(call_flows::call_flow_status))
         .route("/gateway-status", get(trunking::gateway_status))
         .route("/gateways/:id", get(trunking::get_gateway).patch(trunking::patch_gateway).delete(trunking::delete_gateway))
         .route("/trunks", get(trunking::list_trunks).post(trunking::create_trunk))

@@ -50,7 +50,7 @@ const D = {};
 const SOURCES = {
   extensions: "/extensions", routes: "/routes", devices: "/devices", groups: "/ring-groups", queues: "/queues",
   menus: "/ivrs", forwardings: "/forwardings", carriers: "/carriers", gateways: "/gateways", lineStatus: "/gateway-status", trunks: "/trunks",
-  dids: "/dids", registrations: "/registrations",
+  dids: "/dids", registrations: "/registrations", flows: "/call-flows", flowStatus: "/call-flow-status", policies: "/policies",
 };
 async function need(...names) {
   await Promise.all(names.map(async (n) => {
@@ -136,8 +136,8 @@ const tick = (label, on) => { const i = h("input", { type: "checkbox", checked: 
 
 // ---- where calls go --------------------------------------------------------------------------
 
-const PLACES = ["extensions", "groups", "queues", "menus"];
-const named = (x, what) => x.label || what + " " + x.id.slice(-4);
+const PLACES = ["extensions", "groups", "queues", "menus", "flows"];
+const named = (x, what) => x.label || x.name || what + " " + x.id.slice(-4);
 const extName = (n) => { const e = (D.extensions || []).find((x) => x.number === n); return e && e.label ? e.label + " (" + n + ")" : n; };
 const user = (ref) => String(ref || "").replace(/^[a-z]+:/i, "").replace(/^\+?([^@]*)@.*$/, (m) => m.split("@")[0]);
 
@@ -150,6 +150,7 @@ function where(ref) {
     case "ringgroup": return find("groups", "Group");
     case "queue": return find("queues", "Queue");
     case "ivr": return find("menus", "Menu");
+    case "callflow": return find("flows", "Opening hours");
     case "voicemail": return rest ? "Voicemail of " + extName(user(rest)) : "Voicemail";
     case "external": case "tel": return "Outside number " + rest;
     case "hangup": return "Hang up";
@@ -164,6 +165,7 @@ function destination(value, { none, only } = {}) {
     ["Groups", D.groups.map((g) => ["ringgroup:" + g.id, named(g, "Group")])],
     ["Queues", D.queues.map((q) => ["queue:" + q.id, named(q, "Queue")])],
     ["Menus", D.menus.map((m) => ["ivr:" + m.id, named(m, "Menu")])],
+    ["Opening hours", D.flows.map((f) => ["callflow:" + f.id, named(f, "Opening hours")])],
     ["Voicemail", D.extensions.map((e) => ["voicemail:" + e.number, "Voicemail of " + extName(e.number)])],
   ].filter(([g, o]) => o.length && (!only || only.includes(g)));
   const outside = text("", { type: "tel", placeholder: "+1 415 555 0100", "aria-label": "Outside number" });
@@ -172,7 +174,7 @@ function destination(value, { none, only } = {}) {
     groups.map(([g, o]) => h("optgroup", { label: g }, o.map(([v, t]) => h("option", { value: v }, t)))),
     h("optgroup", { label: "Other" }, h("option", { value: "external:" }, "An outside number…"), !only && h("option", { value: "hangup" }, "Hang up")));
   const v = value || "";
-  const same = groups.flatMap(([, o]) => o).find(([r]) => r === v || (r.startsWith("sip:") && r === "sip:" + user(v) && !/^(external|voicemail|ringgroup|queue|ivr|tel):/.test(v)));
+  const same = groups.flatMap(([, o]) => o).find(([r]) => r === v || (r.startsWith("sip:") && r === "sip:" + user(v) && !/^(external|voicemail|ringgroup|queue|ivr|callflow|tel):/.test(v)));
   if (/^(external|tel):/.test(v)) { sel.value = "external:"; outside.value = v.replace(/^\w+:/, ""); }
   else if (same) sel.value = same[0];
   else if (v === "hangup") sel.value = v;
@@ -212,7 +214,7 @@ const DONE = { ENDED: ["Ended", "grey"], NO_ANSWER: ["No answer", "warn"], BUSY:
 const WHY = {
   NO_TRUNK: "no outside line is set up or working", POLICY: "not allowed by the calling rules", UNALLOCATED_NUMBER: "nobody has that number",
   TRUNK_UNAVAILABLE: "the phone company did not respond", REFUSED_BY_CARRIER: "the phone company refused it", CALLER_OFFLINE: "that phone is not connected",
-  CALLER_DECLINED: "declined at the phone", NO_COMMON_CODEC: "the phones have no audio format in common", LOOP: "forwarding goes round in circles", INVALID_NUMBER: "not a valid number",
+  CALLER_DECLINED: "declined at the phone", NO_COMMON_CODEC: "the phones have no audio format in common", LOOP: "forwarding goes round in circles", NOBODY_CALLED: "nobody had called that phone", FEATURE_REFUSED: "the phone code could not be carried out", INVALID_NUMBER: "not a valid number",
 };
 
 function placeCall(from) {
@@ -280,23 +282,48 @@ function editExtension(e) {
   const label = text(e && e.label, { placeholder: "Front desk" });
   const own = !e || user(routeOf(e)) === e.number;
   const dest = destination(own ? "" : routeOf(e), { none: "Its own phone" });
+  const limit = e && limitOf(e.number), may = choice(limit ? limitName(limit) : "", MAY_CALL), quiet = tick("Do not disturb: do not ring, act as if nobody answered", e && e.do_not_disturb);
   form(e ? "Extension " + e.number : "Add an extension", null, [
     field("Number", number), field("Name", label, "Shown on other phones when it calls."),
     field("Calls to this number ring", dest, "Usually its own phone. A number can also stand for a group, queue or menu."),
+    field("May call", may, "Emergency numbers always work."), e && quiet,
   ], async () => {
     const body = { number: number.value, label: label.value, destination_ref: dest.ref() || "sip:" + number.value };
+    if (e) body.do_not_disturb = quiet.box.checked;
     e ? await api("PATCH", "/extensions/" + e.id, body) : await api("POST", "/extensions", body);
+    await saveLimit(limit, number.value, may.value);
   });
 }
 
+// Who may call where is kept as policies; the choice for one extension is the one about just it.
+const MAY_CALL = [["", "Whatever this system allows"], ["ABROAD", "Anywhere, also abroad"], ["NATIONAL", "Anywhere but abroad"], ["INSIDE", "Only inside"]];
+const LIMITS = { ABROAD: ["ALLOW", ["INTERNATIONAL"]], NATIONAL: ["DENY", ["INTERNATIONAL"]], INSIDE: ["DENY", ["NATIONAL", "INTERNATIONAL"]] };
+const limitName = (p) => { const c = p.conditions || {}; return Object.keys(c).join() === "destinations" ? (Object.entries(LIMITS).find(([, [eff, d]]) => p.effect === eff && d.join() === c.destinations.join()) || [])[0] : undefined; };
+const limitOf = (n) => D.policies.find((p) => p.subject === "extension:" + n && limitName(p));
+async function saveLimit(now, number, want) {
+  if (!want) { if (now) await api("DELETE", "/policies/" + now.id); return; }
+  const [effect, destinations] = LIMITS[want], body = { subject: "extension:" + number, effect, conditions: { destinations }, priority: 100 };
+  now ? await api("PATCH", "/policies/" + now.id, body) : await api("POST", "/policies", body);
+}
+
+const forwardsOf = (e) => D.forwardings.filter((f) => f.number === e.number);
 function editForwarding(e) {
-  const f = D.forwardings.find((x) => x.number === e.number);
-  const mode = choice(f && f.enabled ? f.mode : "OFF", FORWARD);
-  const targets = destinations(f && f.targets), secs = text((f && f.ring_seconds) || 20, { type: "number", min: 5, max: 120 });
-  form("Forward calls for " + extName(e.number), "If there are several, they are tried in order.",
-    [field("Forward", mode), field("To", targets), field("Seconds to ring each", secs)], async () => {
-      const refs = targets.refs();
-      if (mode.value === "OFF") { if (f) await api("DELETE", "/forwardings/" + f.id); return "Forwarding is off"; }
+  const rules = forwardsOf(e), on = rules.filter((f) => f.enabled), rule = () => rules.find((f) => f.mode === mode.value);
+  const mode = choice((on.find((f) => f.mode === "ALWAYS") || on[0] || { mode: "OFF" }).mode, FORWARD);
+  const to = h("div"), secs = text(20, { type: "number", min: 5, max: 120 }), rest = h("div", null, field("To", to), field("Seconds to ring each", secs));
+  let targets;
+  const draw = () => {
+    const f = rule();
+    to.replaceChildren((targets = destinations(f && f.enabled ? f.targets : [])));
+    secs.value = (f && f.ring_seconds) || 20;
+    rest.hidden = mode.value === "OFF";
+  };
+  mode.addEventListener("change", draw); draw();
+  form("Forward calls for " + extName(e.number), "If there are several, they are tried in order. Being busy and not answering can go to different places: set one, save, then the other.",
+    [field("Forward", mode), rest], async () => {
+      const refs = targets.refs(), f = rule();
+      if (mode.value === "OFF") { for (const r of rules) await api("DELETE", "/forwardings/" + r.id); return "Forwarding is off"; }
+      if (!refs.length && f) { await api("DELETE", "/forwardings/" + f.id); return "Not forwarded any more"; }
       if (!refs.length) throw new Error("Choose where to forward to.");
       const body = { number: e.number, enabled: true, mode: mode.value, targets: refs, ring_seconds: Number(secs.value) };
       f ? await api("PATCH", "/forwardings/" + f.id, body) : await api("POST", "/forwardings", body);
@@ -311,17 +338,17 @@ async function showLogin(e) {
 
 let filter = "";
 async function peopleTab() {
-  await need(...PLACES, "routes", "forwardings", "registrations");
+  await need(...PLACES, "routes", "forwardings", "registrations", "policies");
   const online = new Set(D.registrations.map((r) => user(r.aor)));
   const rows = h("div");
   const draw = () => rows.replaceChildren(list(
     D.extensions.filter((e) => (e.number + " " + (e.label || "")).toLowerCase().includes(filter)).sort((a, b) => a.number.localeCompare(b.number, undefined, { numeric: true })),
     (e) => {
-      const fwd = D.forwardings.find((f) => f.number === e.number && f.enabled && (f.targets || []).length), dest = routeOf(e), own = user(dest) === e.number;
+      const fwds = forwardsOf(e).filter((f) => f.enabled && (f.targets || []).length), limit = limitOf(e.number), dest = routeOf(e), own = user(dest) === e.number;
       return row({
         num: e.number, title: e.label || "Extension " + e.number,
-        sub: [!own && "Goes to " + where(dest), fwd && "Forwarded " + FORWARD.find(([m]) => m === fwd.mode)[1].toLowerCase() + " to " + fwd.targets.map(where).join(", then ")].filter(Boolean).join(" · "),
-        badges: own && (online.has(e.number) ? badge("Ready", "ok") : badge("Offline", "grey")),
+        sub: [!own && "Goes to " + where(dest), fwds.map((f) => "Forwarded " + FORWARD.find(([m]) => m === f.mode)[1].toLowerCase() + " to " + f.targets.map(where).join(", then ")).join(" · "), limit && "May call " + MAY_CALL.find(([m]) => m === limitName(limit))[1].toLowerCase()].filter(Boolean).join(" · "),
+        badges: e.do_not_disturb ? badge("Do not disturb", "purple") : own && (online.has(e.number) ? badge("Ready", "ok") : badge("Offline", "grey")),
         acts: [
           opens("Edit", () => editExtension(e)), opens("Forward", () => editForwarding(e)),
           own && opens("Connect a phone", () => showLogin(e)),
@@ -335,11 +362,18 @@ async function peopleTab() {
       });
     }, filter ? "Nobody matches." : "No extensions yet."));
   draw();
-  return card("People & phones", "Everybody who can be called, and the phones they use.", [
+  return [card("People & phones", "Everybody who can be called, and the phones they use.", [
     h("input", { cls: "search", type: "search", placeholder: "Find…", "aria-label": "Find an extension", value: filter, oninput: (ev) => { filter = ev.target.value.toLowerCase(); draw(); } }),
     h("a", { cls: "button", href: "/onboarding" }, "Find phones"), opens("Add extension", () => editExtension(), "primary"),
-  ], rows);
+  ], rows),
+  card("Phone codes", "What people can dial on their own phone.", null, h("div", { cls: "kv" }, CODES.flatMap(([c, t]) => [h("code", null, c), h("span", null, t)])))];
 }
+const CODES = [
+  ["*97", "Hear your voicemail"], ["*98", "Hear voicemail from any phone"], ["*69", "Call back whoever called last"],
+  ["*72", "Forward all calls: dial it, then the number"], ["*73", "Stop forwarding"],
+  ["*90 / *91", "Forward when busy: on / off"], ["*92 / *93", "Forward when not answered: on / off"],
+  ["*78 / *79", "Do not disturb: on / off"], ["*43", "Test the sound: hear yourself"],
+];
 
 // ---- Answering -------------------------------------------------------------------------------
 
@@ -443,6 +477,82 @@ function editMenu(m) {
   });
 }
 
+const DAYS = [["MON", "Mon"], ["TUE", "Tue"], ["WED", "Wed"], ["THU", "Thu"], ["FRI", "Fri"], ["SAT", "Sat"], ["SUN", "Sun"]];
+
+/** The parts of a call flow made here, or null if it was made some other way. */
+function hoursOf(f) {
+  const g = f.graph || {}, n = Object.fromEntries((g.nodes || []).map((x) => [x.id, x]));
+  if (!n.hours || !n.open || !n.closed || (g.nodes || []).length !== (n.message ? 4 : 3) || g.entry !== "hours") return null;
+  return { hours: n.hours, open: n.open.destination_ref, closed: n.closed.destination_ref, message: n.message && n.message.object_id };
+}
+async function saveHours(f, name, { hours, open, closed, message }) {
+  const graph = {
+    entry: "hours",
+    nodes: [{ ...hours, id: "hours", type: "HOURS" }, { id: "open", type: "GOTO", destination_ref: open }, { id: "closed", type: "GOTO", destination_ref: closed }],
+    edges: [{ from: "hours", to: "open", on: "open" }, { from: "hours", to: message ? "message" : "closed", on: "closed" }],
+  };
+  if (message) { graph.nodes.push({ id: "message", type: "PLAY", object_id: message }); graph.edges.push({ from: "message", to: "closed" }); }
+  const r = f ? await api("PATCH", "/call-flows/" + f.id, { name, graph }) : await api("POST", "/call-flows", { name, graph });
+  await api("POST", `/call-flows/${r.id}/publish`, {});
+  return r;
+}
+
+function editHours(f) {
+  const was = f ? hoursOf(f) : { hours: { weekly: [{ days: ["MON", "TUE", "WED", "THU", "FRI"], from: "09:00", to: "17:00" }] } };
+  const name = text(f && f.name, { required: true, placeholder: "Office" }), num = numberField(f && "callflow:" + f.id);
+  const weekly = h("div");
+  const add = (w) => {
+    const days = DAYS.map(([d, t]) => { const l = tick(t, w.days.includes(d)); l.day = d; return l; });
+    const from = text(w.from, { type: "time", required: true, "aria-label": "Opens" }), to = text(w.to, { type: "time", required: true, "aria-label": "Closes" });
+    const line = h("div", { cls: "hours" }, h("div", { cls: "days" }, days), h("div", { cls: "line" }, from, "to", to, h("button", { type: "button", "aria-label": "Remove", onclick: () => line.remove() }, "✕")));
+    line.read = () => ({ days: days.filter((l) => l.box.checked).map((l) => l.day), from: from.value, to: to.value });
+    weekly.insertBefore(line, more);
+  };
+  const more = h("button", { type: "button", onclick: () => add({ days: [], from: "09:00", to: "12:00" }) }, "+ Add hours");
+  weekly.append(more); (was.hours.weekly || []).forEach(add);
+  const holidays = h("textarea", { rows: 3, placeholder: "12-25 Christmas Day\n2027-03-26 Good Friday" });
+  holidays.value = (was.hours.holidays || []).map((x) => (x.date || x) + (x.name ? " " + x.name : "")).join("\n");
+  const here = Intl.DateTimeFormat().resolvedOptions().timeZone, now = was.hours.timezone || here;
+  const zones = [...new Set([now, here, ...(Intl.supportedValuesOf ? Intl.supportedValuesOf("timeZone") : [])])];
+  const zone = choice(now, zones.map((z) => [z, z.replace(/_/g, " ")]));
+  const open = destination(was.open), closed = destination(was.closed), message = sound(was.message);
+  form(f ? "Edit opening hours" : "Add opening hours", "Calls go to one place when you are open and another when you are closed.", [
+    field("Name", name), num, h("div", { cls: "field" }, h("label", null, "Open"), weekly),
+    field("When open, calls go to", open), field("When closed, calls go to", closed),
+    field("Announcement when closed", message, "Optional, played first. MP3 or WAV."),
+    field("Holidays", holidays, "One date on each line, closed all day. Without a year it is every year."), field("Time zone", zone),
+  ], async () => {
+    const lines = [...weekly.querySelectorAll(".hours")].map((l) => l.read());
+    if (lines.some((l) => !l.days.length)) throw new Error("Tick at least one day for each line of hours.");
+    const dates = holidays.value.split("\n").map((l) => l.trim()).filter(Boolean).map((l) => {
+      const m = l.match(/^((?:\d{4}-)?\d{2}-\d{2})\s*(.*)$/);
+      if (!m) throw new Error("“" + l + "” does not start with a date like 12-25 or 2027-03-26.");
+      return m[2] ? { date: m[1], name: m[2] } : { date: m[1] };
+    });
+    const hours = { timezone: zone.value, weekly: lines, holidays: dates };
+    if (was.hours.override) hours.override = was.hours.override;
+    const parts = { hours, open: chosen(open, "where calls go when open"), closed: chosen(closed, "where calls go when closed") };
+    parts.message = await message.id_();
+    const r = await saveHours(f, name.value, parts);
+    await num.save("callflow:" + r.id, name.value);
+  });
+}
+
+function hoursRow(f) {
+  const mine = hoursOf(f), status = D.flowStatus.find((s) => s.call_flow_id === f.id), forced = mine && mine.hours.override;
+  const set = (label, override, said) => button(label, () => saveHours(f, f.name, { ...mine, hours: { ...mine.hours, override } }).then(() => said));
+  const times = mine && mine.hours.weekly.map((w) => w.days.map((d) => DAYS.find(([x]) => x === d)[1]).join(", ") + " " + w.from + "–" + w.to).join(" · ");
+  return row({
+    num: dialled("callflow:" + f.id), title: named(f, "Opening hours"),
+    sub: mine ? times + ". Open: " + where(mine.open) + ". Closed: " + where(mine.closed) : "A call flow made through the API",
+    badges: status && badge((status.open ? "Open" : "Closed") + (forced ? " until you change it" : ""), status.open ? "ok" : "grey"),
+    acts: [
+      mine && (forced ? set("Follow the hours", undefined, "Following the hours again") : status && (status.open ? set("Close now", "CLOSED", "Closed until you change it") : set("Open now", "OPEN", "Open until you change it"))),
+      mine && opens("Edit", () => editHours(f)), removes("“" + f.name + "”", () => removeWithNumber("callflow:" + f.id, "/call-flows/" + f.id)),
+    ],
+  });
+}
+
 async function removeWithNumber(ref, path) {
   await api("DELETE", path);
   const e = D.extensions.find((x) => routeOf(x) === ref);
@@ -450,7 +560,7 @@ async function removeWithNumber(ref, path) {
 }
 
 async function answeringTab() {
-  await need(...PLACES, "routes");
+  await need(...PLACES, "routes", "flowStatus");
   const people = (l) => (l || []).map(where).join(", ") || "nobody yet";
   return [
     card("Groups", "Ring several phones at once.", [opens("Add group", () => editGroup(), "primary")], list(D.groups, (g) => row({
@@ -465,6 +575,7 @@ async function answeringTab() {
       num: dialled("ivr:" + m.id), title: named(m, "Menu"), sub: Object.entries(m.options || {}).map(([k, v]) => k + ": " + where(v)).join(" · "),
       acts: [opens("Edit", () => editMenu(m)), removes("menu “" + named(m, "Menu") + "”", () => removeWithNumber("ivr:" + m.id, "/ivrs/" + m.id))],
     }), "No menus yet.")),
+    card("Opening hours", "Send calls somewhere else at night, at weekends and on holidays.", [opens("Add opening hours", () => editHours(), "primary")], list(D.flows, hoursRow, "None yet: calls are treated the same at any hour.")),
   ];
 }
 
@@ -522,6 +633,30 @@ function editNumber(d) {
   });
 }
 
+/** A calling rule in words. */
+function ruleText(p) {
+  const [kind, name] = p.subject.split(":"), c = p.conditions || {}, can = p.effect === "ALLOW" ? " may call " : " may not call ";
+  const what = c.numbers ? c.numbers.map((n) => (n.endsWith("*") ? "numbers starting with " + n.slice(0, -1) : extName(n))).join(", ")
+    : c.destinations ? c.destinations.map((d) => ({ INTERNAL: "inside", NATIONAL: "outside numbers", INTERNATIONAL: "abroad" }[d.toUpperCase()])).join(" or ") : "anyone";
+  if (kind === "caller") return "Calls from " + name + (p.effect === "ALLOW" ? " are let in" : " are blocked");
+  if (kind === "route") return "Everybody" + can + { INTERNAL: "inside", NATIONAL: "outside numbers", INTERNATIONAL: "abroad" }[name.toUpperCase()];
+  return (kind === "*" ? "Everybody" : name.endsWith("*") ? "Extensions starting with " + name.slice(0, -1) : extName(name)) + can + what;
+}
+function addRule() {
+  const kind = choice("caller", [["caller", "Block calls from a number"], ["*", "Nobody may call a number"], ["extension", "Some extensions may not call a number"]]);
+  const from = text("", { placeholder: "1*" }), num = text("", { type: "text", required: true, placeholder: "+1900*" });
+  const who = field("Which extensions", from, "An extension, or its first digits and * for all that start with them.");
+  const draw = () => (who.hidden = kind.value !== "extension"); kind.addEventListener("change", draw); draw();
+  form("Add a calling rule", null, [field("What", kind), who, field("Number", num, "Outside numbers with country code. End with * to mean every number that starts like this.")], async () => {
+    const n = num.value.replace(/[\s()-]/g, "");
+    if (!/^\+?\d*\*?$/.test(n) || n.length < 2) throw new Error("Write a number, like +14155550100 or +1900*.");
+    if (kind.value === "extension" && !/^\d+\*?$/.test(from.value.trim())) throw new Error("Say which extensions, like 101 or 1*.");
+    const body = { effect: "DENY", priority: 200, subject: kind.value === "caller" ? "caller:" + n : kind.value === "*" ? "*" : "extension:" + from.value.trim() };
+    if (kind.value !== "caller") body.conditions = { numbers: [n] };
+    await api("POST", "/policies", body);
+  });
+}
+
 /** How an outside line is doing: [word, colour, what is wrong]. */
 function lineState(c) {
   const gws = D.gateways.filter((g) => g.carrier_id === c.id);
@@ -535,7 +670,8 @@ function lineState(c) {
 }
 
 async function linesTab() {
-  await need(...PLACES, "carriers", "gateways", "trunks", "dids", "lineStatus");
+  await need(...PLACES, "carriers", "gateways", "trunks", "dids", "lineStatus", "policies");
+  const rules = D.policies.filter((p) => !(p.subject.startsWith("extension:") && limitName(p)));
   return [
     card("Outside lines", "Connections to the phone companies that carry your calls. If one is down, the next is tried.", [opens("Add outside line", () => editLine(), "primary")], list(D.carriers, (c) => {
       const gws = D.gateways.filter((g) => g.carrier_id === c.id), on = gws.some((g) => g.enabled !== false);
@@ -551,6 +687,8 @@ async function linesTab() {
     }, "No outside lines yet, so only calls between your own phones work. Emergency calls need one too.")),
     card("Phone numbers", "Your outside numbers, and who answers them. A person's own number is also what they show when they call out.", [D.carriers.length > 0 && opens("Add number", () => editNumber(), "primary")],
       list(D.dids, (d) => row({ title: d.e164, sub: "Goes to " + where(d.destination_ref), acts: [opens("Edit", () => editNumber(d)), removes("number " + d.e164, () => api("DELETE", "/dids/" + d.id))] }), "No numbers yet.")),
+    card("Calling rules", "Block numbers. How far one person may call is set under People & phones. Emergency calls always work.", [opens("Add rule", addRule, "primary")],
+      list(rules, (p) => row({ title: ruleText(p), acts: removes("this rule", () => api("DELETE", "/policies/" + p.id)) }), "No rules yet.")),
   ];
 }
 

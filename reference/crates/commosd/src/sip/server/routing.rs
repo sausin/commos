@@ -61,6 +61,7 @@ impl SipServer {
             "*97" => return Dest::Mailbox(Some(caller.to_string())),
             "*98" => return Dest::Mailbox(None),
             "*43" => return Dest::Echo,
+            code if features::is_code(code) => return Dest::Code(code.into()),
             _ => {}
         }
         let e164 = dialplan::normalize_e164(number, &self.cfg.default_cc);
@@ -87,14 +88,20 @@ impl SipServer {
     }
 
     /// The gateways to try for an outside `number`, best first, and the number to ask them for.
-    pub(super) async fn way_out(&self, number: &str) -> Result<(Vec<Gateway>, String), NoWayOut> {
+    /// `payer` is the extension whose doing the call is, which decides what is allowed.
+    pub(super) async fn way_out(&self, number: &str, payer: &str) -> Result<(Vec<Gateway>, String), NoWayOut> {
         let emergency = self.emergency_number(number).await;
         let to = match &emergency {
             Some(n) => n.clone(),
             None => dialplan::normalize_e164(number, &self.cfg.default_cc).ok_or(NoWayOut::NotANumber)?,
         };
         if emergency.is_none() {
-            if let Err(reason) = self.svc.routing.check_egress(self.cfg.tenant, &to) {
+            let rule = self.rule_for(payer, &to).await;
+            if rule == Some(false) {
+                tracing::info!(number = %to, %payer, "outside call refused by a calling rule");
+                return Err(NoWayOut::Denied);
+            }
+            if let Err(reason) = self.svc.routing.check_egress(self.cfg.tenant, &to, rule == Some(true)) {
                 tracing::warn!(number = %to, %reason, "outside call refused by policy");
                 return Err(NoWayOut::Denied);
             }

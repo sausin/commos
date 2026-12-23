@@ -155,6 +155,40 @@ impl RingingService {
         Ok(f)
     }
 
+    /// Forward `number` to `to` on the condition `mode`, or stop. What a phone's feature codes do.
+    pub async fn set_forwarding(
+        &self,
+        tenant: Uuid,
+        number: &str,
+        mode: ForwardMode,
+        to: Option<String>,
+    ) -> Result<(), StoreError> {
+        let mut rules = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = self.store.list_forwardings(tenant, 200, cursor).await?;
+            rules.extend(page.items.into_iter().filter(|f| f.number == number && f.mode == mode));
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        if rules.is_empty() && to.is_some() {
+            let mut f = Forwarding::create(tenant, number, mode);
+            f.targets.extend(to);
+            return self.commit_forwarding(f).await;
+        }
+        for (i, mut f) in rules.into_iter().enumerate() {
+            f.enabled = i == 0 && to.is_some();
+            if let Some(t) = to.as_ref().filter(|_| i == 0) {
+                f.targets = vec![t.clone()];
+            }
+            f.base.touch();
+            self.commit_forwarding(f).await?;
+        }
+        Ok(())
+    }
+
     pub async fn delete_forwarding(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
         let removed = self.store.delete_forwarding(tenant, id).await?;
         if removed {

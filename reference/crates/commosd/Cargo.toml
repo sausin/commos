@@ -59,6 +59,7 @@ object_store = { version = "0.11", default-features = false, features = ["aws"],
 rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "logging"], optional = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"], optional = true }
 rustls-pemfile = { version = "2", optional = true }
+jiff = { version = "0.2.46", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }
 
 [features]
 # S3-compatible object storage is ON by default. Opt OUT for the leanest, purest-Rust binary

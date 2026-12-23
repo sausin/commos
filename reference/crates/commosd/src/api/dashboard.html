@@ -155,6 +155,15 @@
   details { margin: 6px 0 14px; } summary { cursor: pointer; font-weight: 600; font-size: 14px; padding: 6px 0; }
   .check { display: flex; gap: 10px; align-items: center; font-size: 14px; padding: 5px 0; }
   .line { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
+  .hours { border: 1px solid var(--border, #8884); border-radius: 8px; padding: 8px 10px 0; margin-bottom: 8px; }
+  .days { display: flex; flex-wrap: wrap; gap: 0 12px; margin-bottom: 4px; }
+  [hidden] { display: none !important; }
+  .hours input[type=time] { min-width: 0; }
+  @media (max-width: 520px) {
+    .hours .line { gap: 5px; }
+    .hours input[type=time] { padding: 9px 5px; font-size: 13px; }
+    .hours input[type=time]::-webkit-calendar-picker-indicator { display: none; }
+  }
   .line > .key { width: 74px; flex: none; }
   .formacts { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
   .problem { color: var(--err); font-size: 14px; min-height: 1em; }

@@ -318,12 +318,15 @@ impl Routing {
     /// Whether policy lets a call already in progress dial `number` out through a trunk. Every
     /// outside call passes through here, whether it was dialled, forwarded, transferred or chosen
     /// from a menu — a forward is as good a way to run up a bill as a phone.
-    pub fn check_egress(&self, tenant: Uuid, number: &str) -> Result<(), String> {
+    /// `cleared` is for a number that a calling rule expressly allows: only the limit on how many
+    /// calls there may be still applies.
+    pub fn check_egress(&self, tenant: Uuid, number: &str, cleared: bool) -> Result<(), String> {
+        let may = cleared.then(|| "calls.dial.international".to_string());
         let decision = policy::evaluate(
             &PolicyRequest {
                 to_ref: number,
                 caller_has_identity: true,
-                caller_capabilities: &[],
+                caller_capabilities: may.as_slice(),
                 // The call asking is itself counted.
                 active_calls: self.active_count(tenant).saturating_sub(1),
             },

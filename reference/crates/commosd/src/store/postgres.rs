@@ -343,6 +343,15 @@ impl PgStore {
             .await
             .map_err(be)?;
         sqlx::raw_sql(SCHEMA).execute(&pool).await.map_err(be)?;
+        // A table per type of document.
+        for table in commos_core::entities::document::TABLES {
+            let sql = format!(
+                "CREATE TABLE IF NOT EXISTS {table} (id UUID PRIMARY KEY, tenant_id UUID NOT NULL, version BIGINT NOT NULL, \
+                 created_at TIMESTAMPTZ NOT NULL, updated_at TIMESTAMPTZ NOT NULL, data JSONB NOT NULL); \
+                 CREATE INDEX IF NOT EXISTS {table}_tenant_id_idx ON {table} (tenant_id, id);"
+            );
+            sqlx::raw_sql(&sql).execute(&pool).await.map_err(be)?;
+        }
         Ok(PgStore { pool })
     }
 
@@ -599,6 +608,9 @@ impl Store for PgStore {
         // by natural key and bumps the version).
         for q in &tx.queues {
             upsert(&mut dbtx, "queues", "Queue", &q.base, &serde_json::to_value(q).map_err(be)?).await?;
+        }
+        for d in &tx.documents {
+            upsert(&mut dbtx, d.table, d.name, &d.base, &d.data).await?;
         }
         for rg in &tx.ring_groups {
             upsert(&mut dbtx, "ring_groups", "RingGroup", &rg.base, &serde_json::to_value(rg).map_err(be)?).await?;
@@ -859,6 +871,42 @@ impl Store for PgStore {
         let res = sqlx::query("DELETE FROM queues WHERE tenant_id = $1 AND id = $2")
             .bind(tenant.as_uuid()).bind(id.as_uuid())
             .execute(&self.pool).await.map_err(be)?;
+        Ok(res.rows_affected() > 0)
+    }
+    async fn get_document(&self, table: &str, tenant: Uuid, id: Uuid) -> Result<Option<serde_json::Value>, StoreError> {
+        let row = sqlx::query(&format!("SELECT data FROM {table} WHERE tenant_id = $1 AND id = $2"))
+            .bind(tenant.as_uuid())
+            .bind(id.as_uuid())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(be)?;
+        row.as_ref().map(entity_from_row).transpose()
+    }
+    async fn list_documents(
+        &self,
+        table: &str,
+        tenant: Uuid,
+        limit: usize,
+        cursor: Option<String>,
+    ) -> Result<Page<serde_json::Value>, StoreError> {
+        self.page(table, tenant, limit, cursor).await
+    }
+    async fn delete_document(&self, table: &str, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
+        let res = sqlx::query(&format!("DELETE FROM {table} WHERE tenant_id = $1 AND id = $2"))
+            .bind(tenant.as_uuid())
+            .bind(id.as_uuid())
+            .execute(&self.pool)
+            .await
+            .map_err(be)?;
+        Ok(res.rows_affected() > 0)
+    }
+    async fn delete_call_flow(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
+        let res = sqlx::query("DELETE FROM call_flows WHERE tenant_id = $1 AND id = $2")
+            .bind(tenant.as_uuid())
+            .bind(id.as_uuid())
+            .execute(&self.pool)
+            .await
+            .map_err(be)?;
         Ok(res.rows_affected() > 0)
     }
     async fn delete_ring_group(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {

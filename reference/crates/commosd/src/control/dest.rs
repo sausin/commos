@@ -15,6 +15,10 @@ pub enum Dest {
     RingGroup(Uuid),
     Queue(Uuid),
     Ivr(Uuid),
+    /// A call flow: opening hours and the like.
+    Flow(Uuid),
+    /// A feature code, as dialled.
+    Code(String),
     /// Leave a message for this extension; `None` for whoever was dialled.
     Voicemail(Option<String>),
     /// Listen to messages: this mailbox, or `None` to ask which.
@@ -40,6 +44,7 @@ impl Dest {
             "ringgroup" => id(Dest::RingGroup),
             "queue" => id(Dest::Queue),
             "ivr" => id(Dest::Ivr),
+            "callflow" => id(Dest::Flow),
             "voicemail" => Some(Dest::Voicemail(named)),
             "mailbox" => Some(Dest::Mailbox(named)),
             "external" | "tel" if !rest.is_empty() => Some(Dest::External(user(rest).to_string())),

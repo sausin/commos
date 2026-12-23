@@ -7,18 +7,21 @@
 //!
 //! If the database cannot be read, calls keep routing on the last good copy.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use commos_core::common::Uuid;
+use commos_core::entities::call_flow::CallFlowState;
 use commos_core::entities::did::Did;
+use commos_core::entities::document::Policy;
 use commos_core::entities::extension::Extension;
 use commos_core::entities::forwarding::Forwarding;
 use commos_core::entities::gateway::Gateway;
 use commos_core::entities::trunk::Trunk;
 
+use super::flow::Flow;
 use crate::store::{Store, StoreError};
 
 /// Longest a change made outside this process can go unnoticed.
@@ -35,7 +38,15 @@ pub struct Table {
     /// E.164 number → the carrier it is with.
     pub did_carriers: HashMap<String, Uuid>,
     /// Extension number → its active forwarding rule (the first, if there are several).
-    pub forwardings: HashMap<String, Forwarding>,
+    pub forwardings: HashMap<String, Vec<Forwarding>>,
+    /// Extension number → its id.
+    pub ids: HashMap<String, Uuid>,
+    /// Extensions not to be disturbed.
+    pub quiet: HashSet<String>,
+    /// Published call flows.
+    pub flows: HashMap<Uuid, Flow>,
+    /// Calling rules, in the order to try them.
+    pub policies: Vec<Policy>,
     pub gateways: Vec<Gateway>,
     pub trunks: Vec<Trunk>,
 }
@@ -137,13 +148,35 @@ impl DialTable {
         let dids: Vec<Did> = all!(list_dids);
         let routes: HashMap<Uuid, String> =
             all!(list_routes).into_iter().map(|r| (r.base.id, r.destination_ref)).collect();
-        let mut forwardings = HashMap::new();
+        let mut forwardings = HashMap::<_, Vec<_>>::new();
         for f in all!(list_forwardings) {
             if f.is_active() {
-                forwardings.entry(f.number.clone()).or_insert(f);
+                forwardings.entry(f.number.clone()).or_default().push(f);
             }
         }
+        let mut flows = HashMap::new();
+        for cf in all!(list_call_flows) {
+            let Some(version) = cf.published_version else { continue };
+            let graph = match cf.state {
+                // Edited since it was published; calls follow what was.
+                CallFlowState::Draft => {
+                    let r = self.store.get_call_flow_revision(self.tenant, cf.base.id, version).await?;
+                    r.map(|r| r.graph).unwrap_or_default()
+                }
+                _ => cf.graph,
+            };
+            match Flow::parse(&graph) {
+                Ok(f) => drop(flows.insert(cf.base.id, f)),
+                Err(problems) => tracing::warn!(flow = %cf.name, ?problems, "call flow cannot be followed"),
+            }
+        }
+        let mut policies = crate::store::all_documents(&*self.store, self.tenant).await?;
+        super::rules::sort(&mut policies);
         Ok(Table {
+            ids: extensions.iter().map(|e| (e.number.clone(), e.base.id)).collect(),
+            quiet: extensions.iter().filter(|e| e.do_not_disturb).map(|e| e.number.clone()).collect(),
+            flows,
+            policies,
             extensions: extensions
                 .into_iter()
                 .filter_map(|e| Some((e.number, routes.get(&e.route_id)?.clone())))

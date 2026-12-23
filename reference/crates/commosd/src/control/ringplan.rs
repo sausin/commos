@@ -47,9 +47,6 @@ pub struct RingStage {
     pub ring_seconds: u32,
     /// What the caller hears during this stage.
     pub treatment: Treatment,
-    /// Carry on to the next stage only if this one ended *busy* or declined, not on a plain
-    /// no-answer (forward-on-busy).
-    pub continue_only_if_busy: bool,
     /// A short human-readable label for logs/observability (e.g. `"ring-all"`,
     /// `"follow-me:2"`, `"hunt:sip:101"`).
     pub label: String,
@@ -72,6 +69,8 @@ pub enum FinalAction {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DialPlan {
     pub stages: Vec<RingStage>,
+    /// What to do instead of the rest if the first stage turns the call down.
+    pub if_busy: Vec<RingStage>,
     pub final_action: FinalAction,
 }
 
@@ -79,7 +78,7 @@ impl DialPlan {
     /// A plan that rings nobody and goes straight to the final action (e.g. an unconditional
     /// forward with no reachable targets, or an empty ring group).
     pub fn immediate(final_action: FinalAction) -> Self {
-        DialPlan { stages: Vec::new(), final_action }
+        DialPlan { stages: Vec::new(), if_busy: Vec::new(), final_action }
     }
 
     /// Total seconds this plan will ring across all stages before the final action — the
@@ -138,74 +137,59 @@ pub fn plan_direct(number: &str, registered: bool, opts: &PlanOpts) -> DialPlan 
             contacts: vec![sip_contact(number)],
             ring_seconds: opts.ring_seconds(None),
             treatment: Treatment::Ringback,
-            continue_only_if_busy: false,
             label: "direct".to_string(),
         }],
+        if_busy: Vec::new(),
         final_action,
     }
 }
 
-/// Plan a dialled extension that has an **active** forwarding rule (already filtered by
-/// [`Forwarding::is_active`]). `registered` is the extension's own live-registration state,
-/// used to decide whether the extension is rung before the forward targets.
+/// Plan a call to an extension that forwards: `rules` are its active ones, at most one of each mode
+/// (the first counts).
 ///
-/// - [`ForwardMode::Always`] — the extension is never rung; the call follows the target
-///   chain (follow-me).
-/// - [`ForwardMode::NoAnswer`] — ring the extension first (if it is registered), then walk the
-///   targets.
-/// - [`ForwardMode::Busy`] — the same, but the targets are only tried if the extension was busy or
-///   declined; a plain no-answer goes to the final action.
-/// - [`ForwardMode::Unavailable`] — if the extension is registered the rule is inert and it
-///   rings normally; only when it is offline does the call follow the targets.
+/// * `ALWAYS` goes straight to the targets, whatever else is set.
+/// * A phone that is not connected goes to the targets for that (`UNAVAILABLE`), or failing those to
+///   the ones for not answering, or for being busy: there is no use in ringing it first.
+/// * Otherwise the phone rings, and then come the targets for not answering, or if it is busy the
+///   ones for that.
 pub fn plan_with_forwarding(
     number: &str,
     registered: bool,
-    fwd: &Forwarding,
+    rules: &[Forwarding],
     opts: &PlanOpts,
 ) -> DialPlan {
-    let stage_secs = opts.ring_seconds(fwd.ring_seconds);
     let final_action = opts.default_final(number);
-
-    // Whether the extension itself is rung before the targets, given the mode + reg state.
-    let ring_ext_first = match fwd.mode {
-        ForwardMode::Always => false,
-        // A dead extension is never worth ringing first, regardless of mode.
-        ForwardMode::NoAnswer | ForwardMode::Busy => registered,
-        // Unavailable only forwards when offline; if registered the rule does not apply.
-        ForwardMode::Unavailable => {
-            if registered {
-                return plan_direct(number, true, opts);
-            }
-            false
-        }
-    };
-
-    let mut stages = Vec::new();
-    if ring_ext_first {
-        stages.push(RingStage {
-            contacts: vec![sip_contact(number)],
-            ring_seconds: stage_secs,
-            treatment: Treatment::Ringback,
-            continue_only_if_busy: fwd.mode == ForwardMode::Busy,
-            label: "forward:extension".to_string(),
-        });
-    }
-    // Each forward target is its own sequential follow-me step.
-    for (i, target) in normalize_members(&fwd.targets).into_iter().enumerate() {
-        stages.push(RingStage {
+    let rule = |mode| rules.iter().find(|r| r.mode == mode);
+    // Each target is a step of its own.
+    let targets = |r: &Forwarding| -> Vec<RingStage> {
+        let each = normalize_members(&r.targets).into_iter().enumerate();
+        each.map(|(i, target)| RingStage {
             contacts: vec![target],
-            ring_seconds: stage_secs,
+            ring_seconds: opts.ring_seconds(r.ring_seconds),
             treatment: Treatment::Ringback,
-            continue_only_if_busy: false,
             label: format!("follow-me:{}", i + 1),
-        });
+        })
+        .collect()
+    };
+    let (busy, unanswered) = (rule(ForwardMode::Busy), rule(ForwardMode::NoAnswer));
+    let instead = match rule(ForwardMode::Always) {
+        None if !registered => rule(ForwardMode::Unavailable).or(unanswered).or(busy),
+        always => always,
+    };
+    if let Some(r) = instead {
+        return DialPlan { stages: targets(r), if_busy: Vec::new(), final_action };
     }
-
-    if stages.is_empty() {
-        // Active rules always have targets, but be defensive.
-        return DialPlan::immediate(final_action);
-    }
-    DialPlan { stages, final_action }
+    let Some(first) = unanswered.or(busy) else {
+        return plan_direct(number, registered, opts);
+    };
+    let mut stages = vec![RingStage {
+        contacts: vec![sip_contact(number)],
+        ring_seconds: opts.ring_seconds(first.ring_seconds),
+        treatment: Treatment::Ringback,
+        label: "forward:extension".to_string(),
+    }];
+    stages.extend(unanswered.map(targets).unwrap_or_default());
+    DialPlan { stages, if_busy: busy.map(targets).unwrap_or_default(), final_action }
 }
 
 /// Plan a ring group. `rotation` is a per-call counter that spreads load for the rotating
@@ -237,7 +221,6 @@ pub fn plan_ring_group(
             contacts: members,
             ring_seconds: stage_secs,
             treatment: Treatment::Ringback,
-            continue_only_if_busy: false,
             label: "ring-all".to_string(),
         }],
         RingStrategy::Sequential | RingStrategy::RoundRobin | RingStrategy::Random => {
@@ -248,13 +231,12 @@ pub fn plan_ring_group(
                     contacts: vec![m.clone()],
                     ring_seconds: stage_secs,
                     treatment: Treatment::Ringback,
-                    continue_only_if_busy: false,
                     label: format!("hunt:{m}"),
                 })
                 .collect()
         }
     };
-    DialPlan { stages, final_action }
+    DialPlan { stages, if_busy: Vec::new(), final_action }
 }
 
 /// Order the members of a hunt group according to the strategy.
@@ -384,7 +366,7 @@ mod tests {
     #[test]
     fn forward_always_skips_extension() {
         let f = fwd("100", ForwardMode::Always, &["external:+14155550100"]);
-        let p = plan_with_forwarding("100", true, &f, &opts(true));
+        let p = plan_with_forwarding("100", true, &[f], &opts(true));
         assert_eq!(p.stages.len(), 1);
         assert_eq!(p.stages[0].contacts, vec!["external:+14155550100"]);
         assert_eq!(p.stages[0].label, "follow-me:1");
@@ -394,7 +376,7 @@ mod tests {
     #[test]
     fn forward_always_multi_target_is_follow_me_chain() {
         let f = fwd("100", ForwardMode::Always, &["sip:101", "external:+14155550100", "sip:102"]);
-        let p = plan_with_forwarding("100", true, &f, &opts(true));
+        let p = plan_with_forwarding("100", true, &[f], &opts(true));
         assert_eq!(p.stages.len(), 3);
         assert_eq!(p.stages[0].contacts, vec!["sip:101"]);
         assert_eq!(p.stages[1].contacts, vec!["external:+14155550100"]);
@@ -406,7 +388,7 @@ mod tests {
     #[test]
     fn forward_no_answer_rings_extension_first_then_targets() {
         let f = fwd("100", ForwardMode::NoAnswer, &["external:+14155550100"]);
-        let p = plan_with_forwarding("100", true, &f, &opts(true));
+        let p = plan_with_forwarding("100", true, &[f], &opts(true));
         assert_eq!(p.stages.len(), 2);
         assert_eq!(p.stages[0].contacts, vec!["sip:100"]);
         assert_eq!(p.stages[0].label, "forward:extension");
@@ -414,9 +396,25 @@ mod tests {
     }
 
     #[test]
+    fn busy_and_unanswered_can_go_to_different_places() {
+        let rules = [
+            fwd("100", ForwardMode::Busy, &["sip:101"]),
+            fwd("100", ForwardMode::NoAnswer, &["sip:102"]),
+        ];
+        let contacts = |stages: &[RingStage]| stages.iter().flat_map(|s| s.contacts.clone()).collect::<Vec<_>>();
+        let p = plan_with_forwarding("100", true, &rules, &opts(true));
+        assert_eq!(contacts(&p.stages), ["sip:100", "sip:102"]);
+        assert_eq!(contacts(&p.if_busy), ["sip:101"]);
+        let p = plan_with_forwarding("100", true, &rules[..1], &opts(true));
+        assert_eq!(contacts(&p.stages), ["sip:100"]);
+        let p = plan_with_forwarding("100", false, &rules, &opts(true));
+        assert_eq!(contacts(&p.stages), ["sip:102"]);
+    }
+
+    #[test]
     fn forward_no_answer_offline_extension_skips_straight_to_targets() {
         let f = fwd("100", ForwardMode::NoAnswer, &["external:+14155550100"]);
-        let p = plan_with_forwarding("100", false, &f, &opts(true));
+        let p = plan_with_forwarding("100", false, &[f], &opts(true));
         assert_eq!(p.stages.len(), 1, "offline extension is not rung");
         assert_eq!(p.stages[0].contacts, vec!["external:+14155550100"]);
     }
@@ -425,7 +423,7 @@ mod tests {
     fn forward_unavailable_is_inert_when_registered() {
         let f = fwd("100", ForwardMode::Unavailable, &["external:+14155550100"]);
         // Registered → rule does not fire; behaves like a plain direct dial.
-        let p = plan_with_forwarding("100", true, &f, &opts(true));
+        let p = plan_with_forwarding("100", true, &[f], &opts(true));
         assert_eq!(p.stages.len(), 1);
         assert_eq!(p.stages[0].contacts, vec!["sip:100"]);
         assert_eq!(p.stages[0].label, "direct");
@@ -434,7 +432,7 @@ mod tests {
     #[test]
     fn forward_unavailable_fires_when_offline() {
         let f = fwd("100", ForwardMode::Unavailable, &["external:+14155550100"]);
-        let p = plan_with_forwarding("100", false, &f, &opts(true));
+        let p = plan_with_forwarding("100", false, &[f], &opts(true));
         assert_eq!(p.stages.len(), 1);
         assert_eq!(p.stages[0].contacts, vec!["external:+14155550100"]);
     }
@@ -443,7 +441,7 @@ mod tests {
     fn forward_uses_rule_ring_seconds_override() {
         let mut f = fwd("100", ForwardMode::NoAnswer, &["sip:101"]);
         f.ring_seconds = Some(12);
-        let p = plan_with_forwarding("100", true, &f, &opts(true));
+        let p = plan_with_forwarding("100", true, &[f], &opts(true));
         assert!(p.stages.iter().all(|s| s.ring_seconds == 12));
     }
 
@@ -451,14 +449,14 @@ mod tests {
     fn forward_zero_ring_seconds_falls_back_to_default() {
         let mut f = fwd("100", ForwardMode::NoAnswer, &["sip:101"]);
         f.ring_seconds = Some(0);
-        let p = plan_with_forwarding("100", true, &f, &opts(true));
+        let p = plan_with_forwarding("100", true, &[f], &opts(true));
         assert!(p.stages.iter().all(|s| s.ring_seconds == 30));
     }
 
     #[test]
     fn forward_dedups_targets_preserving_order() {
         let f = fwd("100", ForwardMode::Always, &["sip:101", "sip:101", "sip:102", "sip:101"]);
-        let p = plan_with_forwarding("100", true, &f, &opts(true));
+        let p = plan_with_forwarding("100", true, &[f], &opts(true));
         assert_eq!(p.stages.len(), 2);
         assert_eq!(p.stages[0].contacts, vec!["sip:101"]);
         assert_eq!(p.stages[1].contacts, vec!["sip:102"]);

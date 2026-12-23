@@ -133,6 +133,15 @@ impl SqliteStore {
             .await
             .map_err(be)?;
         sqlx::raw_sql(SCHEMA).execute(&pool).await.map_err(be)?;
+        // A table per type of document.
+        for table in commos_core::entities::document::TABLES {
+            let sql = format!(
+                "CREATE TABLE IF NOT EXISTS {table} (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, version INTEGER NOT NULL, \
+                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL, data TEXT NOT NULL); \
+                 CREATE INDEX IF NOT EXISTS {table}_tenant_id_idx ON {table} (tenant_id, id);"
+            );
+            sqlx::raw_sql(&sql).execute(&pool).await.map_err(be)?;
+        }
         Ok(SqliteStore { pool })
     }
 
@@ -353,6 +362,9 @@ impl Store for SqliteStore {
             let data = serde_json::to_string(q).map_err(be)?;
             Self::upsert(&mut dbtx, "queues", "Queue", &q.base, &data).await?;
         }
+        for d in &tx.documents {
+            Self::upsert(&mut dbtx, d.table, d.name, &d.base, &d.data.to_string()).await?;
+        }
         for rg in &tx.ring_groups {
             let data = serde_json::to_string(rg).map_err(be)?;
             Self::upsert(&mut dbtx, "ring_groups", "RingGroup", &rg.base, &data).await?;
@@ -533,6 +545,24 @@ impl Store for SqliteStore {
     }
     async fn delete_queue(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
         self.delete_row("queues", tenant, id).await
+    }
+    async fn get_document(&self, table: &str, tenant: Uuid, id: Uuid) -> Result<Option<serde_json::Value>, StoreError> {
+        self.get_one(table, tenant, id).await
+    }
+    async fn list_documents(
+        &self,
+        table: &str,
+        tenant: Uuid,
+        limit: usize,
+        cursor: Option<String>,
+    ) -> Result<Page<serde_json::Value>, StoreError> {
+        self.list(table, tenant, limit, cursor).await
+    }
+    async fn delete_document(&self, table: &str, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
+        self.delete_row(table, tenant, id).await
+    }
+    async fn delete_call_flow(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
+        self.delete_row("call_flows", tenant, id).await
     }
     async fn delete_ring_group(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
         self.delete_row("ring_groups", tenant, id).await

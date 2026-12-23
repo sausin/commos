@@ -30,6 +30,8 @@ use crate::control::ivr::IvrService;
 use crate::control::objects::ObjectService;
 use crate::control::recordings::RecordingService;
 use crate::control::registrations::RegistrationRegistry;
+use crate::control::provisioning::Provisioning;
+use crate::control::ringing::RingingService;
 use crate::control::routing::Routing;
 use crate::control::trunking::TrunkingService;
 use crate::control::voicemail::VoicemailService;
@@ -44,6 +46,7 @@ mod call; // one call, from first ring to hangup
 mod control; // calls placed and changed through the API
 mod dialog; // one party's signalling: identifiers, in-call requests, BYE
 mod dial; // ringing phones and trunks
+mod features; // feature codes, call flows and calling rules
 mod handlers; // REGISTER, and requests within a call
 mod invite; // a new call arriving
 mod menu; // IVR menus
@@ -120,6 +123,8 @@ pub struct Settings {
     /// The operator's display-name file. Read per call so edits apply live.
     pub display_name_file: String,
     pub music_on_hold: bool,
+    /// For opening hours that do not name one of their own.
+    pub timezone: Option<String>,
 }
 
 /// The rest of the platform, as the SIP server uses it.
@@ -134,6 +139,8 @@ pub struct Services {
     pub objects: ObjectService,
     pub moh: Arc<super::moh::MohSource>,
     pub trunking: TrunkingService,
+    pub ringing: RingingService,
+    pub provisioning: Provisioning,
 }
 
 pub struct SipServer {
@@ -155,11 +162,13 @@ pub struct SipServer {
     nonces: Mutex<HashMap<String, NonceState>>,
     /// Per-call counter that spreads calls over a hunt group's members.
     rotation: std::sync::atomic::AtomicUsize,
+    zone: jiff::tz::TimeZone,
 }
 
 impl SipServer {
     pub fn new(cfg: Settings, svc: Services) -> Self {
         SipServer {
+            zone: crate::control::flow::default_zone(cfg.timezone.as_deref()),
             cfg,
             svc,
             udp: OnceLock::new(),

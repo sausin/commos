@@ -25,6 +25,7 @@ use crate::sip::ivr;
 use crate::sip::rtp::{self, HoldState, Leg, MohLoop, Relay};
 use commos_core::common::Timestamp;
 use commos_core::entities::call::Direction;
+use std::collections::VecDeque;
 use std::future::Future;
 
 /// Something that happened to a call.
@@ -128,6 +129,9 @@ pub(super) struct Call {
     pub keys: mpsc::UnboundedReceiver<char>,
     /// The extension dialled last, whose mailbox takes a message.
     pub dialled: String,
+    /// The extension whose doing it is that the call goes where it goes: who dialled, forwarded or
+    /// transferred it. Empty if none.
+    pub payer: String,
     pub via_did: Option<String>,
     recorder: Option<Recorder>,
     connected: bool,
@@ -159,6 +163,11 @@ impl Call {
             _ if is_did => Direction::Inbound,
             _ => Direction::Internal,
         };
+        let allowed = if caller.who.internal {
+            server.may_dial(&caller.who.number, &number, &dest).await
+        } else {
+            !server.is_blocked(&caller.who.number, &number).await
+        };
         let created = server.svc.routing.create_call(server.cfg.tenant, direction, from, to).await;
         let id = match created {
             Ok(c) => c.base.id,
@@ -171,6 +180,11 @@ impl Call {
         let (inbox, keys) = open(&server, id);
         let via_did = (direction == Direction::Inbound).then(|| number.clone());
         let call = Call::new(server, id, caller, inbox, keys, number, via_did);
+        if !allowed {
+            tracing::info!(call_id = %id, number = %call.dialled, "call refused by a calling rule");
+            tokio::spawn(call.turn_away());
+            return;
+        }
         call.rang().await;
         // Boxed: the state of every kind of destination together is large, and most of a call is
         // spent in one.
@@ -187,13 +201,24 @@ impl Call {
         via_did: Option<String>,
     ) -> Call {
         caller.dialog.attach(&inbox.tx);
-        Call { server, id, caller, inbox, keys, dialled, via_did, recorder: None, connected: false }
+        let payer = if caller.who.internal { caller.who.number.clone() } else { String::new() };
+        Call { payer, server, id, caller, inbox, keys, dialled, via_did, recorder: None, connected: false }
     }
 
     async fn rang(&self) {
         let fact = MediaFact::Rang { tenant_id: self.server.cfg.tenant, call_id: self.id };
         if let Err(e) = self.server.svc.routing.apply_fact(fact).await {
             tracing::debug!(error = %e, call_id = %self.id, "recording that the call is ringing");
+        }
+    }
+
+    /// End a call that is not allowed.
+    async fn turn_away(mut self) {
+        self.caller.refuse(403, "Forbidden");
+        self.server.calls.lock().expect("calls").remove(&self.id);
+        let refused = Outcome::Rejected("POLICY");
+        if let Err(e) = self.server.svc.routing.finish(self.server.cfg.tenant, self.id, refused).await {
+            tracing::warn!(error = %e, call_id = %self.id, "cannot record the end of a call");
         }
     }
 
@@ -247,6 +272,8 @@ impl Call {
             Dest::RingGroup(id) => return self.ring_group(id).await,
             Dest::Queue(id) => return self.queue(id).await,
             Dest::Ivr(id) => return self.menu(id).await,
+            Dest::Flow(id) => return self.flow(id).await,
+            Dest::Code(code) => return self.feature(code).await,
             Dest::Voicemail(mailbox) => self.take_message(mailbox).await,
             Dest::Mailbox(mailbox) => self.hear_messages(mailbox).await,
             Dest::Declined(n) => return self.declined(n).await,
@@ -264,14 +291,16 @@ impl Call {
         if !self.server.is_ours(&number).await {
             table = self.server.svc.table.get_after_miss().await;
         }
-        let registered = !self.server.phones(&number).await.is_empty();
+        let quiet = table.quiet.contains(&number);
+        let registered = !quiet && !self.server.phones(&number).await.is_empty();
         let opts = self.plan_opts();
-        if let Some(rule) = table.forwardings.get(&number) {
-            return self.follow(ringplan::plan_with_forwarding(&number, registered, rule, &opts)).await;
+        if let Some(rules) = table.forwardings.get(&number) {
+            self.payer = number.clone();
+            return self.follow(ringplan::plan_with_forwarding(&number, registered, rules, &opts)).await;
         }
         match table.extensions.get(&number).map(|d| Dest::parse(d)) {
             // An extension can stand for anything: a queue, a menu, an outside number…
-            Some(Dest::Extension(user)) if user != number && !registered && self.server.is_ours(&user).await => {
+            Some(Dest::Extension(user)) if user != number && !registered && !quiet && self.server.is_ours(&user).await => {
                 return Next::Go(Dest::Extension(user));
             }
             Some(Dest::Extension(_)) => {}
@@ -308,10 +337,13 @@ impl Call {
     /// Carry out a ring plan: each stage in turn until somebody answers, then the final action.
     async fn follow(&mut self, plan: DialPlan) -> Next {
         let direct = plan.stages.len() == 1 && plan.stages[0].label == "direct";
-        for stage in &plan.stages {
+        let mut stages: VecDeque<_> = plan.stages.into();
+        let mut if_busy = plan.if_busy;
+        while let Some(stage) = stages.pop_front() {
+            let turned_down = std::mem::take(&mut if_busy);
             let mut targets = Vec::new();
             for contact in &stage.contacts {
-                targets.extend(self.server.targets(&Dest::parse(contact)).await);
+                targets.extend(self.server.targets(&Dest::parse(contact), &self.payer).await);
             }
             if targets.is_empty() {
                 continue;
@@ -338,7 +370,7 @@ impl Call {
                         }
                     };
                 }
-                Rung::NoAnswer if stage.continue_only_if_busy => break,
+                Rung::Declined(_) if !turned_down.is_empty() => stages = turned_down.into(),
                 _ => {}
             }
         }
@@ -352,7 +384,7 @@ impl Call {
     }
 
     async fn external(&mut self, number: String) -> Next {
-        let (gateways, number) = match self.server.way_out(&number).await {
+        let (gateways, number) = match self.server.way_out(&number, &self.payer).await {
             Ok(way) => way,
             Err(NoWayOut::Denied) => {
                 return self.unobtainable(403, "Forbidden", Outcome::Rejected("POLICY")).await;

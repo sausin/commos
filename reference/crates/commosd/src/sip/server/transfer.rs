@@ -9,6 +9,7 @@
 use super::call::{Call, Event, Handover, Next};
 use super::party::Party;
 use super::*;
+use crate::control::routing::Outcome;
 use commos_core::events::call_transferred::TransferType;
 
 impl SipServer {
@@ -57,11 +58,16 @@ impl Call {
             server.bye(&dialog);
         });
         leaving.seen_off = true;
+        self.payer = by.clone();
         match to {
             Handover::To(number) => {
                 tracing::info!(call_id = %self.id, %by, to = %number, "transferred");
                 self.note_transfer(number.clone(), TransferType::Blind, &by).await;
-                Next::Go(self.server.dialled(&number, &by).await)
+                let dest = self.server.dialled(&number, &by).await;
+                if !self.server.may_dial(&by, &number, &dest).await {
+                    return self.unobtainable(403, "Forbidden", Outcome::Rejected("POLICY")).await;
+                }
+                Next::Go(dest)
             }
             Handover::Into(other) => {
                 tracing::info!(call_id = %self.id, %by, "transferred into another call");

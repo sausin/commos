@@ -350,6 +350,7 @@ async fn run(cfg: Config) -> i32 {
                 sounds_dir: cfg.sounds_dir(),
                 display_name_file: cfg.display_name_file(),
                 music_on_hold: cfg.music_on_hold,
+                timezone: cfg.timezone.clone(),
             },
             sip::Services {
                 registrations: registrations.clone(),
@@ -362,6 +363,8 @@ async fn run(cfg: Config) -> i32 {
                 objects: objects.clone(),
                 moh,
                 trunking: trunking.clone(),
+                ringing: control::ringing::RingingService::new(store.clone(), signal.clone()),
+                provisioning: provisioning.clone(),
             },
         ));
         tokio::spawn(server.clone().control_loop(command_rx));

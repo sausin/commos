@@ -2,7 +2,7 @@
 
 use super::*;
 use super::call::{self, Call, Event};
-use super::dial::{Placing, Rung};
+use super::dial::{Placing, Rung, Target};
 use super::party::{common_offer, Who};
 use crate::control::dest::Dest;
 use crate::control::routing::Outcome;
@@ -65,7 +65,11 @@ impl SipServer {
             _ => String::new(),
         };
         let dest = self.dest_of(&to, &caller).await;
-        let targets = self.targets(&from_dest).await;
+        // Somebody placing a call is not disturbed by it.
+        let targets = match &from_dest {
+            Dest::Extension(n) => self.phones(n).await.into_iter().map(Target::Phone).collect(),
+            other => self.targets(other, "").await,
+        };
         if targets.is_empty() {
             tracing::warn!(call_id = %id, %from, "cannot place call: that phone is not registered");
             return fail(Outcome::Failed("CALLER_OFFLINE")).await;

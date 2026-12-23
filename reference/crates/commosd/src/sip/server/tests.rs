@@ -74,6 +74,7 @@ impl Pbx {
                 sounds_dir: dir.join("none").display().to_string(),
                 display_name_file: dir.join("none").display().to_string(),
                 music_on_hold: true,
+                timezone: None,
             },
             Services {
                 registrations: RegistrationRegistry::new(),
@@ -83,7 +84,9 @@ impl Pbx {
                 recordings: RecordingService::new(objects.clone(), blob, store.clone(), signal.clone()),
                 voicemails: VoicemailService::new(objects.clone(), store.clone(), signal.clone()),
                 ivrs: IvrService::new(store.clone(), signal.clone()),
-                trunking: TrunkingService::new(store.clone(), signal),
+                trunking: TrunkingService::new(store.clone(), signal.clone()),
+                ringing: RingingService::new(store.clone(), signal.clone()),
+                provisioning: Provisioning::new(store.clone(), signal),
                 objects,
                 moh: Arc::new(MohSource::load("/nonexistent")),
             },
@@ -960,6 +963,138 @@ async fn asking_first_then_joining_the_two() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     let states: Vec<_> = pbx.calls().await.iter().map(|c| c.state).collect();
     assert_eq!(states, [CallState::Ended, CallState::Answered]);
+}
+
+// --- opening hours, feature codes, calling rules ---------------------------------------------------
+
+#[tokio::test]
+async fn opening_hours_decide_where_a_call_goes() {
+    let pbx = Pbx::new(Options::default()).await;
+    let (a, b, c) = (pbx.phone("200").await, pbx.phone("201").await, pbx.phone("202").await);
+    let flows = crate::control::callflow::CallFlowService::new(pbx.store.clone(), crate::relay::RelaySignal::new());
+    let graph = |forced: &str| {
+        serde_json::json!({
+            "nodes": [
+                {"id": "hours", "type": "HOURS", "override": forced},
+                {"id": "day", "type": "GOTO", "destination_ref": "sip:201"},
+                {"id": "night", "type": "GOTO", "destination_ref": "sip:202"},
+            ],
+            "edges": [{"from": "hours", "to": "day", "on": "open"}, {"from": "hours", "to": "night", "on": "closed"}]
+        })
+    };
+    let flow = flows.create(pbx.tenant, "Office", Some(graph("OPEN"))).await.unwrap().base.id;
+    flows.publish(pbx.tenant, flow).await.unwrap();
+    pbx.extension("100", &format!("callflow:{flow}")).await;
+    let mut la = a.dial("100").await;
+    b.rings().await;
+    a.request(&mut la, "CANCEL", None).await;
+
+    // A draft changes nothing until it is published.
+    flows.edit(pbx.tenant, flow, None, Some(graph("CLOSED"))).await.unwrap();
+    pbx.server.svc.table.invalidate();
+    let b2 = pbx.phone("201").await;
+    let mut la = a.dial("100").await;
+    b2.rings().await;
+    a.request(&mut la, "CANCEL", None).await;
+    flows.publish(pbx.tenant, flow).await.unwrap();
+    pbx.server.svc.table.invalidate();
+    a.dial("100").await;
+    c.rings().await;
+}
+
+/// Dial a code and listen until we are hung up on.
+async fn code(p: &Phone, code: &str) {
+    let mut l = p.dial(code).await;
+    p.connected(&mut l).await;
+    p.is_hung_up_on().await;
+}
+
+#[tokio::test]
+async fn a_phone_can_forward_itself_and_ask_for_quiet() {
+    let pbx = Pbx::new(Options { voicemail: false, ..Default::default() }).await;
+    for n in ["200", "201", "202"] {
+        pbx.extension(n, &format!("sip:{n}@pbx")).await;
+    }
+    let (a, b, c) = (pbx.phone("200").await, pbx.phone("201").await, pbx.phone("202").await);
+    code(&b, "*72202").await;
+    let mut la = a.dial("201").await;
+    c.rings().await;
+    a.request(&mut la, "CANCEL", None).await;
+    a.expect_status(487).await;
+
+    let a = pbx.phone("200").await;
+    code(&b, "*73").await;
+    code(&b, "*78").await;
+    let mut la = a.dial("201").await;
+    a.refused(&mut la, 480).await;
+    b.stays_quiet().await;
+    code(&b, "*79").await;
+    a.dial("201").await;
+    b.rings().await;
+
+    // Who called last?
+    let b = pbx.phone("201").await;
+    let a2 = pbx.phone("200").await;
+    b.dial("*69").await;
+    a2.rings().await;
+}
+
+#[tokio::test]
+async fn calling_rules_apply_however_a_call_is_made() {
+    use commos_core::common::EntityBase;
+    use commos_core::entities::document::{Policy, PolicyEffect};
+    let pbx = Pbx::new(Options { voicemail: false, international: false, ..Default::default() }).await;
+    for n in ["101", "102", "200"] {
+        pbx.extension(n, &format!("sip:{n}@pbx")).await;
+    }
+    let (room, other, desk) = (pbx.phone("101").await, pbx.phone("102").await, pbx.phone("200").await);
+    let carrier = Phone::new("carrier", pbx.addr).await;
+    pbx.trunk(&carrier, false).await;
+    pbx.did("+14155550100", "sip:200@pbx").await;
+    let rule = |subject: &str, effect, conditions: serde_json::Value| {
+        let base = EntityBase::new(pbx.tenant);
+        let p = Policy { base, subject: subject.into(), effect, conditions: conditions.as_object().cloned(), priority: None };
+        crate::store::Doc::of(&p).unwrap()
+    };
+    pbx.commit(Tx {
+        documents: vec![
+            rule("extension:1*", PolicyEffect::Deny, serde_json::json!({"destinations": ["NATIONAL", "INTERNATIONAL"]})),
+            rule("extension:1*", PolicyEffect::Deny, serde_json::json!({"numbers": ["1*"]})),
+            rule("extension:200", PolicyEffect::Allow, serde_json::json!({"destinations": ["INTERNATIONAL"]})),
+            rule("caller:+14155559999", PolicyEffect::Deny, serde_json::json!(null)),
+        ],
+        ..Default::default()
+    })
+    .await;
+    for n in ["4155551234", "102"] {
+        let mut l = room.dial(n).await;
+        room.refused(&mut l, 403).await;
+    }
+    other.stays_quiet().await;
+    // Forwarding to outside is no way round it.
+    let mut l = room.dial("*724155551234").await;
+    room.connected(&mut l).await;
+    room.is_hung_up_on().await;
+    assert!(pbx.store.list_forwardings(pbx.tenant, 1, None).await.unwrap().items.is_empty());
+    room.dial("911").await;
+    assert!(carrier.expect("INVITE").await.request_uri().unwrap().starts_with("sip:911@"));
+
+    let mut l = room.dial("200").await;
+    desk.rings().await;
+    room.request(&mut l, "CANCEL", None).await;
+    let desk = pbx.phone("200").await;
+    desk.dial("011442079460000").await;
+    loop {
+        if carrier.expect("INVITE").await.request_uri().unwrap().starts_with("sip:+442079460000@") {
+            break;
+        }
+    }
+    tokio::spawn(pbx.server.clone().watch_trunks());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut pest = Phone::new("+14155559999", pbx.addr).await;
+    std::mem::swap(&mut pest.sip, &mut { carrier }.sip);
+    let mut l = pest.dial("+14155550100").await;
+    pest.refused(&mut l, 403).await;
 }
 
 // --- calls controlled through the API -------------------------------------------------------------

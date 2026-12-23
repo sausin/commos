@@ -51,24 +51,25 @@ pub(super) struct Placing {
 
 impl SipServer {
     /// The phones (or trunk) that a destination rings directly. Empty if it is offline, or is not
-    /// something that rings.
-    pub(super) async fn targets(&self, dest: &Dest) -> Vec<Target> {
+    /// something that rings, or does not want to be disturbed.
+    pub(super) async fn targets(&self, dest: &Dest, payer: &str) -> Vec<Target> {
         match dest {
+            Dest::Extension(n) if self.svc.table.get().await.quiet.contains(n) => Vec::new(),
             Dest::Extension(n) => {
                 let phones = self.phones(n).await;
                 if phones.is_empty() && !self.is_ours(n).await {
                     // A bare outside number in a ring group or forwarding rule.
-                    return self.trunk_target(n).await.into_iter().collect();
+                    return self.trunk_target(n, payer).await.into_iter().collect();
                 }
                 phones.into_iter().map(Target::Phone).collect()
             }
-            Dest::External(n) => self.trunk_target(n).await.into_iter().collect(),
+            Dest::External(n) => self.trunk_target(n, payer).await.into_iter().collect(),
             _ => Vec::new(),
         }
     }
 
-    async fn trunk_target(&self, number: &str) -> Option<Target> {
-        let (gateways, number) = self.way_out(number).await.ok()?;
+    async fn trunk_target(&self, number: &str, payer: &str) -> Option<Target> {
+        let (gateways, number) = self.way_out(number, payer).await.ok()?;
         Some(Target::Trunk { gateways, number })
     }
 

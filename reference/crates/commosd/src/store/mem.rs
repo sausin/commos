@@ -33,7 +33,7 @@ use commos_core::entities::video_room::VideoRoom;
 use commos_core::entities::voicemail::Voicemail;
 use commos_core::entities::webhook::Webhook;
 
-use super::{OutboxRecord, Page, Position, Store, StoreError, Tx};
+use super::{Doc, OutboxRecord, Page, Position, Store, StoreError, Tx};
 
 /// Shared cursor-paging over an insertion-ordered index, keyed by (tenant, id). Mirrors
 /// `list_calls`: resume strictly after the cursor id, tenant-scoped, and offer a next
@@ -70,6 +70,9 @@ pub struct MemStore {
     inner: Mutex<Inner>,
 }
 
+/// The documents of a table, and the order they were made in.
+type Documents = (Vec<(Uuid, Uuid)>, HashMap<(Uuid, Uuid), Doc>);
+
 #[derive(Default)]
 struct Inner {
     /// Entity table, keyed by (tenant, id).
@@ -93,6 +96,8 @@ struct Inner {
     cdr_order: Vec<(Uuid, Uuid)>,
     queues: HashMap<(Uuid, Uuid), Queue>,
     queue_order: Vec<(Uuid, Uuid)>,
+    /// By table: the keys in order, and the documents.
+    documents: HashMap<&'static str, Documents>,
     ring_groups: HashMap<(Uuid, Uuid), RingGroup>,
     ring_group_order: Vec<(Uuid, Uuid)>,
     forwardings: HashMap<(Uuid, Uuid), Forwarding>,
@@ -254,6 +259,13 @@ impl Store for MemStore {
                 }
             } else if q.base.version != 0 {
                 return Err(StoreError::VersionConflict { entity: "Queue", id: q.base.id.to_string(), expected: 0 });
+            }
+        }
+        for d in &tx.documents {
+            let old = g.documents.get(d.table).and_then(|(_, m)| m.get(&(d.base.tenant_id, d.base.id)));
+            let expected = old.map_or(0, |o| o.base.version + 1);
+            if d.base.version != expected {
+                return Err(StoreError::VersionConflict { entity: d.name, id: d.base.id.to_string(), expected });
             }
         }
         for rg in &tx.ring_groups {
@@ -473,6 +485,13 @@ impl Store for MemStore {
                 g.queue_order.push(key);
             }
             g.queues.insert(key, q);
+        }
+        for d in tx.documents {
+            let (order, docs) = g.documents.entry(d.table).or_default();
+            let key = (d.base.tenant_id, d.base.id);
+            if docs.insert(key, d).is_none() {
+                order.push(key);
+            }
         }
         for rg in tx.ring_groups {
             let key = (rg.base.tenant_id, rg.base.id);
@@ -760,6 +779,34 @@ impl Store for MemStore {
             g.queue_order.retain(|k| k != &key);
         }
         Ok(removed)
+    }
+    async fn get_document(&self, table: &str, tenant: Uuid, id: Uuid) -> Result<Option<serde_json::Value>, StoreError> {
+        let g = self.inner.lock().expect("store mutex not poisoned");
+        Ok(g.documents.get(table).and_then(|(_, m)| m.get(&(tenant, id))).map(|d| d.data.clone()))
+    }
+    async fn list_documents(
+        &self,
+        table: &str,
+        tenant: Uuid,
+        limit: usize,
+        cursor: Option<String>,
+    ) -> Result<Page<serde_json::Value>, StoreError> {
+        let g = self.inner.lock().expect("store mutex not poisoned");
+        let Some((order, docs)) = g.documents.get(table) else {
+            return Ok(Page { items: Vec::new(), next_cursor: None });
+        };
+        page_from(order, |k| docs.get(k).map(|d| d.data.clone()), tenant, limit, cursor)
+    }
+    async fn delete_document(&self, table: &str, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
+        let mut g = self.inner.lock().expect("store mutex not poisoned");
+        let Some((order, docs)) = g.documents.get_mut(table) else { return Ok(false) };
+        order.retain(|k| *k != (tenant, id));
+        Ok(docs.remove(&(tenant, id)).is_some())
+    }
+    async fn delete_call_flow(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
+        let mut g = self.inner.lock().expect("store mutex not poisoned");
+        g.call_flow_order.retain(|k| *k != (tenant, id));
+        Ok(g.call_flows.remove(&(tenant, id)).is_some())
     }
     async fn delete_ring_group(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
         let mut g = self.inner.lock().expect("store mutex not poisoned");

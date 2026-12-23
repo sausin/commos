@@ -21,6 +21,9 @@ pub struct Extension {
     pub route_id: Uuid,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// The phone does not ring; callers are treated as if nobody answered.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub do_not_disturb: bool,
 }
 
 impl Extension {
@@ -32,6 +35,7 @@ impl Extension {
             number: number.into(),
             route_id,
             label: None,
+            do_not_disturb: false,
         }
     }
 }

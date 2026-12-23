@@ -53,7 +53,7 @@ impl Call {
             for m in members {
                 let dest = Dest::parse(m);
                 let busy = matches!(&dest, Dest::Extension(n) if self.server.on_a_call(n));
-                free.push(if busy { Vec::new() } else { self.server.targets(&dest).await });
+                free.push(if busy { Vec::new() } else { self.server.targets(&dest, &self.payer).await });
             }
             let targets: Vec<_> = if strategy == QueueStrategy::Ringall {
                 free.into_iter().flatten().collect()

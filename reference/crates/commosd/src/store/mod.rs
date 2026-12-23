@@ -21,7 +21,8 @@ pub mod sqlite;
 
 use axum::async_trait;
 
-use commos_core::common::Uuid;
+use commos_core::common::{EntityBase, Uuid};
+use commos_core::entities::document::Document;
 use commos_core::entities::call::Call;
 use commos_core::entities::call_flow::{CallFlow, CallFlowRevision};
 use commos_core::entities::carrier::Carrier;
@@ -92,9 +93,43 @@ pub struct Tx {
     pub recordings: Vec<Recording>,
     /// Voicemails — a mailbox ↔ audio Object link; the `read` flag versions forward.
     pub voicemails: Vec<Voicemail>,
+    /// Entities stored as they are, whatever they mean.
+    pub documents: Vec<Doc>,
     pub events: Vec<serde_json::Value>,
     /// Optional idempotency key to record for a create (CMOS-04-API: `Idempotency-Key`).
     pub idempotency: Option<(Uuid, String, Uuid)>, // (tenant, key, call_id)
+}
+
+/// A [`Document`] on its way into the store.
+#[derive(Clone)]
+pub struct Doc {
+    pub table: &'static str,
+    pub name: &'static str,
+    pub base: EntityBase,
+    pub data: serde_json::Value,
+}
+
+impl Doc {
+    pub fn of<T: Document>(d: &T) -> Result<Doc, StoreError> {
+        let data = serde_json::to_value(d).map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(Doc { table: T::TABLE, name: T::NAME, base: d.base().clone(), data })
+    }
+}
+
+/// Every document of a type, for loading configuration into memory.
+pub async fn all_documents<T: Document>(store: &dyn Store, tenant: Uuid) -> Result<Vec<T>, StoreError> {
+    let mut out = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = store.list_documents(T::TABLE, tenant, 200, cursor).await?;
+        for d in page.items {
+            out.push(serde_json::from_value(d).map_err(|e| StoreError::Backend(e.to_string()))?);
+        }
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            return Ok(out);
+        }
+    }
 }
 
 /// A record awaiting relay to the Event Bus.
@@ -175,6 +210,17 @@ pub trait Store: Send + Sync {
     /// Atomically apply a transaction: upsert entities and append their events to the
     /// outbox. This is the single write path (CMOS-03-ARCH-030).
     async fn commit(&self, tx: Tx) -> Result<(), StoreError>;
+
+    // Documents, by the table of their type.
+    async fn get_document(&self, table: &str, tenant: Uuid, id: Uuid) -> Result<Option<serde_json::Value>, StoreError>;
+    async fn list_documents(
+        &self,
+        table: &str,
+        tenant: Uuid,
+        limit: usize,
+        cursor: Option<String>,
+    ) -> Result<Page<serde_json::Value>, StoreError>;
+    async fn delete_document(&self, table: &str, tenant: Uuid, id: Uuid) -> Result<bool, StoreError>;
 
     async fn get_call(&self, tenant: Uuid, id: Uuid) -> Result<Option<Call>, StoreError>;
     async fn list_calls(
@@ -260,6 +306,7 @@ pub trait Store: Send + Sync {
         cursor: Option<String>,
     ) -> Result<Page<RingGroup>, StoreError>;
     async fn delete_queue(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError>;
+    async fn delete_call_flow(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError>;
     async fn delete_ring_group(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError>;
 
     // Per-extension forwarding / follow-me rules — config CRUD, tenant-scoped.

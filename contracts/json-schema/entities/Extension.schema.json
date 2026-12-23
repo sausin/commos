@@ -17,6 +17,9 @@
     },
     "label": {
       "type": "string"
+    },
+    "do_not_disturb": {
+      "type": "boolean"
     }
   },
   "required": [

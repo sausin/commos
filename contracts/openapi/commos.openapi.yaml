@@ -1459,6 +1459,14 @@ paths:
               schema:
                 $ref: ../json-schema/entities/CallFlow.schema.json
         default: *id001
+    delete:
+      tags:
+      - routing
+      operationId: delete_call_flows
+      responses:
+        '204':
+          description: deleted
+        default: *id001
     patch:
       tags:
       - routing
