@@ -806,7 +806,9 @@ async fn somebody_who_cannot_be_called_back_does_not_hold_up_the_queue() {
     b.hang_up(&mut lb).await;
     c.is_hung_up_on().await;
     let rings_b = || async {
-        tokio::time::timeout(Duration::from_secs(8), async {
+        // Long enough for a caller to hear the offer and look again, and far less than the minute before the
+        // next try.
+        tokio::time::timeout(Duration::from_secs(25), async {
             loop {
                 if let Some(m) = b.try_recv(PATIENCE).await.filter(|m| m.method() == Some("INVITE")) {
                     break m;
