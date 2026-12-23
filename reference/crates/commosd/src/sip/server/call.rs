@@ -140,6 +140,8 @@ pub(super) struct Call {
     pub via_did: Option<String>,
     /// Ask phones to answer by themselves.
     pub intercom: bool,
+    /// It is we who called them.
+    pub invited: bool,
     recorder: Option<Recorder>,
     connected: bool,
 }
@@ -209,7 +211,7 @@ impl Call {
     ) -> Call {
         caller.dialog.attach(&inbox.tx);
         let payer = if caller.who.internal { caller.who.number.clone() } else { String::new() };
-        Call { payer, server, id, caller, inbox, keys, dialled, via_did, intercom: false, recorder: None, connected: false }
+        Call { payer, server, id, caller, inbox, keys, dialled, via_did, intercom: false, invited: false, recorder: None, connected: false }
     }
 
     async fn rang(&self) {
@@ -293,6 +295,7 @@ impl Call {
             Dest::Voicemail(mailbox) => self.take_message(mailbox).await,
             Dest::Mailbox(mailbox) => self.hear_messages(mailbox).await,
             Dest::Declined(n) => return self.declined(n).await,
+            Dest::Conference(id) => return self.conference(id).await,
             Dest::Echo => self.echo().await,
             Dest::Hangup => Ok(()),
         };
@@ -555,7 +558,8 @@ impl Call {
         self.connected().await;
         tracing::info!(call_id = %self.id, codec = %callee.codec.name, with = %callee.who.number, "connected");
 
-        let mut relay = Relay::new(self.recording(&callee.codec), self.hold_music(&callee.codec));
+        let tape = self.recording(&callee.codec).map(|r| rtp::Tape::new(r, G711::from_name(&callee.codec.name)));
+        let mut relay = Relay::new(tape, self.hold_music(&callee.codec));
         // Who has whom on hold.
         let (mut by_caller, mut by_callee, mut by_api) = (false, false, false);
         loop {

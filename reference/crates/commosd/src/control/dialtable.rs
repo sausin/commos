@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use commos_core::common::Uuid;
 use commos_core::entities::call_flow::CallFlowState;
 use commos_core::entities::did::Did;
-use commos_core::entities::document::Policy;
+use commos_core::entities::document::{Conference, ConferenceState, Policy};
 use commos_core::entities::extension::Extension;
 use commos_core::entities::forwarding::Forwarding;
 use commos_core::entities::gateway::Gateway;
@@ -47,6 +47,8 @@ pub struct Table {
     pub teams: Vec<Vec<String>>,
     /// Published call flows.
     pub flows: HashMap<Uuid, Flow>,
+    /// Conference rooms that can be joined, and their PINs.
+    pub conferences: HashMap<Uuid, Option<String>>,
     /// Calling rules, in the order to try them.
     pub policies: Vec<Policy>,
     pub gateways: Vec<Gateway>,
@@ -174,6 +176,8 @@ impl DialTable {
                 Err(problems) => tracing::warn!(flow = %cf.name, ?problems, "call flow cannot be followed"),
             }
         }
+        let rooms: Vec<Conference> = crate::store::all_documents(&*self.store, self.tenant).await?;
+        let rooms = rooms.into_iter().filter(|c| c.state == ConferenceState::Active);
         let mut policies = crate::store::all_documents(&*self.store, self.tenant).await?;
         super::rules::sort(&mut policies);
         Ok(Table {
@@ -181,6 +185,7 @@ impl DialTable {
             quiet: extensions.iter().filter(|e| e.do_not_disturb).map(|e| e.number.clone()).collect(),
             flows,
             policies,
+            conferences: rooms.map(|c| (c.base.id, c.pin)).collect(),
             teams,
             extensions: extensions
                 .into_iter()

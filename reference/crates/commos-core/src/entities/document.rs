@@ -59,7 +59,28 @@ pub enum PolicyEffect {
     RequireApproval,
 }
 
+/// Whether a [`Conference`] can still be joined.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ConferenceState {
+    #[default]
+    Active,
+    Ended,
+}
+
 documents! {
+    /// A room that people call to talk together. `participants` is who is there now, and is not
+    /// stored. Callers from outside are asked for the `pin`, if there is one.
+    Conference in "conferences" {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default)]
+        state: ConferenceState,
+        #[serde(default)]
+        participants: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pin: Option<String>,
+    }
     /// A rule about who may call whom. `subject` is who it is about: `*`, `extension:200`,
     /// `extension:2*`, `caller:+4479*` (somebody outside calling in) or `route:international`
     /// (everybody, for that class of call). `conditions` narrow it to `destinations` (a list of

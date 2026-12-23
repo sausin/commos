@@ -1,12 +1,19 @@
-//! A finite, deterministic workload over the per-packet hot paths (SRTP relay, SIP parse/respond),
+//! A finite, deterministic workload over the per-packet hot paths (SRTP relay, SIP parse/respond, conference
+//! mixing),
 //! for profilers and before/after timing. Prints a checksum that must not change across an
 //! optimisation, plus nothing timing-dependent.
 //!
-//! `cargo run --release --example hotpath [srtp|sip|all] [iterations]`
+//! `cargo run --release --example hotpath [srtp|sip|mix|all] [iterations]`
 
 #[allow(dead_code)]
 #[path = "../src/sip/message.rs"]
 mod message;
+#[allow(dead_code)]
+#[path = "../src/sip/g711.rs"]
+mod g711;
+#[allow(dead_code)]
+#[path = "../src/sip/mix.rs"]
+mod mix;
 #[allow(dead_code)]
 #[path = "../src/sip/srtp.rs"]
 mod srtp;
@@ -64,14 +71,42 @@ fn sip_register(messages: u32) -> u64 {
     sum
 }
 
+/// A conference of 20, three of them speaking, for so many 20 ms frames.
+fn conference(frames: u32) -> u64 {
+    use g711::G711::{Alaw, Ulaw};
+    let mut people: Vec<mix::Jitter> = (0..20).map(|_| mix::Jitter::default()).collect();
+    let mut own = [0; mix::FRAME];
+    let mut sum = 0;
+    for i in 0..frames {
+        let mut frame = mix::Frame::default();
+        for (k, p) in people.iter_mut().enumerate() {
+            let audio: [u8; mix::FRAME] =
+                if k < 3 { std::array::from_fn(|s| (s as u32 * 7 + i + k as u32) as u8) } else { [0xff; mix::FRAME] };
+            p.push(Ulaw, i as u16, &audio);
+            if let Some(a) = p.pop() {
+                frame.speaks(k as u64, a);
+            }
+        }
+        for k in 0..20 {
+            let codec = if k % 2 == 0 { Ulaw } else { Alaw };
+            sum = fold(sum, &frame.heard_by(k, codec, &mut own)[..8]);
+        }
+    }
+    sum
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let which = args.next().unwrap_or_else(|| "all".into());
     let n = args.next().and_then(|n| n.parse().ok()).unwrap_or(200_000);
-    if which != "sip" {
+    let does = |what| which == "all" || which == what;
+    if does("srtp") {
         println!("srtp {:016x}", srtp_relay(n));
     }
-    if which != "srtp" {
+    if does("sip") {
         println!("sip {:016x}", sip_register(n));
+    }
+    if does("mix") {
+        println!("mix {:016x}", conference(n));
     }
 }

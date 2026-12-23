@@ -26,6 +26,8 @@ pub struct LegMedia {
     pub srtp: Option<SrtpSession>,
     /// Packets heard from this party. Shared with whoever watches for a phone that has gone.
     pub heard: Arc<AtomicU32>,
+    /// The keys they press.
+    pub keys: super::dtmf::Keys,
     /// Encryption scratch space, reused across packets.
     out: Vec<u8>,
     // The stream CommOS itself originates to this party (prompts, music, ringback). One continuous
@@ -49,6 +51,7 @@ impl LegMedia {
             peer: None,
             srtp: None,
             heard: Arc::default(),
+            keys: Default::default(),
             out: Vec::new(),
             ssrc: u32::from_be_bytes([r[0], r[1], r[2], r[3]]),
             seq: u16::from_be_bytes([r[4], r[5]]) & 0x7fff,

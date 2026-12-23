@@ -66,11 +66,14 @@ needs all three, and two of them extend surfaces that already exist.
 ## PHONE_OPERATIONS — desk-phone operations
 
 Supported: transfer (blind and attended, `REFER`), busy lamps and message counts (`SUBSCRIBE`: `dialog`,
-`message-summary`), parking (`*70`, `*701`–`*709`), pickup (`*8`, `**<ext>`), intercom (`*80<ext>`), a
+`message-summary`), parking (`*70`, `*701`–`*709`), pickup (`*8`, `**<ext>`), intercom (`*80<ext>`), announcements to a group (`*81<group>`),
+conference rooms, a
 phonebook served to Yealink and Grandstream phones, forwarding, do-not-disturb and call-back codes.
 
 Not yet:
 - **Shared line appearance (SCA)**.
+- **Turning a two-party call into a conference** from the dashboard: today people dial the room, are
+  transferred to it or are called by it (phones can also mix three-way calls themselves).
 - **Line keys on Grandstream phones** are not provisioned (only Yealink's are): the setting numbers
   differ by model and have not been confirmed. Set a BLF key on the phone, or in the vendor overlay.
 - **Grandstream voicemail key** is provisioned as `P33`, the phonebook as `P330`–`P332`. Not yet

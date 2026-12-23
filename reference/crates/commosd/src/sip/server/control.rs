@@ -97,7 +97,9 @@ impl SipServer {
         let rung = inbox.during(0, self.ring_all(targets, &placing, self.cfg.no_answer)).await;
         let outcome = match rung {
             Ok(Rung::Answered(party)) => {
-                return Call::new(self.clone(), id, *party, inbox, keys, dialled, None).run(dest).await;
+                let mut call = Call::new(self.clone(), id, *party, inbox, keys, dialled, None);
+                call.invited = true;
+                return call.run(dest).await;
             }
             Ok(Rung::Declined(_)) => Outcome::Rejected("CALLER_DECLINED"),
             Ok(Rung::NoAnswer) => Outcome::NoAnswer,

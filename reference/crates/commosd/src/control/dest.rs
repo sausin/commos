@@ -19,6 +19,7 @@ pub enum Dest {
     Flow(Uuid),
     /// Parked, to be picked up from another phone: in a particular place, by whom.
     Park { place: Option<u8>, by: Option<String> },
+    Conference(Uuid),
     /// A feature code, as dialled.
     Code(String),
     /// Leave a message for this extension; `None` for whoever was dialled.
@@ -60,6 +61,7 @@ impl Dest {
             "external" | "tel" if !rest.is_empty() => Some(Dest::External(user(rest).to_string())),
             "echo" => Some(Dest::Echo),
             "hangup" => Some(Dest::Hangup),
+            "conference" => id(Dest::Conference),
             "park" => Some(Dest::Park { place: rest.parse().ok(), by: None }),
             "sip" | "sips" | "ext" => Some(Dest::Extension(user(rest).to_string())),
             _ => None,

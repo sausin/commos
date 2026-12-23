@@ -24,12 +24,14 @@
 //! full mid-dialog correctness and *outbound* TLS on UAC/trunk legs are the remaining media work.
 
 pub mod codec;
+pub mod conference;
 pub mod digest;
 pub mod dtmf;
 pub mod g711;
 pub mod ivr;
 pub mod leg;
 pub mod message;
+pub mod mix;
 pub mod moh;
 pub mod queuewait;
 pub mod reboot;

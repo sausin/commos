@@ -23,6 +23,8 @@ enum Code {
     PickUp,
     Park,
     Intercom,
+    /// Speak through all of a group's phones.
+    Page,
 }
 
 /// The codes, as people know them from other phone systems.
@@ -38,6 +40,7 @@ const CODES: &[(&str, Code)] = &[
     ("*69", Code::CallBack),
     ("*70", Code::Park),
     ("*80", Code::Intercom),
+    ("*81", Code::Page),
     ("*8", Code::PickUpGroup),
     ("**", Code::PickUp),
 ];
@@ -48,7 +51,7 @@ fn read_code(dialled: &str) -> Option<(Code, &str)> {
         let rest = dialled.strip_prefix(c)?;
         let fits = match code {
             Code::Forward(_) => true,
-            Code::PickUp | Code::Intercom => !rest.is_empty(),
+            Code::PickUp | Code::Intercom | Code::Page => !rest.is_empty(),
             Code::Park => parking::place(dialled).is_some(),
             _ => rest.is_empty(),
         };
@@ -93,6 +96,7 @@ impl Call {
             Code::PickUpGroup => return self.pick_up(None).await,
             Code::PickUp => return self.pick_up(Some(rest)).await,
             Code::Intercom => return self.call_intercom(rest).await,
+            Code::Page => return self.page(rest).await,
             Code::Park => return self.unpark(parking::place(&dialled).flatten()).await,
             _ => {}
         }

@@ -2,7 +2,11 @@
 //! real SIP and RTP over UDP.
 
 use super::*;
+use std::sync::atomic::{AtomicU32, Ordering};
 use crate::control::dest::Dest;
+use crate::store::Doc;
+use commos_core::common::EntityBase;
+use commos_core::entities::document::{Conference, ConferenceState};
 use crate::control::policy::PolicyLimits;
 use crate::media::SipMedia;
 use crate::objectstore::LocalObjectStore;
@@ -383,9 +387,11 @@ impl Phone {
     }
 
     async fn press(&self, line: &Line, key: u8) {
+        static PRESSES: AtomicU32 = AtomicU32::new(1);
+        let ts = PRESSES.fetch_add(1, Ordering::Relaxed) * 1000;
         for (seq, end) in [(900u16, 0u8), (901, 0x80), (902, 0x80)] {
             let mut p = Self::rtp_packet(seq, 101, &[key, end | 10, 1, 64]);
-            p[4..8].copy_from_slice(&42u32.to_be_bytes());
+            p[4..8].copy_from_slice(&ts.to_be_bytes());
             self.rtp.send_to(&p, line.audio).await.unwrap();
         }
     }
@@ -1286,6 +1292,119 @@ async fn an_intercom_call_asks_the_phone_to_answer_itself() {
     let c = pbx.phone("202").await;
     let mut lc = c.dial("*80201").await;
     c.refused(&mut lc, 486).await;
+}
+
+// --- conferences ----------------------------------------------------------------------------------
+
+async fn conference(pbx: &Pbx, number: &str, pin: Option<&str>) -> Uuid {
+    let c = Conference {
+        base: EntityBase::new(pbx.tenant),
+        name: None,
+        state: ConferenceState::Active,
+        participants: vec![],
+        pin: pin.map(Into::into),
+    };
+    pbx.commit(Tx { documents: vec![Doc::of(&c).unwrap()], ..Default::default() }).await;
+    pbx.extension(number, &format!("conference:{}", c.base.id)).await;
+    c.base.id
+}
+
+#[tokio::test]
+async fn a_conference_brings_everybody_together() {
+    let pbx = Pbx::new(Options::default()).await;
+    let id = conference(&pbx, "600", None).await;
+    let (a, b, c) = (pbx.phone("200").await, pbx.phone("201").await, pbx.phone("202").await);
+    let mut lines = Vec::new();
+    for p in [&a, &b, &c] {
+        let mut l = p.dial("600").await;
+        p.connected(&mut l).await;
+        lines.push(l);
+    }
+    let rooms = pbx.server.svc.routing.rooms.clone();
+    while rooms.present(id).len() < 3 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Phones are only sent audio once they have sent some.
+    for (p, l) in [&a, &b, &c].into_iter().zip(&lines) {
+        p.say(l, 0xff, 3).await;
+    }
+    tokio::time::sleep(Duration::from_millis(600)).await; // the tones as people came in
+    for p in [&a, &b, &c] {
+        p.drain_audio().await;
+    }
+    a.say(&lines[0], 0x11, 10).await;
+    let heard = |p: &[u8]| p == [0x11; 160];
+    assert!(b.hears(heard).await && c.hears(heard).await);
+    assert!(!a.hears(heard).await, "not themselves");
+
+    // Muted, nobody hears them.
+    let call = rooms.present(id).iter().find(|p| p.guest.number == "200").unwrap().guest.call_id;
+    assert!(rooms.mute(id, call, true));
+    b.drain_audio().await;
+    a.say(&lines[0], 0x12, 10).await;
+    assert!(!b.hears(|p| p == [0x12; 160]).await);
+
+    a.hang_up(&mut lines[0]).await;
+    pbx.server.svc.routing.rooms.close(id);
+    b.is_hung_up_on().await;
+    c.is_hung_up_on().await;
+    while !rooms.present(id).is_empty() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn outsiders_need_the_pin_unless_invited() {
+    let pbx = Pbx::new(Options::default()).await;
+    let id = conference(&pbx, "600", Some("1224")).await;
+    let carrier = Phone::new("+14155550199", pbx.addr).await;
+    pbx.trunk(&carrier, false).await;
+    pbx.did("+14155550100", &format!("conference:{id}")).await;
+    let rooms = pbx.server.svc.routing.rooms.clone();
+    let mut l = carrier.dial("+14155550100").await;
+    carrier.connected(&mut l).await;
+    for k in [1, 2, 2] {
+        carrier.press(&l, k).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(rooms.present(id).is_empty());
+    carrier.press(&l, 4).await;
+    carrier.press(&l, 11).await; // #
+    let arrives = async {
+        while rooms.present(id).is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(6), arrives).await.expect("let in");
+    carrier.hang_up(&mut l).await;
+}
+
+#[tokio::test]
+async fn one_phone_speaks_through_all_of_a_groups() {
+    let pbx = Pbx::new(Options::default()).await;
+    let mut team = RingGroup::create(pbx.tenant, RingStrategy::RingAll);
+    team.members = ["sip:200", "sip:201", "sip:202"].map(String::from).to_vec();
+    let to = format!("ringgroup:{}", team.base.id);
+    pbx.commit(Tx { ring_groups: vec![team], ..Default::default() }).await;
+    pbx.extension("300", &to).await;
+    let (a, b, c) = (pbx.phone("200").await, pbx.phone("201").await, pbx.phone("202").await);
+    let mut la = a.dial("*81300").await;
+    a.connected(&mut la).await;
+    let mut lines = Vec::new();
+    for p in [&b, &c] {
+        let invite = p.rings().await;
+        assert!(invite.header("Call-Info").unwrap().contains("answer-after=0"));
+        let l = p.pick_up(&invite).await;
+        p.say(&l, 0x55, 3).await;
+        lines.push(l);
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    a.say(&la, 0x11, 10).await;
+    assert!(b.hears(|p| p == [0x11; 160]).await && c.hears(|p| p == [0x11; 160]).await);
+    assert!(!a.hears(|p| p == [0x55; 160]).await, "they only listen");
+    a.hang_up(&mut la).await;
+    b.is_hung_up_on().await;
+    c.is_hung_up_on().await;
 }
 
 // --- calls controlled through the API -------------------------------------------------------------

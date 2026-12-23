@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{Duration, Instant};
 
-use super::dtmf::{decode_telephone_event, rtp_payload_type, DtmfCollector};
+use super::dtmf::rtp_payload_type;
 use super::g711::{self, G711};
 use super::leg::{LegMedia, MAX_RTP};
 
@@ -133,7 +133,6 @@ pub async fn play_and_collect(
 ) -> Option<char> {
     let mut frames = prompt.chunks(FRAME_BYTES);
     let mut first = true;
-    let mut collector = DtmfCollector::new();
     let mut buf = [0u8; MAX_RTP];
     let mut ticker = tokio::time::interval(FRAME_INTERVAL);
     // A caller who sends no audio at all is never heard from, so the prompt never starts; bound that
@@ -148,7 +147,7 @@ pub async fn play_and_collect(
             Some(d) = info_rx.recv() => return Some(d),
             r = leg.recv(&mut buf) => {
                 if let Ok(Some(n)) = r {
-                    if let Some(d) = decode_telephone_event(&buf[..n], te_pt).and_then(|ev| collector.push(ev)) {
+                    if let Some(d) = leg.keys.pressed(&buf[..n], te_pt) {
                         return Some(d);
                     }
                 }

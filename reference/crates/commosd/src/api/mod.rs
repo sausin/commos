@@ -15,7 +15,8 @@ pub mod config;
 pub mod ivrs;
 pub mod dashboard;
 pub mod directory;
-pub mod documents;
+pub mod conferences;
+mod documents;
 pub mod health;
 pub mod introspect;
 pub mod messages;
@@ -168,6 +169,7 @@ pub fn router(state: AppState) -> Router {
         )
         // Routing programs — versioned CallFlows (publish/rollback) and IVR menu nodes.
         // `:action` sub-paths (`/publish`, `/rollback`) mirror the frozen `{id}:publish`.
+        .merge(conferences::routes())
         .merge(documents::routes::<commos_core::entities::document::Policy>())
         .route("/call-flows", get(call_flows::list_call_flows).post(call_flows::create_call_flow))
         .route(

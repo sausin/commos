@@ -72,6 +72,17 @@ impl AudioMedia {
         })
     }
 
+    /// Leave only what we can decode ourselves, if there is any of it.
+    pub fn keep_g711(&mut self) {
+        let known = |m: &AudioMedia, pt: u8, te: bool| {
+            m.name_clock(pt).is_some_and(|(n, _)| n == "PCMU" || n == "PCMA" || (te && n == "TELEPHONE-EVENT"))
+        };
+        if self.pts.iter().any(|&pt| known(self, pt, false)) {
+            let keep = self.pts.iter().copied().filter(|&pt| known(self, pt, true)).collect();
+            self.pts = keep;
+        }
+    }
+
     /// The first of these that `other` offers too, and by the same payload type: audio passes
     /// between the two untouched.
     pub fn in_common(&self, other: &AudioMedia) -> Option<Codec> {

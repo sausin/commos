@@ -113,7 +113,7 @@ pub fn linear_to_alaw(sample: i16) -> u8 {
 /// Decode one G.711 **μ-law** byte back to a 16-bit linear PCM sample (ITU-T G.711). The inverse
 /// of [`linear_to_ulaw`]; used to transcode μ-law prompt files (FreePBX `.ulaw`) to A-law when a
 /// call negotiated PCMA.
-pub fn ulaw_to_linear(u: u8) -> i16 {
+pub const fn ulaw_to_linear(u: u8) -> i16 {
     const BIAS: i32 = 0x84;
     let u = !u; // μ-law is stored one's-complemented
     let sign = (u & 0x80) != 0;

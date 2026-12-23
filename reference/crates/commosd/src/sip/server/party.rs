@@ -76,7 +76,10 @@ impl Party {
         };
         let offer = AudioMedia::parse(&body);
         // A delayed offer (no SDP) is answered with an offer of our own.
-        let offer = if offer.pts.is_empty() { common_offer() } else { offer };
+        let mut offer = if offer.pts.is_empty() { common_offer() } else { offer };
+        if server.cfg.record_calls {
+            offer.keep_g711(); // or only one side could be recorded
+        }
         let party = Party {
             server: server.clone(),
             dialog,

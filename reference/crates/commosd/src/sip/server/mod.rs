@@ -44,6 +44,7 @@ use super::{sdes, srtp};
 mod auth; // digest auth: nonce issue/replay-guard + challenge
 mod call; // one call, from first ring to hangup
 mod control; // calls placed and changed through the API
+mod conference; // conference rooms and announcements to a group
 mod dialog; // one party's signalling: identifiers, in-call requests, BYE
 mod dial; // ringing phones and trunks
 mod features; // feature codes, call flows and calling rules

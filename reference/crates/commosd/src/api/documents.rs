@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use commos_core::common::{EntityBase, Uuid};
-use commos_core::entities::document::{Document, Policy};
+use commos_core::entities::document::{Conference, Document, Policy};
 
 use super::admin::AdminContext;
 use super::auth::TenantContext;
@@ -52,7 +52,14 @@ fn build<T: Document>(base: &EntityBase, mut fields: Map<String, Value>) -> Resu
         return Err(Problem::internal("cannot write an entity"));
     };
     fields.extend(own);
-    let fields = Value::Object(fields);
+    let mut fields = Value::Object(fields);
+    if T::TABLE == Conference::TABLE {
+        fields["participants"] = Value::Array(Vec::new()); // who is there is not for anybody to say
+        let pin = fields.get("pin").and_then(Value::as_str);
+        if pin.is_some_and(|p| !(4..=12).contains(&p.len()) || !p.bytes().all(|b| b.is_ascii_digit())) {
+            return Err(Problem::bad_request("pin must be 4 to 12 digits"));
+        }
+    }
     let made: T = serde_json::from_value(fields.clone()).map_err(|e| Problem::bad_request(e.to_string()))?;
     if T::TABLE == Policy::TABLE {
         let policy = serde_json::from_value(fields).map_err(|e| Problem::bad_request(e.to_string()))?;
@@ -79,7 +86,7 @@ async fn list<T: Document>(
     Ok(Json(Listing { items: page.items, next_cursor: page.next_cursor }))
 }
 
-async fn create<T: Document>(
+pub(super) async fn create<T: Document>(
     State(st): State<AppState>,
     admin: AdminContext,
     Json(fields): Json<Map<String, Value>>,
@@ -108,7 +115,7 @@ async fn read<T: Document>(
     Ok(Json(load::<T>(&st, t.tenant_id, &id).await?))
 }
 
-async fn change<T: Document>(
+pub(super) async fn change<T: Document>(
     State(st): State<AppState>,
     admin: AdminContext,
     Path(id): Path<String>,

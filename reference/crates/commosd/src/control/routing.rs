@@ -71,6 +71,8 @@ pub enum Outcome {
 pub struct Routing {
     /// Calls put aside to be picked up elsewhere.
     pub parking: super::parking::Parking,
+    /// Who is in which conference.
+    pub rooms: crate::sip::conference::Rooms,
     store: Arc<dyn Store>,
     media: Arc<dyn MediaPlane>,
     signal: RelaySignal,
@@ -94,6 +96,7 @@ impl Routing {
     ) -> Self {
         Routing {
             parking: Default::default(),
+            rooms: Default::default(),
             store,
             media,
             signal,
@@ -538,6 +541,15 @@ impl Routing {
         let call = self.transferred(tenant, call_id, to_ref.clone(), transfer_type, from_ref).await?;
         self.media.dispatch(MediaCommand::Transfer { call_id: call.base.id, to_ref, by });
         Ok(call)
+    }
+
+    /// Record something that happened which is not a change to a call.
+    pub async fn note<E: EventPayload>(&self, tenant: Uuid, event: E) -> Result<(), StoreError> {
+        let key = format!("{}:{}:{}", event.subject(), E::TYPE, Uuid::now_v7());
+        let event = Envelope::new(event, &Correlation::root(tenant), key).to_json();
+        self.store.commit(Tx { events: vec![event], ..Default::default() }).await?;
+        self.signal.wake();
+        Ok(())
     }
 
     /// Record a transfer that somebody made from their phone.

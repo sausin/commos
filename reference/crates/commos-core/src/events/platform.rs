@@ -38,6 +38,10 @@ events! {
     GatewayOffline from "/gateways" about gateway_id { gateway_id: Uuid }
     /// It answers again.
     GatewayRecovered from "/gateways" about gateway_id { gateway_id: Uuid }
+    /// The first person came into a conference.
+    ConferenceStarted from "/conferences" about conference_id { conference_id: Uuid }
+    /// The last one left.
+    ConferenceEnded from "/conferences" about conference_id { conference_id: Uuid, duration_ms: u64 }
 }
 
 #[cfg(test)]

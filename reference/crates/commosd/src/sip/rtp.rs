@@ -7,6 +7,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::g711::G711;
+use super::mix::Pair;
 use super::leg::{LegMedia, MAX_RTP};
 use crate::recorder::Recorder;
 
@@ -38,19 +40,55 @@ pub struct MohLoop {
     pub payload_type: u8,
 }
 
+/// Records a call: both sides together if we understand the codec, otherwise only side A, as it came.
+pub struct Tape {
+    recorder: Recorder,
+    both: Option<(Pair, u8)>,
+    ready: Vec<u8>,
+}
+
+impl Tape {
+    pub fn new(recorder: Recorder, codec: Option<G711>) -> Self {
+        Tape { recorder, both: codec.map(|g| (Pair::new(g), g.payload_type())), ready: Vec::new() }
+    }
+
+    fn hear(&mut self, from: Leg, packet: &[u8]) {
+        match &mut self.both {
+            Some((pair, pt)) => {
+                if packet.len() > RTP_HEADER_LEN && packet[1] & 0x7f == *pt {
+                    pair.push((from == Leg::B) as usize, &packet[RTP_HEADER_LEN..], &mut self.ready);
+                    self.recorder.write(&self.ready);
+                    self.ready.clear();
+                }
+            }
+            None if from == Leg::A => record_payload(&self.recorder, packet),
+            None => {}
+        }
+    }
+}
+
+impl Drop for Tape {
+    fn drop(&mut self) {
+        if let Some((pair, _)) = &mut self.both {
+            pair.finish(&mut self.ready);
+            self.recorder.write(&self.ready);
+        }
+    }
+}
+
 /// How two parties are connected right now.
 pub struct Relay {
     pub hold: HoldState,
-    pub recorder: Option<Recorder>,
+    tape: Option<Tape>,
     pub moh: Option<MohLoop>,
     /// Where in the hold music we are, so it carries on rather than starting over.
     moh_pos: usize,
 }
 
 impl Relay {
-    pub fn new(recorder: Option<Recorder>, moh: Option<MohLoop>) -> Self {
+    pub fn new(tape: Option<Tape>, moh: Option<MohLoop>) -> Self {
         let moh = moh.filter(|m| !m.audio.is_empty());
-        Relay { hold: HoldState::Active, recorder, moh, moh_pos: 0 }
+        Relay { hold: HoldState::Active, tape, moh, moh_pos: 0 }
     }
 
     /// Pass audio between the two parties. Runs until dropped (or a socket fails), and can be
@@ -64,8 +102,8 @@ impl Relay {
             tokio::select! {
                 r = a.recv(&mut buf_a) => match r {
                     Ok(Some(n)) => {
-                        if let Some(rec) = &self.recorder {
-                            record_payload(rec, &buf_a[..n]);
+                        if let Some(t) = &mut self.tape {
+                            t.hear(Leg::A, &buf_a[..n]);
                         }
                         if hold == HoldState::Active {
                             b.send(&buf_a[..n]).await;
@@ -76,6 +114,9 @@ impl Relay {
                 },
                 r = b.recv(&mut buf_b) => match r {
                     Ok(Some(n)) => {
+                        if let Some(t) = &mut self.tape {
+                            t.hear(Leg::B, &buf_b[..n]);
+                        }
                         if hold == HoldState::Active {
                             a.send(&buf_b[..n]).await;
                         }
@@ -414,5 +455,24 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(70)).await;
             bridge.set_hold(HoldState::Active);
         }
+    }
+
+    #[tokio::test]
+    async fn a_recording_has_both_sides_but_not_keys() {
+        use crate::recorder::{tests::{root, tmp}, RecordingWriter};
+        use commos_core::common::Uuid;
+        let dir = tmp("both");
+        let (tx, mut done) = tokio::sync::mpsc::unbounded_channel();
+        let writer = RecordingWriter::start(vec![root(&dir, false)], "n".into(), tx).unwrap();
+        let mut tape = Tape::new(writer.recorder(Uuid::now_v7(), Uuid::now_v7()), Some(G711::Ulaw));
+        let packet = |pt: u8, audio: &[u8]| [&[0x80, pt, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], audio].concat();
+        tape.hear(Leg::A, &packet(0, &[0xff; 160]));
+        tape.hear(Leg::A, &packet(101, &[1; 4]));
+        tape.hear(Leg::B, &packet(0, &[0x20; 160])); // over the other's silence
+        tape.hear(Leg::B, &packet(0, &[0x30; 160]));
+        drop(tape);
+        let f = done.recv().await.unwrap();
+        assert_eq!(std::fs::read(f.path).unwrap(), [[0x20u8; 160], [0x30; 160]].concat());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

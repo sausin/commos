@@ -50,12 +50,13 @@ const D = {};
 const SOURCES = {
   extensions: "/extensions", routes: "/routes", devices: "/devices", groups: "/ring-groups", queues: "/queues",
   menus: "/ivrs", forwardings: "/forwardings", carriers: "/carriers", gateways: "/gateways", lineStatus: "/gateway-status", trunks: "/trunks",
-  dids: "/dids", registrations: "/registrations", flows: "/call-flows", flowStatus: "/call-flow-status", policies: "/policies", parked: "/parked-calls",
+  dids: "/dids", registrations: "/registrations", flows: "/call-flows", flowStatus: "/call-flow-status", policies: "/policies", parked: "/parked-calls", rooms: "/conferences",
 };
 async function need(...names) {
   await Promise.all(names.map(async (n) => {
     D[n] = SOURCES[n] ? await all(SOURCES[n]) : (await api("GET", { calls: "/calls", voicemails: "/voicemails", recordings: "/recordings" }[n] + "?limit=100&cursor=newest")).items;
     // Setup used to keep a phone's hardware address in place of a name.
+    if (n === "rooms") D[n] = D[n].filter((r) => r.state !== "ENDED");
     if (n === "extensions") D[n].forEach((e) => { if (/^[0-9a-f]{12}$/.test(e.label)) e.label = ""; });
   }));
 }
@@ -138,7 +139,7 @@ const tick = (label, on) => { const i = h("input", { type: "checkbox", checked: 
 
 // ---- where calls go --------------------------------------------------------------------------
 
-const PLACES = ["extensions", "groups", "queues", "menus", "flows"];
+const PLACES = ["extensions", "groups", "queues", "menus", "flows", "rooms"];
 const named = (x, what) => x.label || x.name || what + " " + x.id.slice(-4);
 const extName = (n) => { const e = (D.extensions || []).find((x) => x.number === n); return e && e.label ? e.label + " (" + n + ")" : n; };
 const user = (ref) => String(ref || "").replace(/^[a-z]+:/i, "").replace(/^\+?([^@]*)@.*$/, (m) => m.split("@")[0]);
@@ -153,6 +154,7 @@ function where(ref) {
     case "queue": return find("queues", "Queue");
     case "ivr": return find("menus", "Menu");
     case "callflow": return find("flows", "Opening hours");
+    case "conference": return find("rooms", "Conference");
     case "voicemail": return rest ? "Voicemail of " + extName(user(rest)) : "Voicemail";
     case "external": case "tel": return "Outside number " + rest;
     case "hangup": return "Hang up";
@@ -168,6 +170,7 @@ function destination(value, { none, only } = {}) {
     ["Queues", D.queues.map((q) => ["queue:" + q.id, named(q, "Queue")])],
     ["Menus", D.menus.map((m) => ["ivr:" + m.id, named(m, "Menu")])],
     ["Opening hours", D.flows.map((f) => ["callflow:" + f.id, named(f, "Opening hours")])],
+    ["Conferences", D.rooms.map((r) => ["conference:" + r.id, named(r, "Conference")])],
     ["Voicemail", D.extensions.map((e) => ["voicemail:" + e.number, "Voicemail of " + extName(e.number)])],
   ].filter(([g, o]) => o.length && (!only || only.includes(g)));
   const outside = text("", { type: "tel", placeholder: "+1 415 555 0100", "aria-label": "Outside number" });
@@ -176,7 +179,7 @@ function destination(value, { none, only } = {}) {
     groups.map(([g, o]) => h("optgroup", { label: g }, o.map(([v, t]) => h("option", { value: v }, t)))),
     h("optgroup", { label: "Other" }, h("option", { value: "external:" }, "An outside number…"), !only && h("option", { value: "hangup" }, "Hang up")));
   const v = value || "";
-  const same = groups.flatMap(([, o]) => o).find(([r]) => r === v || (r.startsWith("sip:") && r === "sip:" + user(v) && !/^(external|voicemail|ringgroup|queue|ivr|callflow|tel):/.test(v)));
+  const same = groups.flatMap(([, o]) => o).find(([r]) => r === v || (r.startsWith("sip:") && r === "sip:" + user(v) && !/^(external|voicemail|ringgroup|queue|ivr|callflow|conference|tel):/.test(v)));
   if (/^(external|tel):/.test(v)) { sel.value = "external:"; outside.value = v.replace(/^\w+:/, ""); }
   else if (same) sel.value = same[0];
   else if (v === "hangup") sel.value = v;
@@ -217,7 +220,7 @@ const WHY = {
   NO_TRUNK: "no outside line is set up or working", POLICY: "not allowed by the calling rules", UNALLOCATED_NUMBER: "nobody has that number",
   TRUNK_UNAVAILABLE: "the phone company did not respond", REFUSED_BY_CARRIER: "the phone company refused it", CALLER_OFFLINE: "that phone is not connected",
   CALLER_DECLINED: "declined at the phone", NO_COMMON_CODEC: "the phones have no audio format in common", LOOP: "forwarding goes round in circles", NOBODY_CALLED: "nobody had called that phone", FEATURE_REFUSED: "the phone code could not be carried out", INVALID_NUMBER: "not a valid number",
-  NOTHING_PARKED: "no call was parked there", NOTHING_RINGING: "no call was ringing to pick up", PARKING_FULL: "every parking place was taken",
+  NOTHING_PARKED: "no call was parked there", NOTHING_RINGING: "no call was ringing to pick up", NO_SUCH_CONFERENCE: "that conference no longer exists", WRONG_PIN: "the conference PIN was wrong", NO_SUCH_GROUP: "there is no such group", PARKING_FULL: "every parking place was taken",
 };
 
 function placeCall(from) {
@@ -244,9 +247,32 @@ const park = (c) => api("POST", `/calls/${c.id}/transfer`, { to_ref: "park", fro
 
 const callTitle = (c) => where(c.from_ref) + " → " + where(c.to_ref);
 
+function inviteTo(r) {
+  const who = destination("", { only: ["People"] });
+  form("Add somebody to " + named(r, "Conference"), "Their phone rings, and they join when they answer.", [field("Call", who)], async () => {
+    await api("POST", `/conferences/${r.id}/invite`, { to_ref: chosen(who, "whom to call") });
+    return "Calling them";
+  }, "Call");
+}
+
+function roomNow(r, people) {
+  const name = "“" + named(r, "Conference") + "”";
+  return card("Conference " + name, people.length === 1 ? "1 person" : people.length + " people", [
+    opens("Add somebody", () => inviteTo(r)),
+  ], list(people, (p) => row({
+    title: p.internal === false ? p.number : extName(p.number), sub: "Here " + duration(Date.now() - new Date(p.since)),
+    badges: p.muted ? badge("Muted", "grey") : p.talking && badge("Speaking", "ok"),
+    acts: [
+      button(p.muted ? "Unmute" : "Mute", () => api("POST", `/conferences/${r.id}/mute`, { call_id: p.call_id, muted: !p.muted }).then(() => (p.muted ? "Can be heard again" : "Muted"))),
+      button("Remove", () => api("POST", `/calls/${p.call_id}/hangup`, {}).then(() => "Removed"), "danger"),
+    ],
+  }), ""));
+}
+
 async function nowTab() {
-  await need(...PLACES, "calls", "parked", "registrations", "carriers", "gateways", "lineStatus");
+  await need(...PLACES, "routes", "calls", "parked", "registrations", "carriers", "gateways", "lineStatus");
   const live = D.calls.filter((c) => LIVE[c.state]);
+  const meeting = await Promise.all(D.rooms.filter((r) => r.participants.length).map(async (r) => [r, await all(`/conferences/${r.id}/participants`)]));
   const past = D.calls.filter((c) => DONE[c.state]);
   const online = new Set(D.registrations.map((r) => user(r.aor)));
   const missing = D.extensions.filter((e) => !online.has(e.number) && user(routeOf(e)) === e.number);
@@ -267,6 +293,7 @@ async function nowTab() {
           button("Hang up", () => api("POST", `/calls/${c.id}/hangup`, {}).then(() => "Hung up"), "danger"),
         ],
       }); }, "Nobody is on a call.")),
+    meeting.filter(([, p]) => p.length).map(([r, p]) => roomNow(r, p)),
     h("div", { cls: "two" },
       card("Recent calls", null, null, list(past, (c) => row({
         title: callTitle(c),
@@ -414,7 +441,7 @@ const CODES = [
   ["*90 / *91", "Forward when busy: on / off"], ["*92 / *93", "Forward when not answered: on / off"],
   ["*78 / *79", "Do not disturb: on / off"], ["*43", "Test the sound: hear yourself"],
   ["*8", "Answer a call ringing at a colleague in your group or queue"], ["**201", "Answer the call ringing at 201"],
-  ["*70", "Park a call: transfer it here, and take it from any phone with *701 to *709"], ["*80201", "Intercom: speak through the phone at 201"],
+  ["*70", "Park a call: transfer it here, and take it from any phone with *701 to *709"], ["*80201", "Intercom: speak through the phone at 201"], ["*81300", "Announcement: speak through every phone in group 300"],
 ];
 
 // ---- Answering -------------------------------------------------------------------------------
@@ -595,6 +622,18 @@ function hoursRow(f) {
   });
 }
 
+function editRoom(r) {
+  const label = text(r && r.name, { required: true, placeholder: "Weekly meeting" }), num = numberField(r && "conference:" + r.id);
+  const pin = text(r && r.pin, { inputmode: "numeric", pattern: "[0-9]{4,12}", title: "4 to 12 digits", placeholder: "none" });
+  form(r ? "Edit conference room" : "Add a conference room", "Everybody who calls it can talk to each other.", [
+    field("Name", label), num, field("PIN", pin, "Asked of people calling from outside. To let them call in, send one of your outside numbers here, or a menu choice."),
+  ], async () => {
+    const body = { name: label.value, pin: pin.value || null };
+    const made = r ? await api("PATCH", "/conferences/" + r.id, body) : await api("POST", "/conferences", body);
+    await num.save("conference:" + made.id, label.value);
+  });
+}
+
 async function removeWithNumber(ref, path) {
   await api("DELETE", path);
   const e = D.extensions.find((x) => routeOf(x) === ref);
@@ -617,6 +656,10 @@ async function answeringTab() {
       num: dialled("ivr:" + m.id), title: named(m, "Menu"), sub: Object.entries(m.options || {}).map(([k, v]) => k + ": " + where(v)).join(" · "),
       acts: [opens("Edit", () => editMenu(m)), removes("menu “" + named(m, "Menu") + "”", () => removeWithNumber("ivr:" + m.id, "/ivrs/" + m.id))],
     }), "No menus yet.")),
+    card("Conference rooms", "A number that several people call to talk together.", [opens("Add conference room", () => editRoom(), "primary")], list(D.rooms, (r) => row({
+      num: dialled("conference:" + r.id), title: named(r, "Conference"), sub: [r.pin ? "PIN " + r.pin : "No PIN", r.participants.length && r.participants.length + " there now"].filter(Boolean).join(" · "),
+      acts: [opens("Add somebody", () => inviteTo(r)), opens("Edit", () => editRoom(r)), removes("conference room “" + named(r, "Conference") + "”", () => removeWithNumber("conference:" + r.id, "/conferences/" + r.id))],
+    }), "No conference rooms yet.")),
     card("Opening hours", "Send calls somewhere else at night, at weekends and on holidays.", [opens("Add opening hours", () => editHours(), "primary")], list(D.flows, hoursRow, "None yet: calls are treated the same at any hour.")),
   ];
 }

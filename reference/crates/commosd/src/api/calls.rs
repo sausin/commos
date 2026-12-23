@@ -25,7 +25,7 @@ fn parse_id(id: &str) -> Result<Uuid, Problem> {
 }
 
 /// Map a Routing error to its Problem-details response (Volume 4 §5).
-fn map_routing_err(e: RoutingError) -> Problem {
+pub(super) fn map_routing_err(e: RoutingError) -> Problem {
     match e {
         RoutingError::NotFound => Problem::not_found("no such call"),
         RoutingError::IllegalState(m) => Problem::new(StatusCode::CONFLICT, "illegal_state", m),
