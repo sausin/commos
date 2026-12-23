@@ -97,6 +97,8 @@ pub struct ExtensionPatch {
     pub label: Option<String>,
     pub destination_ref: Option<String>,
     pub do_not_disturb: Option<bool>,
+    pub unlisted: Option<bool>,
+    pub watches: Option<Vec<String>>,
 }
 
 /// The Provisioning service. Stateless between requests — all state lives in the [`Store`]
@@ -488,7 +490,15 @@ impl Provisioning {
             touched = true;
         }
         if let Some(label) = patch.label {
-            ext.label = Some(label);
+            ext.rename(Some(label).filter(|l| !l.trim().is_empty()));
+            touched = true;
+        }
+        if let Some(on) = patch.unlisted {
+            ext.unlisted = on;
+            touched = true;
+        }
+        if let Some(w) = patch.watches {
+            ext.watches = w.into_iter().map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect();
             touched = true;
         }
         if let Some(on) = patch.do_not_disturb {

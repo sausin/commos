@@ -323,7 +323,7 @@ pub async fn import(
     for e in &cfg.extensions {
         if let Some(mut ext) = current_exts.remove(&e.number) {
             // Keep the already-bound route_id; only the authored fields change.
-            ext.label = e.label.clone();
+            ext.rename(e.label.clone());
             ext.base.touch();
             extensions.push(ext);
             summary.extensions_updated += 1;

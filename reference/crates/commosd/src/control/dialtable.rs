@@ -43,6 +43,8 @@ pub struct Table {
     pub ids: HashMap<String, Uuid>,
     /// Extensions not to be disturbed.
     pub quiet: HashSet<String>,
+    /// Who answers together: the members of each ring group and queue.
+    pub teams: Vec<Vec<String>>,
     /// Published call flows.
     pub flows: HashMap<Uuid, Flow>,
     /// Calling rules, in the order to try them.
@@ -154,6 +156,8 @@ impl DialTable {
                 forwardings.entry(f.number.clone()).or_default().push(f);
             }
         }
+        let mut teams: Vec<Vec<String>> = all!(list_ring_groups).into_iter().map(|g| g.members).collect();
+        teams.extend(all!(list_queues).into_iter().map(|q| q.members));
         let mut flows = HashMap::new();
         for cf in all!(list_call_flows) {
             let Some(version) = cf.published_version else { continue };
@@ -177,6 +181,7 @@ impl DialTable {
             quiet: extensions.iter().filter(|e| e.do_not_disturb).map(|e| e.number.clone()).collect(),
             flows,
             policies,
+            teams,
             extensions: extensions
                 .into_iter()
                 .filter_map(|e| Some((e.number, routes.get(&e.route_id)?.clone())))

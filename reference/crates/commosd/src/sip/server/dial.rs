@@ -47,6 +47,8 @@ pub(super) struct Placing {
     pub offer: AudioMedia,
     /// Where audio that a carrier sends before the call is answered goes, frame by frame (G.711 only).
     pub early: Option<mpsc::UnboundedSender<(Codec, Vec<u8>)>>,
+    /// The phone should answer by itself, on its loudspeaker.
+    pub intercom: bool,
 }
 
 impl SipServer {
@@ -145,9 +147,18 @@ impl SipServer {
             caller_from_header(self.cfg.media_ip, Some(&placing.from.number), name.as_deref(), tag)
         };
         let who = Who { number: reg.user().to_string(), name: None, internal: true };
+        let extra = match placing.intercom {
+            // There is no one standard way to ask; these are what phones understand.
+            true => vec![
+                ("Call-Info", format!("<sip:{}>;answer-after=0", self.cfg.media_ip)),
+                ("Alert-Info", format!("<http://{}>;info=alert-autoanswer;delay=0", self.cfg.media_ip)),
+            ],
+            false => vec![],
+        };
+        let _ringing = self.ringing_at(&who.number, placing.call_id);
         // Only over encrypted signalling: the key travels in it.
         let secure = self.cfg.srtp && flow.is_secure();
-        self.place(Leg { flow, uri: reg.contact.clone(), to: format!("<{}>", reg.aor), from: &from, extra: vec![], creds: None, secure, silent: PHONE_SILENT, who }, placing, ring)
+        self.place(Leg { flow, uri: reg.contact.clone(), to: format!("<{}>", reg.aor), from: &from, extra, creds: None, secure, silent: PHONE_SILENT, who }, placing, ring)
             .await
     }
 

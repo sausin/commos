@@ -600,8 +600,8 @@ pub struct MacBinding {
 /// Build the people, extensions, routes, and phones for a confirmed onboarding choice. Each
 /// extension gets a person and a **real Route** (`sip:<number>@<domain>`) that the control
 /// plane resolves on an inbound call; the extension's `route_id` points at it. Discovered
-/// phones (from ARP) are bound to extensions by writing the device MAC into the extension
-/// `label` — exactly what the provisioning endpoint keys on, so a phone that fetches its config
+/// phones (from ARP) are bound to extensions by writing the device MAC into the extension's
+/// `mac` — exactly what the provisioning endpoint keys on, so a phone that fetches its config
 /// gets that account.
 ///
 /// Extensions are created for the union of the sequential series (`start .. start+device_count`)
@@ -703,6 +703,7 @@ pub fn build_entities(
         // A real route: dialing this number reaches the SIP endpoint that registers as it.
         let route = Route::new(tenant, format!("sip:{number}@{domain}"));
         let mut ext = Extension::new(tenant, number.clone(), route.base.id);
+        ext.label = bound_by_number.get(&number).and_then(|(_, name)| name.clone());
 
         // Resolve the MAC to bind to this extension: the operator's explicit choice first,
         // else the discovered phone at this position (only when no explicit bindings exist).
@@ -718,7 +719,7 @@ pub fn build_entities(
             };
 
         if let Some((mac, phone)) = bound {
-            ext.label = Some(mac.clone());
+            ext.mac = Some(mac.clone());
             let vendor = phone
                 .as_ref()
                 .and_then(|p| p.vendor.clone())
@@ -979,13 +980,13 @@ mod tests {
         let built = build_entities(tenant, 5, "100", "commos.local", &bindings);
         // Extension 101 carries the first MAC as its provisioning label.
         let ext101 = built.extensions.iter().find(|e| e.number == "101").unwrap();
-        assert_eq!(ext101.label.as_deref(), Some("001565aabbcc"));
+        assert_eq!(ext101.phone_mac(), Some("001565aabbcc"));
         // Extension 103 carries the second MAC (any separator style is normalised).
         let ext103 = built.extensions.iter().find(|e| e.number == "103").unwrap();
-        assert_eq!(ext103.label.as_deref(), Some("0c383e112233"));
+        assert_eq!(ext103.phone_mac(), Some("0c383e112233"));
         // Two phones were bound to two devices; unbound extensions carry no label.
         assert_eq!(built.devices.len(), 2);
-        assert!(built.extensions.iter().filter(|e| e.label.is_some()).count() == 2);
+        assert!(built.extensions.iter().filter(|e| e.mac.is_some()).count() == 2);
         // The operator's display name becomes the person's name (→ the phone's LCD); an unnamed
         // binding falls back to the default.
         let ext101_dev = built
@@ -1016,7 +1017,7 @@ mod tests {
         // The two sequential extensions plus the one for the out-of-series binding.
         assert_eq!(built.extensions.len(), 3);
         let ext250 = built.extensions.iter().find(|e| e.number == "250").unwrap();
-        assert_eq!(ext250.label.as_deref(), Some("ec74d75a9b3c"));
+        assert_eq!(ext250.phone_mac(), Some("ec74d75a9b3c"));
         // A device is bound so the provisioning endpoint resolves the MAC → this account.
         assert!(built.devices.iter().any(|d| d.mac.as_deref() == Some("ec74d75a9b3c")));
     }

@@ -43,6 +43,7 @@ pub struct VoicemailService {
     store: Arc<dyn Store>,
     signal: RelaySignal,
     mailboxes: Arc<Mutex<HashMap<Uuid, Cached>>>,
+    changes: tokio::sync::broadcast::Sender<String>,
 }
 
 /// An index, and when it was read.
@@ -53,7 +54,8 @@ type MailboxIndex = HashMap<String, Vec<(Uuid, bool)>>;
 
 impl VoicemailService {
     pub fn new(objects: ObjectService, store: Arc<dyn Store>, signal: RelaySignal) -> Self {
-        VoicemailService { objects, store, signal, mailboxes: Arc::default() }
+        let (changes, _) = tokio::sync::broadcast::channel(256);
+        VoicemailService { objects, store, signal, mailboxes: Arc::default(), changes }
     }
 
     /// Store captured audio as a voicemail in `mailbox` (an extension number): write the bytes (μ-law) as an
@@ -88,7 +90,7 @@ impl VoicemailService {
         self.store
             .commit(Tx { voicemails: vec![vm.clone()], events: vec![ev], ..Default::default() })
             .await?;
-        self.changed(tenant);
+        self.changed(tenant, &vm).await;
         Ok(vm)
     }
 
@@ -124,7 +126,7 @@ impl VoicemailService {
             self.store
                 .commit(Tx { voicemails: vec![vm.clone()], ..Default::default() })
                 .await?;
-            self.changed(tenant);
+            self.changed(tenant, &vm).await;
         }
         Ok(vm)
     }
@@ -184,9 +186,17 @@ impl VoicemailService {
     }
 
     /// Forget the index: a message was taken, read or deleted.
-    fn changed(&self, tenant: Uuid) {
+    async fn changed(&self, tenant: Uuid, vm: &Voicemail) {
         self.mailboxes.lock().expect("mailbox index").remove(&tenant);
         self.signal.wake();
+        if let Ok(Some(mailbox)) = self.mailbox_of(tenant, vm).await {
+            let _ = self.changes.send(mailbox);
+        }
+    }
+
+    /// The mailboxes whose messages change, as they do.
+    pub fn watch(&self) -> tokio::sync::broadcast::Receiver<String> {
+        self.changes.subscribe()
     }
 
     /// Permanently delete a voicemail: remove its audio Object bytes and its metadata row. Used
@@ -199,7 +209,7 @@ impl VoicemailService {
         if !self.store.delete_voicemail(tenant, id).await? {
             return Err(VoicemailError::NotFound);
         }
-        self.changed(tenant);
+        self.changed(tenant, &vm).await;
         Ok(())
     }
 

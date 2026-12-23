@@ -20,6 +20,19 @@
     },
     "do_not_disturb": {
       "type": "boolean"
+    },
+    "mac": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{12}$"
+    },
+    "unlisted": {
+      "type": "boolean"
+    },
+    "watches": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
     }
   },
   "required": [

@@ -11,6 +11,7 @@ use crate::media::{MediaCommand, MediaFact};
 impl SipServer {
     /// Carry out the control plane's commands on the actual phones, forever.
     pub async fn control_loop(self: Arc<Self>, mut commands: mpsc::UnboundedReceiver<MediaCommand>) {
+        tokio::spawn(self.clone().follow_mailboxes());
         while let Some(cmd) = commands.recv().await {
             match cmd {
                 MediaCommand::Originate { tenant_id, call_id, from_ref, to_ref } => {
@@ -31,7 +32,7 @@ impl SipServer {
         }
     }
 
-    fn tell(&self, call_id: Uuid, event: Event) {
+    pub(super) fn tell(&self, call_id: Uuid, event: Event) {
         if let Some(tx) = self.calls.lock().expect("calls").get(&call_id) {
             let _ = tx.send(event);
         }
@@ -90,6 +91,7 @@ impl SipServer {
             via_did: None,
             offer: common_offer(),
             early: None,
+            intercom: false,
         };
         // No party of the call can hang up yet: there is only the API to call it off.
         let rung = inbox.during(0, self.ring_all(targets, &placing, self.cfg.no_answer)).await;

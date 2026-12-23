@@ -17,6 +17,8 @@ pub enum Dest {
     Ivr(Uuid),
     /// A call flow: opening hours and the like.
     Flow(Uuid),
+    /// Parked, to be picked up from another phone: in a particular place, by whom.
+    Park { place: Option<u8>, by: Option<String> },
     /// A feature code, as dialled.
     Code(String),
     /// Leave a message for this extension; `None` for whoever was dialled.
@@ -32,6 +34,14 @@ pub enum Dest {
 }
 
 impl Dest {
+    /// Say who sends the call here, if this is a parking place: they are rung if nobody takes it.
+    pub fn put_there_by(self, who: String) -> Dest {
+        match self {
+            Dest::Park { place, by: None } => Dest::Park { place, by: Some(who) },
+            other => other,
+        }
+    }
+
     /// Parse a `destination_ref`. Never fails: anything without a known scheme is taken as a number
     /// to look up, which then fails to resolve in the normal way if it is nonsense.
     pub fn parse(r: &str) -> Dest {
@@ -50,6 +60,7 @@ impl Dest {
             "external" | "tel" if !rest.is_empty() => Some(Dest::External(user(rest).to_string())),
             "echo" => Some(Dest::Echo),
             "hangup" => Some(Dest::Hangup),
+            "park" => Some(Dest::Park { place: rest.parse().ok(), by: None }),
             "sip" | "sips" | "ext" => Some(Dest::Extension(user(rest).to_string())),
             _ => None,
         };

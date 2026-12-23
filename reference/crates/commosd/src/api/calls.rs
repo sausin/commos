@@ -187,6 +187,11 @@ pub struct TransferBody {
     pub from_ref: Option<String>,
 }
 
+/// `GET /v1/parked-calls`: calls waiting to be picked up from any phone.
+pub async fn parked_calls(State(st): State<AppState>, _t: TenantContext) -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "items": st.routing.parking.all(), "next_cursor": null }))
+}
+
 /// `POST /v1/calls/{id}:transfer`
 pub async fn transfer_call(
     State(st): State<AppState>,

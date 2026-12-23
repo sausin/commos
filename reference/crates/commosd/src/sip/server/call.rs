@@ -50,6 +50,8 @@ pub(super) enum Event {
     Refer { by: PartyId, to: Handover },
     /// Another call's party takes the place of `replacing` in this one.
     Join { replacing: PartyId, party: Box<Party> },
+    /// Somebody at another phone takes the call, which is ringing or parked.
+    PickUp(Box<Party>),
 }
 
 /// Who a party hands their call to.
@@ -70,8 +72,10 @@ pub(super) enum Next {
     Refuse(u16, &'static str, Outcome),
     /// Somebody else has taken the caller's place, and wants what they wanted.
     Swap(Box<Party>),
-    /// The caller joins another call, in the place of this party of it, and this one is over.
-    Merge(Arc<Dialog>),
+    /// This call is over, and its caller is handed to another.
+    Leave(Box<dyn FnOnce(Party) + Send>),
+    /// Somebody has picked up the caller's call at another phone.
+    Meet(Box<Party>),
 }
 
 /// More destinations than any sensible configuration passes through; reached only by one that
@@ -107,10 +111,11 @@ impl Inbox {
                     Some(Event::Hangup) => {
                         return Err(Next::Refuse(480, "Temporarily Unavailable", Outcome::Ended("API")));
                     }
-                    Some(Event::Transfer { to, .. }) => return Err(Next::Go(to)),
+                    Some(Event::Transfer { to, by }) => return Err(Next::Go(to.put_there_by(by.unwrap_or_default()))),
                     Some(Event::Join { replacing, party: other }) if replacing == party => {
                         return Err(Next::Swap(other));
                     }
+                    Some(Event::PickUp(other)) => return Err(Next::Meet(other)),
                     Some(_) => {}
                     None => return Err(Next::End(Outcome::Failed("INTERNAL"))),
                 },
@@ -133,6 +138,8 @@ pub(super) struct Call {
     /// transferred it. Empty if none.
     pub payer: String,
     pub via_did: Option<String>,
+    /// Ask phones to answer by themselves.
+    pub intercom: bool,
     recorder: Option<Recorder>,
     connected: bool,
 }
@@ -202,7 +209,7 @@ impl Call {
     ) -> Call {
         caller.dialog.attach(&inbox.tx);
         let payer = if caller.who.internal { caller.who.number.clone() } else { String::new() };
-        Call { payer, server, id, caller, inbox, keys, dialled, via_did, recorder: None, connected: false }
+        Call { payer, server, id, caller, inbox, keys, dialled, via_did, intercom: false, recorder: None, connected: false }
     }
 
     async fn rang(&self) {
@@ -225,7 +232,7 @@ impl Call {
     /// See the call through, starting with `dest`.
     pub async fn run(mut self, mut dest: Dest) {
         let mut hops = 0;
-        let mut joins = None;
+        let mut leave = None;
         let outcome = loop {
             tracing::info!(call_id = %self.id, ?dest, "call goes to");
             hops += 1;
@@ -234,7 +241,15 @@ impl Call {
                 self.caller.refuse(482, "Loop Detected");
                 break Outcome::Failed("LOOP");
             }
-            match self.visit(dest.clone()).await {
+            let mut next = self.visit(dest.clone()).await;
+            while let Next::Meet(party) = next {
+                next = match self.meet(*party).await {
+                    Some(next) => next,
+                    None => Next::Go(dest.clone()),
+                };
+            }
+            match next {
+                Next::Meet(_) => {}
                 Next::Go(next) => dest = next,
                 Next::Swap(party) => {
                     // The one replaced is hung up on as they are dropped.
@@ -242,8 +257,8 @@ impl Call {
                     self.caller.dialog.attach(&self.inbox.tx);
                 }
                 Next::End(outcome) => break outcome,
-                Next::Merge(other) => {
-                    joins = Some(other);
+                Next::Leave(how) => {
+                    leave = Some(how);
                     break Outcome::Ended("TRANSFER");
                 }
                 Next::Refuse(status, reason, outcome) => {
@@ -254,8 +269,8 @@ impl Call {
         };
         let Call { server, id, caller, recorder, .. } = self;
         server.calls.lock().expect("calls").remove(&id);
-        match joins {
-            Some(other) => other.tell(Event::Join { replacing: other.id, party: Box::new(caller) }),
+        match leave {
+            Some(how) => how(caller),
             None => drop(caller), // hangs up on whoever is left
         }
         drop(recorder); // finishes the recording
@@ -274,6 +289,7 @@ impl Call {
             Dest::Ivr(id) => return self.menu(id).await,
             Dest::Flow(id) => return self.flow(id).await,
             Dest::Code(code) => return self.feature(code).await,
+            Dest::Park { place, by } => return self.park(place, by).await,
             Dest::Voicemail(mailbox) => self.take_message(mailbox).await,
             Dest::Mailbox(mailbox) => self.hear_messages(mailbox).await,
             Dest::Declined(n) => return self.declined(n).await,
@@ -441,6 +457,7 @@ impl Call {
             via_did: self.via_did.clone(),
             offer: self.what_caller_hears(),
             early: alone.then_some(early),
+            intercom: self.intercom,
         };
         let me = self.caller.dialog.id;
         let caller = &mut self.caller;
@@ -582,6 +599,8 @@ impl Call {
                         // The usual case: one of ours passing on somebody outside.
                         _ => self.caller.who.internal && !callee.who.internal,
                     };
+                    let gone = if keep_callee { &self.caller.who } else { &callee.who };
+                    let to = to.put_there_by(gone.number.clone());
                     if keep_callee {
                         self.keep_callee(callee);
                     }

@@ -72,6 +72,16 @@ impl AudioMedia {
         })
     }
 
+    /// The first of these that `other` offers too, and by the same payload type: audio passes
+    /// between the two untouched.
+    pub fn in_common(&self, other: &AudioMedia) -> Option<Codec> {
+        self.pts.iter().find_map(|&pt| {
+            let (name, clock) = self.name_clock(pt)?;
+            let same = name != "TELEPHONE-EVENT" && other.pts.contains(&pt);
+            (same && other.name_clock(pt) == Some((name.clone(), clock))).then_some(Codec { pt, name, clock })
+        })
+    }
+
     /// Parse the audio codecs from an SDP body. Tolerant of missing rtpmap lines (falls back to
     /// the static payload-type table) and of CRLF/LF endings.
     pub fn parse(sdp: &str) -> AudioMedia {

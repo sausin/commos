@@ -44,17 +44,11 @@ M ≈ weeks, L ≈ multi-week. **Remaining open:** #3 (conferences),
 ### Parked — hospitality / multi-tenant hardening (added 2026-07, not yet started)
 These graduate to their own specs/branches. Grouped because a hotel/serviced-office deployment
 needs all three, and two of them extend surfaces that already exist.
-- **Checkout privacy purge** (S/M) — On guest checkout, delete the call logs (CDRs) **and**
-  voicemails belonging to an extension/number. Without it, the next guest inherits the previous
-  guest's call history and messages — a real privacy exposure. Natural home: alongside the
-  check-in/checkout path (`POST /v1/onboarding/reboot-extension`, `control/onboarding.rs`). Needs a
-  scoped purge that removes CDRs + `Voicemail` rows + their stored audio objects for a mailbox, with
-  an audit event.
-- **Provisioning directory / phonebook alignment** (S) — Push the platform directory
-  (`api/directory.rs` already knows the users/extensions) to the phones as a **remote phonebook**
-  during provisioning. Today `api/provision.rs` writes SIP/NTP/lockdown config but never a contact
-  list, so handsets come up with empty directories. Yealink (`remote_phonebook`) and Grandstream
-  (XML phonebook download) both take a URL — add a phonebook XML endpoint + per-vendor template.
+- **Guest check-out** — `POST /v1/extensions/{id}/check-out` deletes the room's voicemail (audio too) and
+  clears forwarding and do-not-disturb. Still to do: optionally purging the room's call records, and an
+  audit entry.
+- ~~**Provisioning directory / phonebook alignment**~~ ✅ — `/provision/phonebook.xml` and
+  `/provision/yealink-phonebook.xml`, pointed to by the generated phone configs.
 - ~~**Class-of-service / call gating & whitelisting**~~ ✅ — `Policy` entities (`/v1/policies`,
   `control/rules.rs`) say who may call whom, by extension, prefix, number or class of call; they also
   cover forwards and transfers. Emergency calls are never blocked.
@@ -69,31 +63,18 @@ needs all three, and two of them extend surfaces that already exist.
 - **SRTP for prompt-bearing media** — IVR + voicemail greeting/deposit/retrieval are plaintext G.711
   (introduced in PR #8); bridge/echo/trunk legs already honor SRTP.
 
-## PHONE_OPERATIONS — desk-phone operations not yet supported
+## PHONE_OPERATIONS — desk-phone operations
 
-Audited against a Grandstream GRP260x user guide (2026-07): standard SIP desk-phone operations that
-CommOS does **not** yet support server-side. Phone-local operations already work and are out of
-scope here (contacts / local phonebook, call history, redial, mute, volume, ringtone, headset,
-**call waiting** — CommOS delivers the 2nd INVITE — **3-way conference** via the phone's local
-mixing, speed-dial keys, auto-answer, multicast paging, and **DND**, which returns `486` and now
-flows into `on_decline`). Each gap below names the missing SIP mechanism.
+Supported: transfer (blind and attended, `REFER`), busy lamps and message counts (`SUBSCRIBE`: `dialog`,
+`message-summary`), parking (`*70`, `*701`–`*709`), pickup (`*8`, `**<ext>`), intercom (`*80<ext>`), a
+phonebook served to Yealink and Grandstream phones, forwarding, do-not-disturb and call-back codes.
 
-- **Call transfer (attended + blind)** — the phone sends `REFER`; the B2BUA returns `501`. Highest
-  impact (Transfer is a core button). Overlaps roadmap #4 (B2BUA transfer hardening).
-- **BLF / busy-lamp-field / presence** — no inbound `SUBSCRIBE` + `dialog-info` `NOTIFY`; needed for
-  line keys that show colleagues' call state.
-- **Shared line appearance (SCA)** — same `SUBSCRIBE`/`NOTIFY` dialog machinery as BLF.
-- **Call park / retrieve** — no park-orbit feature code or orbit store.
-- **Call pickup (directed / group, e.g. `*8`)** — no pickup feature code + ringing-dialog awareness.
-- **SIP intercom / auto-answer paging** — CommOS sends no `Call-Info: answer-after=0` / `Alert-Info`
-  auto-answer header, so a phone won't auto-answer an intercom call.
-- **Remote XML phonebook / call history served to phones** — no directory endpoint for handsets.
-  Overlaps the Parked "Provisioning directory / phonebook alignment" item.
-
-> Signalling baseline: the B2BUA answers `REGISTER`, `INVITE` (incl. re-INVITE hold/resume), `ACK`,
-> `BYE`, `CANCEL`, `OPTIONS`, `INFO`; every other method (`REFER`, `SUBSCRIBE`, `UPDATE`, `PRACK`,
-> `MESSAGE`) returns `501 Not Implemented` (`sip/server.rs` method dispatch). Closing the gaps above
-> is mostly a matter of teaching that dispatch new methods + feature codes.
+Not yet:
+- **Shared line appearance (SCA)**.
+- **Line keys on Grandstream phones** are not provisioned (only Yealink's are): the setting numbers
+  differ by model and have not been confirmed. Set a BLF key on the phone, or in the vendor overlay.
+- **Grandstream voicemail key** is provisioned as `P33`, the phonebook as `P330`–`P332`. Not yet
+  confirmed on a real phone.
 
 ## Performance & scale (Raspberry Pi 4 / 4 GB target)
 

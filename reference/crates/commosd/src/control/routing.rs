@@ -69,6 +69,8 @@ pub enum Outcome {
 /// (CMOS-03-ARCH-010), so any node can serve any request.
 #[derive(Clone)]
 pub struct Routing {
+    /// Calls put aside to be picked up elsewhere.
+    pub parking: super::parking::Parking,
     store: Arc<dyn Store>,
     media: Arc<dyn MediaPlane>,
     signal: RelaySignal,
@@ -91,6 +93,7 @@ impl Routing {
         default_cc: impl Into<String>,
     ) -> Self {
         Routing {
+            parking: Default::default(),
             store,
             media,
             signal,

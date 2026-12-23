@@ -68,7 +68,6 @@ impl Call {
         match vm.save(self.server.cfg.tenant, self.id, Some(mailbox.clone()), &audio).await {
             Ok(vm) => {
                 tracing::info!(call_id = %self.id, voicemail_id = %vm.base.id, bytes = audio.len(), %mailbox, "voicemail saved");
-                self.server.show_waiting(&mailbox, false).await;
             }
             Err(e) => tracing::error!(error = %e, call_id = %self.id, %mailbox, "cannot save voicemail"),
         }
@@ -133,7 +132,6 @@ impl Call {
             } else if let Err(e) = vms.mark_read(tenant, vm.base.id).await {
                 tracing::warn!(error = %e, "cannot mark voicemail heard");
             }
-            self.server.show_waiting(&mailbox, false).await;
         }
         if let Some(p) = self.prompt("vm-nomore", g).await {
             self.play(&p).await?;
@@ -185,14 +183,7 @@ impl SipServer {
 
     async fn send_waiting(self: &Arc<Self>, phone: &Registration, new: u32, old: u32) {
         let Some(flow) = self.flow_to_phone(phone).await else { return };
-        let waiting = if new > 0 { "yes" } else { "no" };
-        // RFC 3842 §5: `Voice-Message: <new>/<old> (<new-urgent>/<old-urgent>)`.
-        let body = format!(
-            "Messages-Waiting: {waiting}\r\n\
-             Message-Account: {}\r\n\
-             Voice-Message: {new}/{old} (0/0)\r\n",
-            phone.aor
-        );
+        let body = summary(&phone.aor, (new, old));
         let branch = message::branch();
         let notify = message::request(
             "NOTIFY",
@@ -211,4 +202,10 @@ impl SipServer {
         let answered = self.transact(&flow, &branch, &notify).await;
         tracing::debug!(phone = %phone.aor, new, old, status = ?answered.and_then(|r| r.status()), "message-waiting lamp");
     }
+}
+
+/// The body of a message-waiting notice (RFC 3842 §5).
+pub(super) fn summary(account: &str, (new, old): (u32, u32)) -> String {
+    let waiting = if new > 0 { "yes" } else { "no" };
+    format!("Messages-Waiting: {waiting}\r\nMessage-Account: {account}\r\nVoice-Message: {new}/{old} (0/0)\r\n")
 }

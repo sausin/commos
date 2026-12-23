@@ -183,6 +183,7 @@ pub fn router(state: AppState) -> Router {
         .route("/carriers", get(trunking::list_carriers).post(trunking::create_carrier))
         .route("/carriers/:id", get(trunking::get_carrier).patch(trunking::patch_carrier).delete(trunking::delete_carrier))
         .route("/gateways", get(trunking::list_gateways).post(trunking::create_gateway))
+        .route("/parked-calls", get(calls::parked_calls))
         .route("/call-flow-status", get(call_flows::call_flow_status))
         .route("/gateway-status", get(trunking::gateway_status))
         .route("/gateways/:id", get(trunking::get_gateway).patch(trunking::patch_gateway).delete(trunking::delete_gateway))
@@ -217,6 +218,7 @@ pub fn router(state: AppState) -> Router {
                 .patch(directory::patch_extension)
                 .delete(directory::delete_extension),
         )
+        .route("/extensions/:id/check-out", post(directory::check_out))
         .route("/extensions/:id/sip-credential", get(directory::get_sip_credential))
         .route("/devices", get(directory::list_devices).post(directory::create_device))
         .route(

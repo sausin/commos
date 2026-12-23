@@ -150,7 +150,7 @@ impl SipServer {
         out.push_str(&format!("Call-ID: {}\r\n", d.call_id));
         out.push_str(&format!("CSeq: {}\r\n", msg.header("CSeq").unwrap_or_default()));
         out.push_str(&format!("Contact: {}\r\n", self.contact("commos", resp)));
-        out.push_str("Allow: INVITE, ACK, BYE, CANCEL, OPTIONS, INFO, REFER\r\nSupported: replaces\r\nServer: commosd\r\n");
+        out.push_str("Allow: INVITE, ACK, BYE, CANCEL, OPTIONS, INFO, REFER, SUBSCRIBE, NOTIFY\r\nSupported: replaces\r\nServer: commosd\r\n");
         match sdp {
             Some(sdp) => {
                 out.push_str(&format!("Content-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{sdp}", sdp.len()))

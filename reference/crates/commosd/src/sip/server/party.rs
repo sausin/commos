@@ -137,6 +137,7 @@ impl Party {
         if self.who.internal && self.line.is_none() {
             *self.server.lines.lock().expect("lines").entry(self.who.number.clone()).or_insert(0) += 1;
             self.line = Some(self.who.number.clone());
+            self.server.lamp_changed(&self.who.number);
         }
         let (server, dialog) = (self.server.clone(), Arc::downgrade(&self.dialog));
         let heard = self.media.heard.clone();
@@ -252,6 +253,8 @@ impl Drop for Party {
                     lines.remove(n);
                 }
             }
+            drop(lines);
+            self.server.lamp_changed(n);
         }
         if tokio::runtime::Handle::try_current().is_err() {
             return;

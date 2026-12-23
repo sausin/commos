@@ -9,6 +9,7 @@
 use super::call::{Call, Event, Handover, Next};
 use super::party::Party;
 use super::*;
+use crate::control::dest::Dest;
 use crate::control::routing::Outcome;
 use commos_core::events::call_transferred::TransferType;
 
@@ -63,6 +64,9 @@ impl Call {
             Handover::To(number) => {
                 tracing::info!(call_id = %self.id, %by, to = %number, "transferred");
                 self.note_transfer(number.clone(), TransferType::Blind, &by).await;
+                if let Some(place) = crate::control::parking::place(&number) {
+                    return Next::Go(Dest::Park { place, by: Some(by) });
+                }
                 let dest = self.server.dialled(&number, &by).await;
                 if !self.server.may_dial(&by, &number, &dest).await {
                     return self.unobtainable(403, "Forbidden", Outcome::Rejected("POLICY")).await;
@@ -72,7 +76,9 @@ impl Call {
             Handover::Into(other) => {
                 tracing::info!(call_id = %self.id, %by, "transferred into another call");
                 self.note_transfer(other.peer_number(), TransferType::Attended, &by).await;
-                Next::Merge(other)
+                Next::Leave(Box::new(move |party| {
+                    other.tell(Event::Join { replacing: other.id, party: Box::new(party) });
+                }))
             }
         }
     }
@@ -96,7 +102,7 @@ fn replaces(uri: &str) -> Option<String> {
     value.split(';').next().map(|id| id.trim().to_string())
 }
 
-fn percent_decode(s: &str) -> String {
+pub(super) fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;

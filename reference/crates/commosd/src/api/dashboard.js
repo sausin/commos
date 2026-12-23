@@ -50,11 +50,13 @@ const D = {};
 const SOURCES = {
   extensions: "/extensions", routes: "/routes", devices: "/devices", groups: "/ring-groups", queues: "/queues",
   menus: "/ivrs", forwardings: "/forwardings", carriers: "/carriers", gateways: "/gateways", lineStatus: "/gateway-status", trunks: "/trunks",
-  dids: "/dids", registrations: "/registrations", flows: "/call-flows", flowStatus: "/call-flow-status", policies: "/policies",
+  dids: "/dids", registrations: "/registrations", flows: "/call-flows", flowStatus: "/call-flow-status", policies: "/policies", parked: "/parked-calls",
 };
 async function need(...names) {
   await Promise.all(names.map(async (n) => {
     D[n] = SOURCES[n] ? await all(SOURCES[n]) : (await api("GET", { calls: "/calls", voicemails: "/voicemails", recordings: "/recordings" }[n] + "?limit=100&cursor=newest")).items;
+    // Setup used to keep a phone's hardware address in place of a name.
+    if (n === "extensions") D[n].forEach((e) => { if (/^[0-9a-f]{12}$/.test(e.label)) e.label = ""; });
   }));
 }
 
@@ -215,6 +217,7 @@ const WHY = {
   NO_TRUNK: "no outside line is set up or working", POLICY: "not allowed by the calling rules", UNALLOCATED_NUMBER: "nobody has that number",
   TRUNK_UNAVAILABLE: "the phone company did not respond", REFUSED_BY_CARRIER: "the phone company refused it", CALLER_OFFLINE: "that phone is not connected",
   CALLER_DECLINED: "declined at the phone", NO_COMMON_CODEC: "the phones have no audio format in common", LOOP: "forwarding goes round in circles", NOBODY_CALLED: "nobody had called that phone", FEATURE_REFUSED: "the phone code could not be carried out", INVALID_NUMBER: "not a valid number",
+  NOTHING_PARKED: "no call was parked there", NOTHING_RINGING: "no call was ringing to pick up", PARKING_FULL: "every parking place was taken",
 };
 
 function placeCall(from) {
@@ -236,10 +239,13 @@ function transferCall(c) {
   }, "Transfer");
 }
 
+// Whoever is ours lets go of a call that is parked; if both are, it is the one who was called.
+const park = (c) => api("POST", `/calls/${c.id}/transfer`, { to_ref: "park", from_ref: c.direction === "OUTBOUND" ? c.from_ref : c.to_ref }).then(() => "Parked");
+
 const callTitle = (c) => where(c.from_ref) + " → " + where(c.to_ref);
 
 async function nowTab() {
-  await need(...PLACES, "calls", "registrations", "carriers", "gateways", "lineStatus");
+  await need(...PLACES, "calls", "parked", "registrations", "carriers", "gateways", "lineStatus");
   const live = D.calls.filter((c) => LIVE[c.state]);
   const past = D.calls.filter((c) => DONE[c.state]);
   const online = new Set(D.registrations.map((r) => user(r.aor)));
@@ -249,16 +255,18 @@ async function nowTab() {
     D.carriers.map((c) => [c, lineState(c)]).filter(([, st]) => st[2]).map(([c, st]) =>
       h("div", { cls: "notice" }, "The outside line “" + c.name + "” is not working: " + st[2] + ". ", h("a", { href: "#lines" }, "See outside lines"))),
     card("Calls now", null, [D.extensions.length > 0 && opens("Place a call", () => placeCall(), "primary")],
-      list(live, (c) => row({
-        title: callTitle(c), sub: c.answered_at ? duration(Date.now() - new Date(c.answered_at)) : "since " + time(c.created_at),
-        badges: badge(...LIVE[c.state]),
+      list(live, (c) => { const parked = D.parked.find((p) => p.call_id === c.id); return row({
+        title: parked ? where("sip:" + parked.caller) : callTitle(c),
+        sub: parked ? "Waiting " + duration(Date.now() - new Date(parked.since)) + " · dial " + parked.code + " on any phone to take the call" : c.answered_at ? duration(Date.now() - new Date(c.answered_at)) : "since " + time(c.created_at),
+        badges: parked ? badge("Parked", "purple") : badge(...LIVE[c.state]),
         acts: [
-          c.state === "ANSWERED" && button("Hold", () => api("POST", `/calls/${c.id}/hold`, {}).then(() => "On hold")),
+          !parked && c.state === "ANSWERED" && button("Hold", () => api("POST", `/calls/${c.id}/hold`, {}).then(() => "On hold")),
           c.state === "HELD" && button("Resume", () => api("POST", `/calls/${c.id}/resume`, {}).then(() => "Resumed")),
+          !parked && ["ANSWERED", "HELD"].includes(c.state) && button("Park", () => park(c)),
           c.state !== "INITIATED" && opens("Transfer", () => transferCall(c)),
           button("Hang up", () => api("POST", `/calls/${c.id}/hangup`, {}).then(() => "Hung up"), "danger"),
         ],
-      }), "Nobody is on a call.")),
+      }); }, "Nobody is on a call.")),
     h("div", { cls: "two" },
       card("Recent calls", null, null, list(past, (c) => row({
         title: callTitle(c),
@@ -277,19 +285,51 @@ async function nowTab() {
 const routeOf = (e) => ((D.routes || []).find((r) => r.id === e.route_id) || {}).destination_ref || "sip:" + e.number;
 const FORWARD = [["OFF", "Off"], ["ALWAYS", "Always"], ["BUSY", "When busy"], ["NO_ANSWER", "When not answered"], ["UNAVAILABLE", "When the phone is off"]];
 
+/** The numbers a phone's keys watch. */
+function watchList(e) {
+  const own = D.extensions.filter((x) => !e || x.number !== e.number).map((x) => [x.number, extName(x.number)]);
+  const places = [1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => ["*70" + n, "Parking place " + n]);
+  const box = h("div");
+  const add = (v) => {
+    const known = [...own, ...places], sel = choice(v, [["", "Choose…"], ...known, ...(v && !known.some(([n]) => n === v) ? [[v, v]] : [])]);
+    sel.style.flex = "1";
+    const line = h("div", { cls: "line" }, sel, h("button", { type: "button", "aria-label": "Remove", onclick: () => line.remove() }, "✕"));
+    box.insertBefore(line, more);
+  };
+  const more = h("button", { type: "button", onclick: () => add("") }, "+ Add a key");
+  box.append(more);
+  ((e && e.watches) || []).forEach(add);
+  box.numbers = () => [...box.querySelectorAll("select")].map((s) => s.value).filter(Boolean);
+  return box;
+}
+
+function checkOut() {
+  const room = choice("", [["", "Choose…"], ...D.extensions.map((e) => [e.number, extName(e.number)])]), restart = tick("Restart the phone, to undo changes made on it", true);
+  form("Check out a room", "Deletes the room's voicemail for good and turns off forwarding and do not disturb, ready for the next guest. The list of calls is kept.", [field("Room", room), restart], async () => {
+    const e = D.extensions.find((x) => x.number === room.value);
+    if (!e) throw new Error("Choose a room.");
+    const done = await api("POST", `/extensions/${e.id}/check-out`, {});
+    const said = "Checked out" + (done.voicemails ? "; voicemail messages deleted: " + done.voicemails : "");
+    if (!restart.box.checked) return said;
+    return api("POST", "/onboarding/reboot-extension", { number: e.number }).then(() => said, () => said + ". The phone could not be restarted: check that it is connected.");
+  }, "Check out");
+}
+
 function editExtension(e) {
   const number = text(e && e.number, { required: true, inputmode: "numeric", pattern: "[0-9]{1,12}", title: "digits only" });
   const label = text(e && e.label, { placeholder: "Front desk" });
   const own = !e || user(routeOf(e)) === e.number;
   const dest = destination(own ? "" : routeOf(e), { none: "Its own phone" });
   const limit = e && limitOf(e.number), may = choice(limit ? limitName(limit) : "", MAY_CALL), quiet = tick("Do not disturb: do not ring, act as if nobody answered", e && e.do_not_disturb);
+  const hidden = tick("Leave out of the phonebook on the phones", e && e.unlisted), keys = watchList(e);
   form(e ? "Extension " + e.number : "Add an extension", null, [
     field("Number", number), field("Name", label, "Shown on other phones when it calls."),
     field("Calls to this number ring", dest, "Usually its own phone. A number can also stand for a group, queue or menu."),
-    field("May call", may, "Emergency numbers always work."), e && quiet,
+    field("May call", may, "Emergency numbers always work."), e && quiet, e && hidden,
+    e && field("Keys that show who is busy", keys, "They light up while that extension is on a call, and call it when pressed. Yealink phones set them up when they restart; on others, add a “BLF” key for the number on the phone."),
   ], async () => {
     const body = { number: number.value, label: label.value, destination_ref: dest.ref() || "sip:" + number.value };
-    if (e) body.do_not_disturb = quiet.box.checked;
+    if (e) Object.assign(body, { do_not_disturb: quiet.box.checked, unlisted: hidden.box.checked, watches: keys.numbers() });
     e ? await api("PATCH", "/extensions/" + e.id, body) : await api("POST", "/extensions", body);
     await saveLimit(limit, number.value, may.value);
   });
@@ -364,7 +404,7 @@ async function peopleTab() {
   draw();
   return [card("People & phones", "Everybody who can be called, and the phones they use.", [
     h("input", { cls: "search", type: "search", placeholder: "Find…", "aria-label": "Find an extension", value: filter, oninput: (ev) => { filter = ev.target.value.toLowerCase(); draw(); } }),
-    h("a", { cls: "button", href: "/onboarding" }, "Find phones"), opens("Add extension", () => editExtension(), "primary"),
+    D.extensions.length > 0 && opens("Check out a room", checkOut), h("a", { cls: "button", href: "/onboarding" }, "Find phones"), opens("Add extension", () => editExtension(), "primary"),
   ], rows),
   card("Phone codes", "What people can dial on their own phone.", null, h("div", { cls: "kv" }, CODES.flatMap(([c, t]) => [h("code", null, c), h("span", null, t)])))];
 }
@@ -373,6 +413,8 @@ const CODES = [
   ["*72", "Forward all calls: dial it, then the number"], ["*73", "Stop forwarding"],
   ["*90 / *91", "Forward when busy: on / off"], ["*92 / *93", "Forward when not answered: on / off"],
   ["*78 / *79", "Do not disturb: on / off"], ["*43", "Test the sound: hear yourself"],
+  ["*8", "Answer a call ringing at a colleague in your group or queue"], ["**201", "Answer the call ringing at 201"],
+  ["*70", "Park a call: transfer it here, and take it from any phone with *701 to *709"], ["*80201", "Intercom: speak through the phone at 201"],
 ];
 
 // ---- Answering -------------------------------------------------------------------------------

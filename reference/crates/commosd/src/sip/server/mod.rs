@@ -49,7 +49,9 @@ mod dial; // ringing phones and trunks
 mod features; // feature codes, call flows and calling rules
 mod handlers; // REGISTER, and requests within a call
 mod invite; // a new call arriving
+mod lamps; // busy lamps and message counts, for phones that subscribe
 mod menu; // IVR menus
+mod parking; // parking calls, taking over ones that ring or are parked, intercom
 mod party; // one party: signalling + audio + codec
 mod queue; // waiting in a queue
 mod routing; // what a dialled number means; which trunk to use
@@ -163,6 +165,7 @@ pub struct SipServer {
     /// Per-call counter that spreads calls over a hunt group's members.
     rotation: std::sync::atomic::AtomicUsize,
     zone: jiff::tz::TimeZone,
+    lamps: lamps::Lamps,
 }
 
 impl SipServer {
@@ -179,6 +182,7 @@ impl SipServer {
             trunks: Mutex::default(),
             nonces: Mutex::default(),
             rotation: Default::default(),
+            lamps: Default::default(),
         }
     }
 
@@ -246,6 +250,7 @@ impl SipServer {
             "BYE" => self.on_bye(resp, &msg).await,
             "CANCEL" => self.on_cancel(resp, &msg).await,
             "INFO" => self.on_info(resp, &msg).await,
+            "SUBSCRIBE" => self.on_subscribe(resp, &msg).await,
             "REFER" => self.on_refer(resp, &msg).await,
             other => {
                 tracing::info!(method = %other, %src, "SIP method not implemented");

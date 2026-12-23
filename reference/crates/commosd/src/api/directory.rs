@@ -392,6 +392,8 @@ pub struct PatchExtensionBody {
     pub label: Option<String>,
     pub destination_ref: Option<String>,
     pub do_not_disturb: Option<bool>,
+    pub unlisted: Option<bool>,
+    pub watches: Option<Vec<String>>,
 }
 /// `PATCH /v1/extensions/{id}`
 pub async fn patch_extension(
@@ -410,6 +412,8 @@ pub async fn patch_extension(
                 label: b.label,
                 destination_ref: b.destination_ref,
                 do_not_disturb: b.do_not_disturb,
+                unlisted: b.unlisted,
+                watches: b.watches,
             },
         )
         .await
@@ -484,6 +488,50 @@ pub struct SipLogin {
     pub server: String,
     pub username: String,
     pub password: String,
+}
+
+/// What a check-out cleared.
+#[derive(Serialize)]
+pub struct CheckedOut {
+    pub voicemails: usize,
+    pub forwardings: usize,
+}
+
+/// `POST /v1/extensions/{id}/check-out` (admin): the guest has left. Their messages are deleted for
+/// good, and forwarding and do-not-disturb are turned off, so none of it is there for the next one.
+/// Call records are kept: they are what the bill was made from.
+pub async fn check_out(
+    State(st): State<AppState>,
+    admin: AdminContext,
+    Path(i): Path<String>,
+) -> Result<Json<CheckedOut>, Problem> {
+    let tenant = admin.tenant_id;
+    let ext = st.store.get_extension(tenant, id(&i)?).await.map_err(|e| Problem::internal(e.to_string()))?;
+    let ext = ext.ok_or_else(|| Problem::not_found("no such extension"))?;
+    let failed = |e: String| Problem::internal(format!("not everything was cleared; try again: {e}"));
+    let messages = st.voicemails.list_for_mailbox(tenant, &ext.number).await.map_err(|e| failed(e.to_string()))?;
+    for vm in &messages {
+        st.voicemails.delete(tenant, vm.base.id).await.map_err(|e| failed(e.to_string()))?;
+    }
+    let mut rules = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = st.store.list_forwardings(tenant, 200, cursor).await.map_err(|e| failed(e.to_string()))?;
+        rules.extend(page.items.into_iter().filter(|f| f.number == ext.number));
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    for f in &rules {
+        st.store.delete_forwarding(tenant, f.base.id).await.map_err(|e| failed(e.to_string()))?;
+    }
+    if ext.do_not_disturb {
+        let patch = ExtensionPatch { do_not_disturb: Some(false), ..Default::default() };
+        st.provisioning.update_extension(tenant, ext.base.id, patch).await.map_err(prob)?;
+    }
+    tracing::info!(extension = %ext.number, voicemails = messages.len(), forwardings = rules.len(), "checked out");
+    Ok(Json(CheckedOut { voicemails: messages.len(), forwardings: rules.len() }))
 }
 
 /// `GET /v1/extensions/{id}/sip-credential`

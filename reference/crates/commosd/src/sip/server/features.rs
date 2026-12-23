@@ -4,6 +4,7 @@ use super::*;
 use super::call::{Call, Next};
 use crate::control::dest::Dest;
 use crate::control::flow::Node;
+use crate::control::parking;
 use crate::control::provisioning::ExtensionPatch;
 use crate::control::routing::Outcome;
 use crate::control::rules::{self, Subject};
@@ -17,6 +18,11 @@ enum Code {
     StopForwarding(ForwardMode),
     DoNotDisturb(bool),
     CallBack,
+    /// Answer a call ringing at another phone: one of a group's, or a particular one's.
+    PickUpGroup,
+    PickUp,
+    Park,
+    Intercom,
 }
 
 /// The codes, as people know them from other phone systems.
@@ -30,13 +36,23 @@ const CODES: &[(&str, Code)] = &[
     ("*78", Code::DoNotDisturb(true)),
     ("*79", Code::DoNotDisturb(false)),
     ("*69", Code::CallBack),
+    ("*70", Code::Park),
+    ("*80", Code::Intercom),
+    ("*8", Code::PickUpGroup),
+    ("**", Code::PickUp),
 ];
 
 /// The code in what was dialled, and what follows it.
 fn read_code(dialled: &str) -> Option<(Code, &str)> {
     CODES.iter().find_map(|(c, code)| {
         let rest = dialled.strip_prefix(c)?;
-        (rest.is_empty() || matches!(code, Code::Forward(_))).then_some((*code, rest))
+        let fits = match code {
+            Code::Forward(_) => true,
+            Code::PickUp | Code::Intercom => !rest.is_empty(),
+            Code::Park => parking::place(dialled).is_some(),
+            _ => rest.is_empty(),
+        };
+        fits.then_some((*code, rest))
     })
 }
 
@@ -73,6 +89,13 @@ impl Call {
         let Some((code, rest)) = read_code(&dialled).filter(|_| self.caller.who.internal) else {
             return self.unobtainable(404, "Not Found", Outcome::Failed("UNALLOCATED_NUMBER")).await;
         };
+        match code {
+            Code::PickUpGroup => return self.pick_up(None).await,
+            Code::PickUp => return self.pick_up(Some(rest)).await,
+            Code::Intercom => return self.call_intercom(rest).await,
+            Code::Park => return self.unpark(parking::place(&dialled).flatten()).await,
+            _ => {}
+        }
         if code == Code::CallBack {
             return match self.last_caller(&me).await {
                 Some(n) => Next::Go(self.server.dialled(&n, &me).await),
@@ -102,7 +125,7 @@ impl Call {
                     let said = if on { &["do-not-disturb", "activated"] } else { &["do-not-disturb", "de-activated"] };
                     self.set_do_not_disturb(&me, on).await.then_some(said)
                 }
-                Code::CallBack => None,
+                _ => None,
             };
             match said {
                 Some(words) => {
@@ -244,6 +267,10 @@ mod tests {
         assert_eq!(read_code("*72201"), Some((Code::Forward(ForwardMode::Always), "201")));
         assert_eq!(read_code("*78"), Some((Code::DoNotDisturb(true), "")));
         assert_eq!(read_code("*7812"), None);
+        assert_eq!(read_code("*703"), Some((Code::Park, "3")));
+        assert_eq!(read_code("*80201"), Some((Code::Intercom, "201")));
+        assert_eq!((read_code("*8"), read_code("*81"), read_code("*80")), (Some((Code::PickUpGroup, "")), None, None));
+        assert_eq!(read_code("**201"), Some((Code::PickUp, "201")));
         assert!(!is_code("*97") && !is_code("200"));
     }
 }
