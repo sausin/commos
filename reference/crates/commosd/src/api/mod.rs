@@ -240,6 +240,8 @@ pub fn router(state: AppState) -> Router {
                 .patch(directory::patch_extension)
                 .delete(directory::delete_extension),
         )
+        .route("/extensions/:id/phone", get(directory::get_phone))
+        .route("/extensions/:id/check-in", post(directory::check_in))
         .route("/extensions/:id/check-out", post(directory::check_out))
         .route("/extensions/:id/sip-credential", get(directory::get_sip_credential))
         .route("/devices", get(directory::list_devices).post(directory::create_device))

@@ -47,6 +47,7 @@ here" marks keys this volume adds beyond those already declared in Volume 4.
 | Key | Description | API area |
 |-----|-------------|----------|
 | `numbering.manage` | Manage Extensions and DIDs. | `/extensions`, `/dids` |
+| `desks.manage` | Check people in and out of rooms and shared desks. Implied by `numbering.manage`. | `/extensions/{id}:check-in` `:check-out` |
 | `carriers.manage` | Manage Carriers, Gateways, and Trunks. | `/carriers`, `/gateways`, `/trunks` |
 
 ## Routing & call control

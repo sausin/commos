@@ -68,8 +68,9 @@ pub(super) fn render(p: &Phone) -> String {
         c.set("Account2 Level", "5");
     }
 
+    c.module("PHONE");
+    c.set("LCD Title", p.shown);
     if let Some(base) = p.base {
-        c.module("PHONE");
         c.set("XML-PBook1 Name", "Directory");
         c.set("XML-PBook1 Addr", &format!("http://{base}/yealink-phonebook.xml"));
     }

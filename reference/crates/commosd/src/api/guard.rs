@@ -33,6 +33,7 @@ fn capability(method: &Method, path: &[&str]) -> Option<&'static str> {
         ("users", _) if changes => "users.manage",
         ("policies", _) if changes => "policy.manage",
         ("devices" | "registrations", _) if changes => "provision.devices",
+        ("extensions", "check-in" | "check-out") => "desks.manage",
         ("extensions" | "dids", _) if changes => "numbering.manage",
         ("extensions", "sip-credential") => "numbering.manage",
         ("carriers" | "gateways" | "trunks", _) if changes => "carriers.manage",
@@ -59,6 +60,12 @@ fn capability(method: &Method, path: &[&str]) -> Option<&'static str> {
         ("backups" | "blocked-addresses" | "settings" | "system", _) => "system.manage",
         _ => return None,
     })
+}
+
+/// Whether somebody with these capabilities may do what takes `needs`.
+pub(super) fn allows(has: &[String], needs: &str) -> bool {
+    // Who may change extensions may check people in and out of them.
+    has.iter().any(|c| c == needs || (needs == "desks.manage" && c == "numbering.manage"))
 }
 
 /// Things that happen all the time, or have a record of their own.
@@ -116,7 +123,7 @@ pub async fn guard(State(st): State<AppState>, req: Request, next: Next) -> Resp
         if let Some(user) = t.subject {
             let user = st.store.get_user(t.tenant_id, user).await.ok().flatten();
             let user = user.filter(|u| u.state == UserState::Active);
-            if !user.is_some_and(|u| u.capabilities.iter().any(|c| c == needs)) {
+            if !user.is_some_and(|u| allows(&u.capabilities, needs)) {
                 let why = format!("this needs the capability {needs}");
                 return Problem::new(StatusCode::FORBIDDEN, "forbidden", why).into_response();
             }

@@ -82,6 +82,8 @@ struct Phone<'a> {
     user_agent: Option<&'a str>,
     number: &'a str,
     name: &'a str,
+    /// What the phone itself shows.
+    shown: &'a str,
     secret: &'a str,
     connect: &'a Connect,
     ntp: &'a str,
@@ -223,10 +225,14 @@ pub async fn provision(
 
     // The display name shown on the phone's LCD: the assigned person's name (set from the
     // operator's onboarding choice), falling back to `Ext <number>` when there is none.
-    let display_name = match account.name() {
+    let own_name = match account.name() {
         Some(n) => n.to_string(),
         None => resolve_display_name(&st, tenant, device.as_ref(), &account.number).await,
     };
+    // Whoever is checked in comes before it. What the phone shows can be another thing than who calls.
+    let display_name = account.occupant.as_ref().map_or(own_name, |o| o.name.clone());
+    let shown = account.occupant.as_ref().and_then(|o| o.display.clone()).unwrap_or_else(|| display_name.clone());
+    st.refresher.fetched(tenant, &account.number);
 
     // 4. Registrar the phone should REGISTER against. Read optimistically from AppState;
     //    a real deployment may instead derive these from the request Host header.
@@ -301,6 +307,7 @@ pub async fn provision(
             user_agent: user_agent.as_deref(),
             number: &account.number,
             name: &display_name,
+            shown: &shown,
             secret: &secret,
             connect: &connect,
             ntp: &ntp_server,
@@ -329,8 +336,9 @@ pub async fn provision(
         }
     }
     settings.extend(connect.settings(&vendor, host));
+    settings.extend(on_screen(&vendor, &display_name, &shown));
     settings.extend(overlay);
-    let overlay = settings;
+    let overlay = last_of_each(settings);
 
     // 6. Render the vendor-specific config. Format, body, and Content-Type depend on the vendor
     //    and on the filename the phone asked for (Grandstream's `cfg<mac>.xml` wants XML).
@@ -382,7 +390,7 @@ async fn names(st: &AppState, tenant: Uuid) -> Result<Vec<(String, String)>, cra
     loop {
         let page = st.store.list_extensions(tenant, PAGE_SIZE, cursor).await?;
         for e in page.items.into_iter().filter(|e| !e.unlisted) {
-            let name = match (e.name(), e.phone_mac().and_then(|m| people.get(m))) {
+            let name = match (e.listed_name(), e.phone_mac().and_then(|m| people.get(m))) {
                 (Some(n), _) => n.to_string(),
                 (None, Some(u)) => st.store.get_user(tenant, *u).await?.map(|u| u.display_name).unwrap_or_default(),
                 _ => String::new(),
@@ -489,6 +497,26 @@ impl Connect {
         }
         out.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
     }
+}
+
+/// Each setting once: the last that was said of it.
+fn last_of_each(settings: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<_> = settings.into_iter().rev().filter(|(k, _)| seen.insert(k.clone())).collect();
+    out.reverse();
+    out
+}
+
+/// The setting for what the phone itself shows, where that is not the name it calls under.
+fn on_screen(vendor: &str, name: &str, shown: &str) -> Option<(String, String)> {
+    let key = match vendor {
+        "yealink" => "account.1.label",
+        "grandstream" => "P270",
+        _ => return None,
+    };
+    // One line each.
+    let shown: String = shown.chars().filter(|c| !c.is_control()).collect();
+    (shown != name).then(|| (key.to_string(), shown))
 }
 
 async fn phonebook(st: &AppState, tenant: Uuid, yealink: bool) -> Response {
@@ -860,6 +888,8 @@ fn render_yealink(ext_number: &str, display_name: &str, secret: &str, registrar:
         out.push_str(&format!("# Lock the phone's web UI so guests cannot change its settings.\nstatic.security.user_password = admin:{pw}\n"));
     }
     if !overlay.is_empty() {
+        let said_again = |line: &str| line.split_once(" = ").is_some_and(|(k, _)| overlay.iter().any(|(o, _)| o == k));
+        out = out.lines().filter(|l| !said_again(l)).map(|l| format!("{l}\n")).collect();
         out.push_str("# Operator-supplied hardware settings (provision/yealink.cfg).\n");
         for (key, value) in overlay {
             out.push_str(&format!("{key} = {value}\n"));
@@ -926,7 +956,7 @@ fn grandstream_pvalues(
 #[allow(clippy::too_many_arguments)]
 fn render_grandstream(ext_number: &str, display_name: &str, secret: &str, registrar: &str, port: u16, ntp_server: &str, timezone: Option<&str>, admin_password: Option<&str>, overlay: &[(String, String)]) -> String {
     let mut out = String::from("# CommOS auto-provisioning config (Grandstream, plain-text P-values)\n");
-    for (code, value) in grandstream_pvalues(ext_number, display_name, secret, registrar, port, ntp_server, timezone, admin_password) {
+    for (code, value) in grandstream_pvalues(ext_number, display_name, secret, registrar, port, ntp_server, timezone, admin_password).into_iter().filter(|(c, _)| *c != "P270" || !overlay.iter().any(|(o, _)| o == c)) {
         out.push_str(&format!("{code} = {value}\n"));
     }
     if !overlay.is_empty() {
@@ -949,7 +979,7 @@ fn render_grandstream_xml(mac: &str, ext_number: &str, display_name: &str, secre
     out.push_str("<gs_provision version=\"1\">\n");
     out.push_str(&format!("  <mac>{}</mac>\n", xml_escape(mac)));
     out.push_str("  <config version=\"1\">\n");
-    for (code, value) in grandstream_pvalues(ext_number, display_name, secret, registrar, port, ntp_server, timezone, admin_password) {
+    for (code, value) in grandstream_pvalues(ext_number, display_name, secret, registrar, port, ntp_server, timezone, admin_password).into_iter().filter(|(c, _)| *c != "P270" || !overlay.iter().any(|(o, _)| o == c)) {
         out.push_str(&format!("    <{code}>{}</{code}>\n", xml_escape(&value)));
     }
     // Operator overlay (provision/grandstream.cfg): the same `Pxxx = value` pairs, wrapped as XML
@@ -1191,6 +1221,7 @@ mod tests {
             user_agent: None,
             number: "202",
             name: "Ann",
+            shown: "Welcome, Ann",
             secret: "s3<cr3t",
             connect: &connect,
             ntp: "10.0.0.9",
@@ -1214,6 +1245,7 @@ mod tests {
             "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<settings>\n<phone-settings>\n\
              <user_active idx=\"1\" perm=\"\">on</user_active>\n\
              <user_realname idx=\"1\" perm=\"\">Ann</user_realname>\n\
+             <user_idle_text idx=\"1\" perm=\"\">Welcome, Ann</user_idle_text>\n\
              <user_name idx=\"1\" perm=\"\">202</user_name>\n\
              <user_pname idx=\"1\" perm=\"\">202</user_pname>\n\
              <user_pass idx=\"1\" perm=\"\">s3&lt;cr3t</user_pass>\n\
@@ -1285,6 +1317,7 @@ mod tests {
                SIP1 Transport     :0\r\n\
                SIP1 MWI Num       :*97\r\n\
                <PHONE CONFIG MODULE>\r\n\
+               LCD Title          :Welcome, Ann\r\n\
                XML-PBook1 Name    :Directory\r\n\
                XML-PBook1 Addr    :http://10.0.0.6:8080/provision/yealink-phonebook.xml\r\n\
                <<END OF FILE>>\r\n";
@@ -1296,6 +1329,21 @@ mod tests {
         assert!(more.contains("Account1 Password  :pw\r\n") && more.contains("Account2 Password  :pw\r\n"));
         assert!(more.contains("SIP1 Display Name  :ASIP1 Enable Reg:0\r\n"));
         assert!(more.ends_with("<PHONE CONFIG MODULE>\r\nLCD Title          :Us\r\n<<END OF FILE>>\r\n"));
+    }
+
+    #[test]
+    fn a_phone_shows_what_it_is_told_and_calls_under_the_name() {
+        let on = |vendor, xml| {
+            let overlay: Vec<_> = on_screen(vendor, "Ann", "Welcome,\nAnn").into_iter().collect();
+            render(vendor, xml, "000b82a1b2c3", "202", "Ann", "s", "10.0.0.6", 5060, "10.0.0.6", None, None, &overlay).1
+        };
+        let g = on("grandstream", false);
+        assert!(g.contains("P270 = Welcome,Ann\n") && g.contains("P3 = Ann\n") && !g.contains("P270 = Ann"));
+        let g = on("grandstream", true);
+        assert!(g.contains("<P270>Welcome,Ann</P270>") && g.contains("<P3>Ann</P3>") && g.matches("<P270>").count() == 1);
+        let y = on("yealink", false);
+        assert!(y.contains("account.1.label = Welcome,Ann\n") && y.contains("account.1.display_name = Ann\n") && !y.contains("label = Ann"));
+        assert_eq!(on_screen("grandstream", "Ann", "Ann"), None);
     }
 
     #[test]

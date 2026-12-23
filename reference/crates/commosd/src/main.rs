@@ -601,6 +601,7 @@ async fn run(cfg: Config, chosen: control::settings::Settings, config_path: Path
     }
 
     let bind = cfg.listen.to_string();
+    let refresher = control::refresh::Refresher::new(store.clone(), registrations.clone(), exchange.clone(), cfg.media_ip, Default::default());
     let app_state = AppState {
         exchange,
         store: store.clone(),
@@ -634,6 +635,7 @@ async fn run(cfg: Config, chosen: control::settings::Settings, config_path: Path
         audit,
         automations: automations.clone(),
         phones: phones.clone(),
+        refresher,
         secret_refs: secret_refs(&cfg),
         door: door.clone(),
         certificates: certificates.clone(),

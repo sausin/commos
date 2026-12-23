@@ -8,7 +8,21 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::common::{EntityBase, Uuid};
+use crate::common::{EntityBase, Timestamp, Uuid};
+
+/// Somebody at this phone for a while: a guest in the room, a colleague at a shared desk.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Occupant {
+    /// Shown on other phones when they call.
+    pub name: String,
+    /// What the phone itself shows, if that is not the name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<String>,
+    /// Whether the phonebook has them under their name. Guests' names are nobody else's business.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub listed: bool,
+    pub since: Timestamp,
+}
 
 /// The Extension entity. `EntityBase` is flattened so the wire shape is
 /// `allOf: [EntityBase] + Extension properties`, matching the schema. `number` and
@@ -33,6 +47,9 @@ pub struct Extension {
     /// Numbers the phone's own keys show the state of, and call.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub watches: Vec<String>,
+    /// Who is checked in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occupant: Option<Occupant>,
 }
 
 impl Extension {
@@ -48,6 +65,7 @@ impl Extension {
             mac: None,
             unlisted: false,
             watches: Vec::new(),
+            occupant: None,
         }
     }
 
@@ -59,6 +77,11 @@ impl Extension {
     /// What people call it, if it has a name.
     pub fn name(&self) -> Option<&str> {
         self.label.as_deref().map(str::trim).filter(|l| !l.is_empty() && !is_mac(l))
+    }
+
+    /// What a phonebook calls it, if it has a name.
+    pub fn listed_name(&self) -> Option<&str> {
+        self.occupant.as_ref().filter(|o| o.listed).map(|o| o.name.as_str()).or(self.name())
     }
 
     /// Give it a name, keeping hold of the phone.

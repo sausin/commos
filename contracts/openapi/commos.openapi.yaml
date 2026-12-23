@@ -914,6 +914,101 @@ paths:
         '204':
           description: deleted (soft)
         default: *id001
+  /extensions/{id}/phone:
+    parameters:
+    - &id_or_number
+      name: id
+      in: path
+      required: true
+      description: The extension's id, or its number.
+      schema:
+        type: string
+    get:
+      tags:
+      - numbering
+      operationId: get_extensions_phone
+      summary: Who is checked in at an extension's phone, and whether the phone shows it yet.
+      responses:
+        '200': &phone_state
+          description: the phone
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  number:
+                    type: string
+                  occupant:
+                    type: object
+                  online:
+                    type: boolean
+                  progress:
+                    type: string
+                    enum:
+                    - UPDATING
+                    - UPDATED
+                    - ON_A_CALL
+                    - OFFLINE
+                    - NO_ANSWER
+        default: *id001
+  /extensions/{id}:check-in:
+    parameters:
+    - *id_or_number
+    post:
+      tags:
+      - numbering
+      operationId: check_in_extensions
+      summary: Put somebody's name on a room's or desk's phone. Capability desks.manage.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - name
+              properties:
+                name:
+                  type: string
+                  description: Shown on other phones when this one calls.
+                display:
+                  type: string
+                  description: What the phone's own screen says. The name, if left out.
+                listed:
+                  type: boolean
+                  description: Put the name in the phonebook on other phones.
+                replace:
+                  type: boolean
+                  description: Change the name although somebody is checked in.
+      responses:
+        '200': *phone_state
+        '409': *id001
+        default: *id001
+  /extensions/{id}:check-out:
+    parameters:
+    - *id_or_number
+    post:
+      tags:
+      - numbering
+      operationId: check_out_extensions
+      summary: Take the name off the phone, delete its voicemail, and turn off forwarding. Capability desks.manage.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                restart:
+                  type: boolean
+                  description: Restart the phone, to undo what was changed on it.
+      responses:
+        '200':
+          description: what was cleared
+          content:
+            application/json:
+              schema:
+                type: object
+        default: *id001
   /dids:
     get:
       tags:

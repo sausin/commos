@@ -21,6 +21,7 @@ pub mod queue;
 pub mod rating;
 pub mod recordings;
 pub mod realtime;
+pub mod refresh;
 pub mod registrations;
 pub mod ringing;
 pub mod ringplan;

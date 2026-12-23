@@ -54,6 +54,8 @@ pub(super) fn render(p: &Phone) -> String {
     };
     set("user_active", "on");
     set("user_realname", p.name);
+    // On its screen only.
+    set("user_idle_text", p.shown);
     set("user_name", p.number);
     set("user_pname", p.number);
     set("user_pass", p.secret);

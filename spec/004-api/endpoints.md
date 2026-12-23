@@ -29,6 +29,8 @@ Legend: 🔒 requires the named capability · ⚡ emits event(s).
 | `POST /devices/{id}:replace` | `provision.devices` | `DeviceReplacementStarted` |
 | `POST /devices/{id}:retire` | `provision.devices` | `DeviceRetired` |
 | `GET/POST /extensions` | `numbering.manage` | — |
+| `POST /extensions/{id}:check-in` · `:check-out` | `desks.manage` | — |
+| `GET /extensions/{id}/phone` | — | — |
 | `GET/POST /dids` | `numbering.manage` | — |
 | `GET/POST /carriers` · `/gateways` · `/trunks` | `carriers.manage` | `GatewayOffline/Recovered` (observed) |
 

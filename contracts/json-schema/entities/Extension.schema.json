@@ -33,6 +33,28 @@
       "items": {
         "type": "string"
       }
+    },
+    "occupant": {
+      "type": "object",
+      "description": "Who is checked in: a guest in the room, a colleague at a shared desk.",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "display": {
+          "type": "string"
+        },
+        "listed": {
+          "type": "boolean"
+        },
+        "since": {
+          "$ref": "https://commos.dev/schemas/common.schema.json#/$defs/Timestamp"
+        }
+      },
+      "required": [
+        "name",
+        "since"
+      ]
     }
   },
   "required": [

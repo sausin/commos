@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use commos_core::common::Uuid;
 use commos_core::entities::device::{Device, DeviceState};
-use commos_core::entities::extension::Extension;
+use commos_core::entities::extension::{Extension, Occupant};
 use commos_core::entities::route::Route;
 use commos_core::entities::user::{User, UserState};
 use commos_core::event::{Correlation, Envelope, EventPayload};
@@ -99,6 +99,8 @@ pub struct ExtensionPatch {
     pub do_not_disturb: Option<bool>,
     pub unlisted: Option<bool>,
     pub watches: Option<Vec<String>>,
+    /// Somebody checks in, or whoever was there is gone.
+    pub occupant: Option<Option<Occupant>>,
 }
 
 /// The Provisioning service. Stateless between requests — all state lives in the [`Store`]
@@ -517,6 +519,10 @@ impl Provisioning {
         }
         if let Some(w) = patch.watches {
             ext.watches = w.into_iter().map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect();
+            touched = true;
+        }
+        if let Some(o) = patch.occupant {
+            ext.occupant = o;
             touched = true;
         }
         if let Some(on) = patch.do_not_disturb {

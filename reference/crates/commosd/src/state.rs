@@ -22,6 +22,7 @@ use crate::control::objects::ObjectService;
 use crate::control::phones::Phones;
 use crate::control::provisioning::Provisioning;
 use crate::control::queue::QueueService;
+use crate::control::refresh::Refresher;
 use crate::control::realtime::RealtimeService;
 use crate::control::recordings::RecordingService;
 use crate::control::registrations::RegistrationRegistry;
@@ -121,6 +122,8 @@ pub struct AppState {
     pub automations: Automations,
     /// Which phone is which extension's.
     pub phones: Phones,
+    /// Has phones fetch their settings when those have changed.
+    pub refresher: Refresher,
     /// Who is kept from talking to the SIP port.
     pub door: Arc<crate::sip::door::Door>,
     pub certificates: Certificates,

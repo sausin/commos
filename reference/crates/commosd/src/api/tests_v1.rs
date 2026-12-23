@@ -67,6 +67,7 @@ fn state() -> AppState {
         audit: audit::Audit::new(s(), routing.clone()),
         automations: automations::Automations::new(s(), routing.clone(), None),
         phones: phones::Phones::new(s(), routing.clone(), registrations.clone()),
+        refresher: refresh::Refresher::new(s(), registrations.clone(), None, "127.0.0.1".parse().unwrap(), Default::default()),
         door: Default::default(),
         certificates: certificates::Certificates::new(data, tenant, vec!["pbx.example".into()], None, s(), routing.clone()),
         backups: backup::Backups::new(
@@ -195,6 +196,57 @@ async fn a_user_can_do_what_they_have_been_given() {
     let service = Client::token(&st, None);
     assert_eq!(service.status(Method::POST, "/v1/capabilities", new()).await, 401);
     assert_eq!(service.status(Method::GET, "/v1/extensions", None).await, 200);
+}
+
+#[tokio::test]
+async fn whoever_checks_in_is_on_the_phone() {
+    let st = state();
+    let admin = Client::admin(&st).await;
+    let ext = admin.post("/v1/extensions", json!({"number": "101", "destination_ref": "sip:101", "label": "Room 101"})).await;
+    let mut e = st.store.get_extension(Uuid::parse(ADMIN_DEV_TENANT).unwrap(), Uuid::parse(id(&ext)).unwrap()).await.unwrap().unwrap();
+    e.mac = Some("000413a11fa7".into());
+    e.base.touch();
+    st.store.commit(crate::store::Tx { extensions: vec![e], ..Default::default() }).await.unwrap();
+    let phone = || async {
+        let (_, file) = admin.raw(Method::GET, "/provision/snomD345-000413A11FA7.htm", None).await;
+        String::from_utf8(file).unwrap()
+    };
+    assert!(phone().await.contains(">Room 101</user_idle_text>"));
+
+    // By the room's number, in the way the contract writes it.
+    let said = admin.post("/v1/extensions/101:check-in", json!({"name": " Ms\nRao ", "display": "Welcome, Ms Rao"})).await;
+    assert_eq!((&said["occupant"]["name"], &said["progress"], &said["online"]), (&json!("Ms Rao"), &json!("OFFLINE"), &json!(false)));
+    let file = phone().await;
+    assert!(file.contains(">Welcome, Ms Rao</user_idle_text>") && file.contains(">Ms Rao</user_realname>"));
+    // It was only waiting for that.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(admin.get("/v1/extensions/101/phone").await["progress"], "UPDATED");
+    // Guests are not in other people's phonebook.
+    let (_, book) = admin.raw(Method::GET, "/provision/phonebook.xml", None).await;
+    let book = String::from_utf8(book).unwrap();
+    assert!(book.contains("Room 101") && !book.contains("Rao"));
+
+    // The next one does not get a room that is taken, but a name can be put right.
+    let who = json!({"name": "Mr Bo", "listed": true});
+    assert_eq!(admin.status(Method::POST, "/v1/extensions/101/check-in", Some(who.clone())).await, 409);
+    admin.post(&format!("/v1/extensions/{}/check-in", id(&ext)), json!({"name": "Mr Bo", "listed": true, "replace": true})).await;
+    let (_, book) = admin.raw(Method::GET, "/provision/phonebook.xml", None).await;
+    assert!(String::from_utf8(book).unwrap().contains("Mr Bo"));
+
+    let out = admin.post("/v1/extensions/101/check-out", json!({})).await;
+    assert_eq!(out["progress"], "OFFLINE");
+    assert!(phone().await.contains(">Room 101</user_idle_text>"));
+    assert!(admin.get("/v1/extensions/101/phone").await.get("occupant").is_none());
+    assert_eq!(admin.status(Method::POST, "/v1/extensions/999/check-in", Some(who.clone())).await, 404);
+    assert_eq!(admin.status(Method::POST, "/v1/extensions/101/check-in", Some(json!({"name": " "}))).await, 400);
+
+    // The front desk may do this without being able to change numbers.
+    let user = admin.post("/v1/users", json!({"display_name": "Front desk"})).await;
+    let desk = Client::token(&st, Some(id(&user)));
+    assert_eq!(desk.status(Method::POST, "/v1/extensions/101/check-in", Some(who.clone())).await, 403);
+    admin.post(&format!("/v1/users/{}/grant", id(&user)), json!({"capability": "desks.manage"})).await;
+    assert_eq!(desk.status(Method::POST, "/v1/extensions/101/check-in", Some(who)).await, 200);
+    assert_eq!(desk.status(Method::DELETE, &format!("/v1/extensions/{}", id(&ext)), None).await, 403);
 }
 
 #[tokio::test]

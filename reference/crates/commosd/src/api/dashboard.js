@@ -154,11 +154,14 @@ const tick = (label, on) => { const i = h("input", { type: "checkbox", checked: 
 
 const PLACES = ["extensions", "groups", "queues", "menus", "flows", "rooms"];
 const named = (x, what) => x.label || x.name || what + " " + x.id.slice(-4);
-const extName = (n) => { const e = (D.extensions || []).find((x) => x.number === n); return e && e.label ? e.label + " (" + n + ")" : n; };
+/** Who is at a phone: whoever is checked in, or the name it has. */
+const whoAt = (e, when) => (e && ((e.occupant && !(when < e.occupant.since) && e.occupant.name) || e.label)) || "";
+/** With `when`, who it was then: a guest did not make the calls of whoever had the room before. */
+const extName = (n, when) => { const e = (D.extensions || []).find((x) => x.number === n), who = whoAt(e, when); return who ? who + " (" + n + ")" : n; };
 const user = (ref) => String(ref || "").replace(/^[a-z]+:/i, "").replace(/^\+?([^@]*)@.*$/, (m) => m.split("@")[0]);
 
 /** A `destination_ref` in words. */
-function where(ref) {
+function where(ref, when) {
   if (!ref) return "nowhere";
   const [kind, rest] = ref.includes(":") ? [ref.slice(0, ref.indexOf(":")).toLowerCase(), ref.slice(ref.indexOf(":") + 1)] : ["sip", ref];
   const find = (l, what) => { const x = (D[l] || []).find((y) => y.id === rest); return x ? what + " “" + named(x, what) + "”" : "a deleted " + what.toLowerCase(); };
@@ -168,10 +171,10 @@ function where(ref) {
     case "ivr": return find("menus", "Menu");
     case "callflow": return find("flows", "Opening hours");
     case "conference": return find("rooms", "Conference");
-    case "voicemail": return rest ? "Voicemail of " + extName(user(rest)) : "Voicemail";
+    case "voicemail": return rest ? "Voicemail of " + extName(user(rest), when) : "Voicemail";
     case "external": case "tel": return "Outside number " + rest;
     case "hangup": return "Hang up";
-    default: return extName(user(ref));
+    default: return extName(user(ref), when);
   }
 }
 
@@ -259,7 +262,7 @@ function transferCall(c) {
 // Whoever is ours lets go of a call that is parked; if both are, it is the one who was called.
 const park = (c) => api("POST", `/calls/${c.id}/transfer`, { to_ref: "park", from_ref: c.direction === "OUTBOUND" ? c.from_ref : c.to_ref }).then(() => "Parked");
 
-const callTitle = (c) => where(c.from_ref) + " → " + where(c.to_ref);
+const callTitle = (c) => where(c.from_ref, c.created_at) + " → " + where(c.to_ref, c.created_at);
 
 function inviteTo(r) {
   const who = destination("", { only: ["People"] });
@@ -322,15 +325,55 @@ function watchList(e) {
   return box;
 }
 
-function checkOut() {
-  const room = choice("", [["", "Choose…"], ...D.extensions.map((e) => [e.number, extName(e.number)])]), restart = tick("Restart the phone, to undo changes made on it", true);
-  form("Check out a room", "Deletes the room's voicemail for good and turns off forwarding and do not disturb, ready for the next guest. The list of calls is kept.", [field("Room", room), restart], async () => {
-    const e = D.extensions.find((x) => x.number === room.value);
-    if (!e) throw new Error("Choose a room.");
-    const done = await api("POST", `/extensions/${e.id}/check-out`, {});
-    const said = "Checked out" + (done.voicemails ? "; voicemail messages deleted: " + done.voicemails : "");
-    if (!restart.box.checked) return said;
-    return api("POST", "/onboarding/reboot-extension", { number: e.number }).then(() => said, () => said + ". The phone could not be restarted: check that it is connected.");
+/** The phones somebody can be at. */
+const seats = (some) => [["", "Choose…"], ...D.extensions.filter((e) => ownPhone(e) && some(e)).sort((a, b) => a.number.localeCompare(b.number, undefined, { numeric: true })).map((e) => [e.number, extName(e.number)])];
+const SCREEN = { UPDATING: "The phone is being told", UPDATED: "The phone shows it", ON_A_CALL: "The phone shows it when its call is over", OFFLINE: "The phone shows it once it is connected", NO_ANSWER: "The phone has not reacted: restart it by hand" };
+/** Say when the phone shows what it should, which takes some seconds, or a minute if it has to restart. */
+async function watchScreen(number) {
+  for (let i = 0; i < 60; i++) {
+    await new Promise((r) => setTimeout(r, 3000));
+    const p = await api("GET", `/extensions/${encodeURIComponent(number)}/phone`).catch(() => null);
+    if (!p || p.progress === "UPDATING") continue;
+    return toast(extName(number) + ": " + (SCREEN[p.progress] || "done").replace(/^T/, "t") + ".", p.progress === "NO_ANSWER");
+  }
+}
+
+/** Somebody is at a phone from now on: a guest in a room, a colleague at a shared desk. */
+function checkIn(e) {
+  const there = e && e.occupant;
+  const place = e ? null : choice("", seats((x) => !x.occupant));
+  const name = text(there && there.name, { required: true, maxlength: 64, autocomplete: "off" });
+  // What the screen says follows the name in the way it did last time, until it is changed by hand.
+  const way = localStorage.getItem("screen") || "{name}";
+  const screen = text(there && (there.display || there.name), { maxlength: 64, autocomplete: "off" });
+  let own = !!there && there.display !== undefined;
+  const listed = tick("Show this name in the phonebook on other phones", there ? there.listed : localStorage.getItem("screen-listed") === "1");
+  name.oninput = () => { if (!own) screen.value = name.value && way.replace("{name}", name.value); };
+  screen.oninput = () => (own = screen.value !== "");
+  form(there ? "Change who is at " + e.number : "Check in" + (e ? " at " + (e.label || e.number) : ""), null, [
+    place && field("Room or desk", place),
+    field("Name", name, "Other phones show it when this one calls."),
+    field("The phone's own screen says", screen, "Such as “Welcome, Ms Rao”. The next one will be made in the same way."),
+    listed,
+  ], async () => {
+    const number = e ? e.number : place.value, said = screen.value.trim(), who = name.value.trim();
+    if (!number) throw new Error("Choose a room or desk.");
+    if (said.includes(who)) localStorage.setItem("screen", said.replace(who, "{name}"));
+    localStorage.setItem("screen-listed", listed.box.checked ? "1" : "");
+    const p = await api("POST", `/extensions/${encodeURIComponent(number)}/check-in`, { name: who, display: said && said !== who ? said : null, listed: listed.box.checked, replace: !!there });
+    if (p.progress === "UPDATING") watchScreen(number);
+    return (there ? "Changed. " : "Checked in. ") + SCREEN[p.progress] + ".";
+  }, there ? "Save" : "Check in");
+}
+
+function checkOut(e) {
+  const room = e ? null : choice("", seats(() => true)), restart = tick("Restart the phone, to undo changes made on it", true);
+  form("Check out" + (e ? " " + extName(e.number) : ""), "Takes the name off the phone, deletes its voicemail for good and turns off forwarding and do not disturb, ready for the next person. The list of calls is kept.", [room && field("Room or desk", room), restart], async () => {
+    const number = e ? e.number : room.value;
+    if (!number) throw new Error("Choose a room or desk.");
+    const done = await api("POST", `/extensions/${encodeURIComponent(number)}/check-out`, { restart: restart.box.checked });
+    if (done.progress === "UPDATING") watchScreen(number);
+    return "Checked out" + (done.voicemails ? "; voicemail messages deleted: " + done.voicemails : "") + (done.progress === "OFFLINE" ? ". The phone is not connected: it changes once it is" : "") + ".";
   }, "Check out");
 }
 
@@ -426,6 +469,7 @@ function editPerson(u) {
 function moreAbout(e, connected) {
   const phone = D.registrations.filter((r) => user(r.aor) === e.number).map((r) => r.user_agent || r.contact).join(", ");
   form(extName(e.number), phone || "No phone is connected.", [h("div", { cls: "more" },
+    e.occupant && opens("Change the name on it", () => { $("dlg").close(); checkIn(e); }),
     connected && button("Restart the phone", async () => { await api("POST", "/onboarding/reboot-extension", { number: e.number }); $("dlg").close(); return "The phone is restarting. That takes a minute or two."; }),
     button("Delete this extension", async () => {
       if (!confirm("Delete extension " + extName(e.number) + "?")) return false;
@@ -441,15 +485,16 @@ async function peopleTab() {
   const online = new Set(D.registrations.map((r) => user(r.aor)));
   const rows = h("div");
   const draw = () => rows.replaceChildren(list(
-    D.extensions.filter((e) => (e.number + " " + (e.label || "")).toLowerCase().includes(filter)).sort((a, b) => a.number.localeCompare(b.number, undefined, { numeric: true })),
+    D.extensions.filter((e) => (e.number + " " + (e.label || "") + " " + whoAt(e)).toLowerCase().includes(filter)).sort((a, b) => a.number.localeCompare(b.number, undefined, { numeric: true })),
     (e) => {
       const fwds = forwardsOf(e).filter((f) => f.enabled && (f.targets || []).length), limit = limitOf(e.number), dest = routeOf(e), own = user(dest) === e.number;
       return row({
-        num: e.number, title: e.label || "Extension " + e.number,
-        sub: [!own && "Goes to " + where(dest), fwds.map((f) => "Forwarded " + FORWARD.find(([m]) => m === f.mode)[1].toLowerCase() + " to " + f.targets.map(where).join(", then ")).join(" · "), limit && "May call " + MAY_CALL.find(([m]) => m === limitName(limit))[1].replace(/^./, (c) => c.toLowerCase())].filter(Boolean).join(" · "),
+        num: e.number, title: whoAt(e) || "Extension " + e.number,
+        sub: [e.occupant && [e.label, "checked in " + time(e.occupant.since)].filter(Boolean).join(", ").replace(/^c/, "C"), !own && "Goes to " + where(dest), fwds.map((f) => "Forwarded " + FORWARD.find(([m]) => m === f.mode)[1].toLowerCase() + " to " + f.targets.map(where).join(", then ")).join(" · "), limit && "May call " + MAY_CALL.find(([m]) => m === limitName(limit))[1].replace(/^./, (c) => c.toLowerCase())].filter(Boolean).join(" · "),
         badges: e.do_not_disturb ? badge("Do not disturb", "purple") : own && (online.has(e.number) ? badge("Ready", "ok") : badge("Offline", "grey")),
         acts: [
           opens("Edit", () => editExtension(e)), opens("Forward", () => editForwarding(e)),
+          own && (e.occupant ? opens("Check out", () => checkOut(e)) : opens("Check in", () => checkIn(e))),
           own && opens("Connect", () => showLogin(e)),
           opens("More", () => moreAbout(e, online.has(e.number))),
         ],
@@ -458,7 +503,7 @@ async function peopleTab() {
   draw();
   return [card("Phones", "Everybody who can be called, and the phones they use.", [
     h("input", { cls: "search", type: "search", placeholder: "Find…", "aria-label": "Find an extension", value: filter, oninput: (ev) => { filter = ev.target.value.toLowerCase(); draw(); } }),
-    D.extensions.length > 0 && opens("Check out a room", checkOut), h("a", { cls: "button", href: "#setup" }, "Find phones"), opens("Add extension", () => editExtension(), "primary"),
+    D.extensions.length > 0 && opens("Check in", () => checkIn()), h("a", { cls: "button", href: "#setup" }, "Find phones"), opens("Add extension", () => editExtension(), "primary"),
   ], rows),
   card("People with a PIN", "For phones that ask for one before an outside call: set that with “May call” on the extension. The downloaded list of calls then says who made each.", opens("Add person", () => editPerson()),
     list(people, (u) => row({ title: u.display_name, sub: u.email, badges: u.state === "ACTIVE" ? null : badge("Not active", "grey"), acts: [
@@ -834,7 +879,7 @@ async function messagesTab() {
   return h("div", { cls: "two" },
     card("Voicemail", "People also hear theirs by dialling *97 from their phone.", null, list(D.voicemails, (v) => {
       const c = calls.get(v.call_id);
-      return row({ title: (v.mailbox ? "For " + extName(v.mailbox) : "Message") + (c ? ", from " + where(c.from_ref) : ""), sub: time(v.created_at) + (v.duration_ms ? " · " + duration(v.duration_ms) : ""),
+      return row({ title: (v.mailbox ? "For " + extName(v.mailbox, v.created_at) : "Message") + (c ? ", from " + where(c.from_ref, c.created_at) : ""), sub: time(v.created_at) + (v.duration_ms ? " · " + duration(v.duration_ms) : ""),
         badges: !v.read && badge("New", "info"), acts: [player(`/voicemails/${v.id}/content`), !v.read && button("Mark heard", () => api("POST", `/voicemails/${v.id}/read`, {}).then(() => "Marked heard"))] });
     }, "No messages.")),
     card("Call recordings", "Kept if you turn on recording under Settings.", null, list(D.recordings, (r) => {

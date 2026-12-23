@@ -413,7 +413,7 @@ async fn provision(State(st): State<AppState>, a: AdminContext, Path(id): Path<S
     let number = st.phones.number_of(a.tenant_id, device_id).await;
     let number = number.ok_or_else(|| Problem::new(StatusCode::CONFLICT, "illegal_state", "no extension is on this phone"))?;
     st.routing.note(a.tenant_id, ProvisioningStarted { device_id }).await.map_err(failed)?;
-    let r = crate::sip::reboot::reboot_registered(&st.registrations, &st.store, st.media_ip, a.tenant_id, &number).await;
+    let r = st.refresher.restart(a.tenant_id, &number).await;
     let result = match &r {
         RebootResult::Sent { .. } => "restarting".to_string(),
         RebootResult::NotRegistered => "it is not on line".into(),

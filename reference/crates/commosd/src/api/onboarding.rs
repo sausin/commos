@@ -304,12 +304,12 @@ pub async fn reboot_extension(
     admin: AdminContext,
     Json(body): Json<RebootExtensionBody>,
 ) -> Result<Json<RebootExtensionOutcome>, Problem> {
-    use crate::sip::reboot::{reboot_registered, RebootResult};
+    use crate::sip::reboot::RebootResult;
     let number = body.number.trim().to_string();
     if number.is_empty() {
         return Err(Problem::bad_request("number is required"));
     }
-    match reboot_registered(&st.registrations, &st.store, st.media_ip, admin.tenant_id, &number).await {
+    match st.refresher.restart(admin.tenant_id, &number).await {
         RebootResult::NotRegistered => {
             Err(Problem::not_found(format!("extension {number} is not registered — power the phone on so it registers first")))
         }

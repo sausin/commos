@@ -145,6 +145,15 @@ impl Exchange {
         self.members().iter().find(|m| m.server.cfg.tenant == tenant).map(|m| m.server.lit()).unwrap_or_default()
     }
 
+    /// Send a request that belongs to no call along a phone's connection, and wait for the answer. `request`
+    /// makes it from its `Via` and our address.
+    pub async fn ask(&self, tenant: Uuid, flow: &Responder, request: impl Fn(String, SocketAddr) -> String) -> Option<SipMessage> {
+        let server = self.members().iter().find(|m| m.server.cfg.tenant == tenant)?.server.clone();
+        let branch = message::branch();
+        let request = request(server.via(flow, &branch), server.sip_addr(flow));
+        server.transact(flow, &branch, &request).await
+    }
+
     pub(super) async fn serve(self: Arc<Self>, socket: Arc<UdpSocket>) -> std::io::Result<()> {
         if let Ok(local) = socket.local_addr() {
             tracing::info!(addr = %local, "SIP signalling listening (UDP)");

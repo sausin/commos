@@ -8,8 +8,8 @@ use axum::response::IntoResponse;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
-use commos_core::common::Uuid;
-use commos_core::entities::{device::Device, extension::Extension, route::Route, user::User};
+use commos_core::common::{Timestamp, Uuid};
+use commos_core::entities::{device::Device, extension::{Extension, Occupant}, route::Route, user::User};
 
 use super::admin::AdminContext;
 use super::auth::TenantContext;
@@ -18,6 +18,7 @@ use super::problem::Problem;
 use crate::control::provisioning::{
     DevicePatch, ExtensionPatch, NewDevice, NewExtension, NewUser, ProvisioningError, UserPatch,
 };
+use crate::control::refresh::Progress;
 use crate::state::AppState;
 
 /// Map a provisioning-service error onto the right Problem status.
@@ -420,6 +421,7 @@ pub async fn patch_extension(
                 do_not_disturb: b.do_not_disturb,
                 unlisted: b.unlisted,
                 watches: b.watches,
+                occupant: None,
             },
         )
         .await
@@ -502,24 +504,127 @@ pub struct SipLogin {
     pub https_port: Option<u16>,
 }
 
+/// The extension with this id, or with this number, which is what other systems know a room by.
+async fn extension_called(st: &AppState, tenant: Uuid, key: &str) -> Result<Extension, Problem> {
+    if let Ok(id) = Uuid::parse(key) {
+        let found = st.store.get_extension(tenant, id).await.map_err(internal)?;
+        return found.ok_or_else(|| Problem::not_found("no such extension"));
+    }
+    let mut cursor = None;
+    loop {
+        let page = st.store.list_extensions(tenant, 200, cursor).await.map_err(internal)?;
+        if let Some(e) = page.items.into_iter().find(|e| e.number == key) {
+            return Ok(e);
+        }
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            return Err(Problem::not_found(format!("there is no extension {key}")));
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct CheckInBody {
+    /// Shown on other phones when this one calls.
+    pub name: String,
+    /// What the phone itself shows, such as a welcome. The name if left out.
+    #[serde(default)]
+    pub display: Option<String>,
+    /// Put the name in the phonebook. Off for guests; for colleagues at a shared desk it is useful.
+    #[serde(default)]
+    pub listed: bool,
+    /// Change the name although somebody is checked in.
+    #[serde(default)]
+    pub replace: bool,
+}
+
+/// An extension's phone, as far as we know it.
+#[derive(Serialize)]
+pub struct PhoneState {
+    pub number: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub occupant: Option<Occupant>,
+    pub online: bool,
+    /// How far the last request to show something else has got.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<Progress>,
+}
+
+fn phone_state(st: &AppState, tenant: Uuid, ext: Extension) -> PhoneState {
+    PhoneState {
+        online: st.registrations.list(tenant).iter().any(|r| r.user() == ext.number),
+        progress: st.refresher.progress(tenant, &ext.number),
+        number: ext.number,
+        occupant: ext.occupant,
+    }
+}
+
+/// `GET /v1/extensions/{id or number}/phone`
+pub async fn get_phone(State(st): State<AppState>, t: TenantContext, Path(i): Path<String>) -> Result<Json<PhoneState>, Problem> {
+    let ext = extension_called(&st, t.tenant_id, &i).await?;
+    Ok(Json(phone_state(&st, t.tenant_id, ext)))
+}
+
+/// Text for a phone's screen: one line, not too long, and not empty.
+fn for_screen(s: &str) -> Option<String> {
+    let s: String = s.chars().map(|c| if c.is_whitespace() { ' ' } else { c }).filter(|c| !c.is_control()).collect();
+    Some(s.trim().chars().take(64).collect()).filter(|s: &String| !s.is_empty())
+}
+
+/// `POST /v1/extensions/{id or number}/check-in`: somebody is at this phone from now on. Their name goes on its
+/// screen and is what others see when it calls. The phone fetches it by itself, once it is not on a call.
+pub async fn check_in(
+    State(st): State<AppState>,
+    admin: AdminContext,
+    Path(i): Path<String>,
+    Json(b): Json<CheckInBody>,
+) -> Result<Json<PhoneState>, Problem> {
+    let tenant = admin.tenant_id;
+    let ext = extension_called(&st, tenant, &i).await?;
+    let name = for_screen(&b.name).ok_or_else(|| Problem::bad_request("a name is required"))?;
+    if ext.occupant.is_some() && !b.replace {
+        let why = "somebody is checked in there; check them out first, or send \"replace\": true to change the name only";
+        return Err(Problem::new(StatusCode::CONFLICT, "occupied", why));
+    }
+    let since = ext.occupant.as_ref().map_or_else(Timestamp::now, |o| o.since);
+    let occupant = Occupant { name, display: b.display.as_deref().and_then(for_screen), listed: b.listed, since };
+    let patch = ExtensionPatch { occupant: Some(Some(occupant)), ..Default::default() };
+    let ext = st.provisioning.update_extension(tenant, ext.base.id, patch).await.map_err(prob)?;
+    st.refresher.refresh(tenant, &ext.number, false);
+    tracing::info!(extension = %ext.number, "checked in");
+    Ok(Json(phone_state(&st, tenant, ext)))
+}
+
+#[derive(Default, Deserialize)]
+pub struct CheckOutBody {
+    /// Restart the phone, to undo what was changed on it.
+    #[serde(default)]
+    pub restart: bool,
+}
+
 /// What a check-out cleared.
 #[derive(Serialize)]
 pub struct CheckedOut {
+    pub number: String,
     pub voicemails: usize,
     pub forwardings: usize,
+    /// How far the phone is with showing its own name again; absent if there was nothing to change on it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<Progress>,
 }
 
-/// `POST /v1/extensions/{id}/check-out` (admin): the guest has left. Their messages are deleted for
-/// good, and forwarding and do-not-disturb are turned off, so none of it is there for the next one.
-/// Call records are kept: they are what the bill was made from.
+/// `POST /v1/extensions/{id or number}/check-out`: the guest has left. Their messages are deleted for
+/// good, forwarding and do-not-disturb are turned off, and their name is taken off the phone, so none of it is
+/// there for the next one. Call records are kept: they are what the bill was made from.
 pub async fn check_out(
     State(st): State<AppState>,
     admin: AdminContext,
     Path(i): Path<String>,
+    body: Option<Json<CheckOutBody>>,
 ) -> Result<Json<CheckedOut>, Problem> {
+    let restart = body.is_some_and(|Json(b)| b.restart);
     let tenant = admin.tenant_id;
-    let ext = st.store.get_extension(tenant, id(&i)?).await.map_err(|e| Problem::internal(e.to_string()))?;
-    let ext = ext.ok_or_else(|| Problem::not_found("no such extension"))?;
+    let ext = extension_called(&st, tenant, &i).await?;
     let failed = |e: String| Problem::internal(format!("not everything was cleared; try again: {e}"));
     let messages = st.voicemails.list_for_mailbox(tenant, &ext.number).await.map_err(|e| failed(e.to_string()))?;
     for vm in &messages {
@@ -538,12 +643,14 @@ pub async fn check_out(
     for f in &rules {
         st.store.delete_forwarding(tenant, f.base.id).await.map_err(|e| failed(e.to_string()))?;
     }
-    if ext.do_not_disturb {
-        let patch = ExtensionPatch { do_not_disturb: Some(false), ..Default::default() };
+    let was_there = ext.occupant.is_some();
+    if ext.do_not_disturb || was_there {
+        let patch = ExtensionPatch { do_not_disturb: Some(false), occupant: Some(None), ..Default::default() };
         st.provisioning.update_extension(tenant, ext.base.id, patch).await.map_err(prob)?;
     }
+    let progress = (was_there || restart).then(|| st.refresher.refresh(tenant, &ext.number, restart));
     tracing::info!(extension = %ext.number, voicemails = messages.len(), forwardings = rules.len(), "checked out");
-    Ok(Json(CheckedOut { voicemails: messages.len(), forwardings: rules.len() }))
+    Ok(Json(CheckedOut { number: ext.number, voicemails: messages.len(), forwardings: rules.len(), progress }))
 }
 
 /// `GET /v1/extensions/{id}/sip-credential`
