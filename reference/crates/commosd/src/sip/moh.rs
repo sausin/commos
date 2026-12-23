@@ -18,6 +18,7 @@
 //! to a held leg" mode and remains a documented follow-up.
 
 use std::net::SocketAddr;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use tokio::net::UdpSocket;
@@ -34,7 +35,9 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(20);
 /// (padded with silence if needed) and is never empty, so streaming can always cycle it.
 #[derive(Clone, Debug)]
 pub struct MohSource {
-    ulaw: Vec<u8>,
+    ulaw: Arc<[u8]>,
+    /// The A-law transcode of `ulaw`, built the first time a PCMA leg needs it.
+    alaw: OnceLock<Arc<[u8]>>,
     /// Whether this source was synthesised (no operator files found) — surfaced for logging.
     pub synthesised: bool,
 }
@@ -62,7 +65,7 @@ impl MohSource {
         if ulaw.is_empty() {
             return Self::synth();
         }
-        Self { ulaw: pad_to_frame(ulaw), synthesised: false }
+        Self::from_ulaw(ulaw, false)
     }
 
     /// Synthesise a gentle, endlessly-loopable hold tune: a slow, low-amplitude arpeggio of
@@ -80,7 +83,11 @@ impl MohSource {
             ulaw.extend_from_slice(&g711::tone(f, NOTE_MS, AMP, G711::Ulaw));
             ulaw.extend_from_slice(&g711::tone(0.0, REST_MS, 0, G711::Ulaw)); // silence gap
         }
-        Self { ulaw: pad_to_frame(ulaw), synthesised: true }
+        Self::from_ulaw(ulaw, true)
+    }
+
+    fn from_ulaw(ulaw: Vec<u8>, synthesised: bool) -> Self {
+        Self { ulaw: pad_to_frame(ulaw).into(), alaw: OnceLock::new(), synthesised }
     }
 
     /// The raw μ-law loop (whole 20 ms frames, non-empty).
@@ -94,9 +101,16 @@ impl MohSource {
         self.ulaw.len() / FRAME_BYTES * 20
     }
 
-    /// The loop transcoded to `codec` (μ-law passthrough, A-law converted), ready to packetise.
-    pub fn for_codec(&self, codec: G711) -> Vec<u8> {
-        g711::transcode_ulaw(&self.ulaw, codec)
+    /// The loop in `codec`, ready to packetise. The audio is shared, not copied: every bridged call
+    /// takes one of these, and an operator's hold music can run to megabytes.
+    pub fn for_codec(&self, codec: G711) -> Arc<[u8]> {
+        match codec {
+            G711::Ulaw => self.ulaw.clone(),
+            G711::Alaw => self
+                .alaw
+                .get_or_init(|| g711::transcode_ulaw(&self.ulaw, codec).into())
+                .clone(),
+        }
     }
 
     /// Stream the hold loop to `peer` on a 20 ms cadence in the negotiated `codec`/`pt`, looping
@@ -186,9 +200,13 @@ mod tests {
     fn for_codec_transcodes_or_passes_through() {
         let m = MohSource::synth();
         // μ-law is a passthrough of the same bytes.
-        assert_eq!(m.for_codec(G711::Ulaw), m.ulaw());
+        assert_eq!(&*m.for_codec(G711::Ulaw), m.ulaw());
         // A-law keeps the same length (byte-for-byte transcode).
-        assert_eq!(m.for_codec(G711::Alaw).len(), m.ulaw().len());
+        assert_eq!(&*m.for_codec(G711::Alaw), g711::transcode_ulaw(m.ulaw(), G711::Alaw));
+        // Calls share one buffer per codec rather than each holding a copy.
+        for codec in [G711::Ulaw, G711::Alaw] {
+            assert!(Arc::ptr_eq(&m.for_codec(codec), &m.for_codec(codec)));
+        }
     }
 
     #[test]
