@@ -15,8 +15,20 @@ pub mod config;
 pub mod ivrs;
 pub mod dashboard;
 pub mod directory;
+pub mod conferences;
+mod documents;
+mod guard;
+#[cfg(feature = "tls")]
+pub mod https;
+mod platform;
+mod streams;
+mod system;
+#[cfg(test)]
+mod tests_v1;
+mod updates;
 pub mod health;
 pub mod introspect;
+mod look;
 pub mod messages;
 pub mod objects;
 pub mod onboarding;
@@ -33,10 +45,11 @@ pub mod trunking;
 pub mod video_rooms;
 pub mod voicemail;
 pub mod webhooks;
+pub mod webphone;
 
 use std::net::SocketAddr;
 
-use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -121,9 +134,8 @@ fn basic_auth_password(headers: &HeaderMap) -> Option<String> {
 pub fn router(state: AppState) -> Router {
     // The versioned contract surface (Volume 4). Every route here is bearer-authenticated
     // and tenant-scoped via the `TenantContext` extractor.
-    // The frozen API expresses actions as `/calls/{id}:hold`. axum's matcher can't bind a
-    // path param followed by a literal `:action` in one segment, so actions are mounted as
-    // sub-paths (`/calls/:id/hold`) for now — same command, same event, same capability.
+    // The contract's actions, `/calls/{id}:hold`, are mounted as `/calls/:id/hold`, which is what
+    // `guard::plain_path` makes of them.
     let v1 = Router::new()
         .route("/calls", get(calls::list_calls).post(calls::create_calls))
         .route("/calls/:id", get(calls::get_call).patch(calls::patch_call))
@@ -131,6 +143,7 @@ pub fn router(state: AppState) -> Router {
         .route("/calls/:id/resume", post(calls::resume_call))
         .route("/calls/:id/hangup", post(calls::hangup_call))
         .route("/calls/:id/transfer", post(calls::transfer_call))
+        .route("/calls/:id/add", post(calls::add_to_call))
         // Messaging workload — peers of Call on the same substrate (voice is one workload).
         .route("/channels", get(channels::list_channels).post(channels::create_channel))
         .route("/channels/:id", get(channels::get_channel))
@@ -151,7 +164,7 @@ pub fn router(state: AppState) -> Router {
         .route("/cdrs/:id", get(cdrs::get_cdr))
         // Contact-centre — call queues, agents, and enqueue (ACD).
         .route("/queues", get(queues::list_queues).post(queues::create_queue))
-        .route("/queues/:id", get(queues::get_queue))
+        .route("/queues/:id", get(queues::get_queue).patch(queues::patch_queue).delete(queues::delete_queue))
         .route("/queues/:id/enqueue", post(queues::enqueue_call))
         // Multi-destination routing — ring groups (fan-out) and per-extension forwarding /
         // follow-me. Reads tenant-scoped; writes admin-gated (config resources).
@@ -167,10 +180,20 @@ pub fn router(state: AppState) -> Router {
         )
         // Routing programs — versioned CallFlows (publish/rollback) and IVR menu nodes.
         // `:action` sub-paths (`/publish`, `/rollback`) mirror the frozen `{id}:publish`.
+        .merge(conferences::routes())
+        .merge(documents::routes::<commos_core::entities::document::Policy>())
+        .merge(documents::routes::<commos_core::entities::document::Automation>())
+        .merge(documents::routes::<commos_core::entities::document::Capability>())
+        .merge(documents::routes::<commos_core::entities::document::CostCentre>())
+        .merge(documents::routes::<commos_core::entities::document::Department>())
+        .merge(platform::routes())
+        .merge(system::routes())
+        .merge(streams::routes())
+        .merge(updates::routes())
         .route("/call-flows", get(call_flows::list_call_flows).post(call_flows::create_call_flow))
         .route(
             "/call-flows/:id",
-            get(call_flows::get_call_flow).patch(call_flows::patch_call_flow),
+            get(call_flows::get_call_flow).patch(call_flows::patch_call_flow).delete(call_flows::delete_call_flow),
         )
         .route("/call-flows/:id/publish", post(call_flows::publish_call_flow))
         .route("/call-flows/:id/rollback", post(call_flows::rollback_call_flow))
@@ -179,13 +202,17 @@ pub fn router(state: AppState) -> Router {
         .route("/ivrs/:id", get(ivrs::get_ivr).patch(ivrs::patch_ivr).delete(ivrs::delete_ivr))
         // PSTN / SIP trunking — carriers, gateways, trunks (outbound), and inbound DIDs.
         .route("/carriers", get(trunking::list_carriers).post(trunking::create_carrier))
-        .route("/carriers/:id", get(trunking::get_carrier).delete(trunking::delete_carrier))
+        .route("/carriers/:id", get(trunking::get_carrier).patch(trunking::patch_carrier).delete(trunking::delete_carrier))
         .route("/gateways", get(trunking::list_gateways).post(trunking::create_gateway))
+        .route("/lamps", get(calls::lamps))
+        .route("/parked-calls", get(calls::parked_calls))
+        .route("/call-flow-status", get(call_flows::call_flow_status))
+        .route("/gateway-status", get(trunking::gateway_status))
         .route("/gateways/:id", get(trunking::get_gateway).patch(trunking::patch_gateway).delete(trunking::delete_gateway))
         .route("/trunks", get(trunking::list_trunks).post(trunking::create_trunk))
-        .route("/trunks/:id", get(trunking::get_trunk).delete(trunking::delete_trunk))
+        .route("/trunks/:id", get(trunking::get_trunk).patch(trunking::patch_trunk).delete(trunking::delete_trunk))
         .route("/dids", get(trunking::list_dids).post(trunking::create_did))
-        .route("/dids/:id", get(trunking::get_did).delete(trunking::delete_did))
+        .route("/dids/:id", get(trunking::get_did).patch(trunking::patch_did).delete(trunking::delete_did))
         .route("/agents", get(agents::list_agents).post(agents::set_agent_state))
         .route("/agents/:id", get(agents::get_agent))
         // Admin onboarding wizard — auto-detected suggestions + one-click apply.
@@ -213,6 +240,8 @@ pub fn router(state: AppState) -> Router {
                 .patch(directory::patch_extension)
                 .delete(directory::delete_extension),
         )
+        .route("/extensions/:id/check-out", post(directory::check_out))
+        .route("/extensions/:id/sip-credential", get(directory::get_sip_credential))
         .route("/devices", get(directory::list_devices).post(directory::create_device))
         .route(
             "/devices/:id",
@@ -260,18 +289,27 @@ pub fn router(state: AppState) -> Router {
         .route("/_introspect/events/stream", get(introspect::stream_events))
         .layer(middleware::from_fn_with_state(state.clone(), console_guard));
 
-    Router::new()
+    let v1 = v1
+        .layer(middleware::from_fn_with_state(state.clone(), guard::guard))
+        .layer(middleware::from_fn_with_state(state.clone(), around_v1));
+
+    let app = Router::new()
         .nest("/v1", v1)
         // Admin authentication — login/logout/whoami gate the privileged setup operations
         // (onboarding apply, config import). Unauthenticated login; the rest need an admin.
-        .route("/admin/login", post(admin::login::<AppState>))
+        .route("/admin/login", post(admin::login::<AppState>).layer(middleware::from_fn_with_state(state.clone(), guard::logins)))
         .route("/admin/logout", post(admin::logout::<AppState>))
         .route("/admin/whoami", get(admin::whoami))
         // Liveness/readiness stay unauthenticated so load balancers can probe them.
         .route("/livez", get(health::livez))
         .route("/readyz", get(health::readyz))
+        // A softphone in a page, and what it speaks SIP over. Both open: a phone signs in for itself.
+        .route("/phone", get(webphone::page))
+        .route("/sip", get(webphone::connect))
+        .route("/look/:file", get(look::file))
         // Phone auto-provisioning (DHCP option 66 target; keeps its own trusted-peer gate).
         .route("/provision/:file", get(provision::provision))
+        .route("/provision/:file/:name", get(provision::organisation_phonebook))
         .merge(console)
         .layer(middleware::from_fn_with_state(state.clone(), count_request))
         // Explicit request-body ceiling (was axum's implicit 2 MiB default). Large enough for a
@@ -279,7 +317,33 @@ pub fn router(state: AppState) -> Router {
         // memory; per-field length caps in the handlers bound the JSON surface more tightly.
         .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
         .layer(TraceLayer::new_for_http())
-        .with_state(state)
+        .with_state(state);
+    // Ahead of the routes, which are chosen by the path.
+    Router::new().fallback_service(tower::util::MapRequest::new(app, guard::plain_path))
+}
+
+/// The cursor of a list request.
+#[derive(serde::Deserialize)]
+struct Cursor {
+    cursor: Option<String>,
+}
+
+/// Around every `/v1` request: turn away a cursor we did not give out, and make a change take
+/// effect on the very next call.
+async fn around_v1(State(state): State<AppState>, req: axum::extract::Request, next: Next) -> Response {
+    if let Ok(Query(c)) = Query::<Cursor>::try_from_uri(req.uri()) {
+        if let Err(e) = crate::store::Position::parse(c.cursor.as_deref()) {
+            return problem::Problem::bad_request(e.to_string()).into_response();
+        }
+    }
+    let changes = req.method() != axum::http::Method::GET;
+    let resp = next.run(req).await;
+    if changes {
+        state.dial_tables.invalidate();
+        state.webhooks.cache.invalidate();
+        state.automations.cache.invalidate();
+    }
+    resp
 }
 
 #[cfg(test)]

@@ -26,6 +26,7 @@ use commos_core::entities::call::Call;
 use commos_core::entities::cdr::Cdr;
 use commos_core::entities::channel::Channel;
 use commos_core::entities::device::Device;
+use commos_core::entities::document::Organisation;
 use commos_core::entities::extension::Extension;
 use commos_core::entities::forwarding::Forwarding;
 use commos_core::entities::message::Message;
@@ -47,7 +48,7 @@ use commos_core::entities::video_room::VideoRoom;
 use commos_core::entities::voicemail::Voicemail;
 use commos_core::entities::webhook::Webhook;
 
-use super::{OutboxRecord, Page, Store, StoreError, Tx};
+use super::{OutboxRecord, Page, Position, Store, StoreError, Tx};
 
 /// Schema, applied idempotently at boot. TEXT ids/timestamps/data; INTEGER versions.
 /// Backward-compatible `IF NOT EXISTS` DDL (CMOS-14-DEP-052).
@@ -115,6 +116,13 @@ pub struct SqliteStore {
 }
 
 impl SqliteStore {
+    /// Whether the file is whole.
+    pub async fn check(&self) -> Result<(), StoreError> {
+        let said: String = sqlx::query_scalar("PRAGMA quick_check(1)").fetch_one(&self.pool).await.map_err(be)?;
+        self.pool.close().await;
+        if said == "ok" { Ok(()) } else { Err(be(said)) }
+    }
+
     /// Open (creating if needed) the database file at `path` and apply the schema.
     /// `path` is a filesystem path such as `commos.db` (an in-memory database is not used
     /// here — the ephemeral test binding is `MemStore`).
@@ -133,6 +141,15 @@ impl SqliteStore {
             .await
             .map_err(be)?;
         sqlx::raw_sql(SCHEMA).execute(&pool).await.map_err(be)?;
+        // A table per type of document.
+        for table in commos_core::entities::document::TABLES {
+            let sql = format!(
+                "CREATE TABLE IF NOT EXISTS {table} (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, version INTEGER NOT NULL, \
+                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL, data TEXT NOT NULL); \
+                 CREATE INDEX IF NOT EXISTS {table}_tenant_id_idx ON {table} (tenant_id, id);"
+            );
+            sqlx::raw_sql(&sql).execute(&pool).await.map_err(be)?;
+        }
         Ok(SqliteStore { pool })
     }
 
@@ -246,33 +263,19 @@ impl SqliteStore {
         limit: usize,
         cursor: Option<String>,
     ) -> Result<Page<T>, StoreError> {
-        // UUIDv7 ids are TEXT that sorts by creation time, so `id > cursor` is a stable keyset.
-        let limit_i = limit as i64;
-        let rows = match cursor {
-            Some(c) => {
-                let sql = format!(
-                    "SELECT id, data FROM {table} WHERE tenant_id = ?1 AND id > ?2 \
-                     ORDER BY id ASC LIMIT ?3"
-                );
-                sqlx::query(&sql)
-                    .bind(tenant.to_string())
-                    .bind(c)
-                    .bind(limit_i)
-                    .fetch_all(&self.pool)
-                    .await
-            }
-            None => {
-                let sql = format!(
-                    "SELECT id, data FROM {table} WHERE tenant_id = ?1 ORDER BY id ASC LIMIT ?2"
-                );
-                sqlx::query(&sql)
-                    .bind(tenant.to_string())
-                    .bind(limit_i)
-                    .fetch_all(&self.pool)
-                    .await
-            }
-        }
-        .map_err(be)?;
+        // UUIDv7 ids are TEXT that sorts by creation time, so comparing them is a stable keyset.
+        let position = Position::parse(cursor.as_deref())?;
+        let (cmp, order, from) = position.sql();
+        let sql = format!(
+            "SELECT id, data FROM {table} WHERE tenant_id = ?1 AND id {cmp} ?2 ORDER BY id {order} LIMIT ?3"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(tenant.to_string())
+            .bind(from.to_string())
+            .bind(limit as i64)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(be)?;
 
         let mut items = Vec::with_capacity(rows.len());
         let mut last_id: Option<String> = None;
@@ -281,7 +284,7 @@ impl SqliteStore {
             items.push(serde_json::from_str(&data).map_err(be)?);
             last_id = Some(r.try_get("id").map_err(be)?);
         }
-        let next_cursor = if items.len() == limit { last_id } else { None };
+        let next_cursor = last_id.filter(|_| items.len() == limit).map(|id| position.next(&id));
         Ok(Page { items, next_cursor })
     }
 }
@@ -325,30 +328,21 @@ impl Store for SqliteStore {
             }
         }
 
-        // Messaging + real-time entities are created at v0 (id collision ⇒ conflict).
         for c in &tx.channels {
             let data = serde_json::to_string(c).map_err(be)?;
-            if Self::insert_v0(&mut dbtx, "channels", &c.base, &data).await? == 0 {
-                return Err(StoreError::VersionConflict { entity: "Channel", id: c.base.id.to_string(), expected: 0 });
-            }
+            Self::upsert(&mut dbtx, "channels", "Channel", &c.base, &data).await?;
         }
         for t in &tx.threads {
             let data = serde_json::to_string(t).map_err(be)?;
-            if Self::insert_v0(&mut dbtx, "threads", &t.base, &data).await? == 0 {
-                return Err(StoreError::VersionConflict { entity: "Thread", id: t.base.id.to_string(), expected: 0 });
-            }
+            Self::upsert(&mut dbtx, "threads", "Thread", &t.base, &data).await?;
         }
         for m in &tx.messages {
             let data = serde_json::to_string(m).map_err(be)?;
-            if Self::insert_v0(&mut dbtx, "messages", &m.base, &data).await? == 0 {
-                return Err(StoreError::VersionConflict { entity: "Message", id: m.base.id.to_string(), expected: 0 });
-            }
+            Self::upsert(&mut dbtx, "messages", "Message", &m.base, &data).await?;
         }
         for v in &tx.video_rooms {
             let data = serde_json::to_string(v).map_err(be)?;
-            if Self::insert_v0(&mut dbtx, "video_rooms", &v.base, &data).await? == 0 {
-                return Err(StoreError::VersionConflict { entity: "VideoRoom", id: v.base.id.to_string(), expected: 0 });
-            }
+            Self::upsert(&mut dbtx, "video_rooms", "VideoRoom", &v.base, &data).await?;
         }
         for p in &tx.presence {
             let data = serde_json::to_string(p).map_err(be)?;
@@ -366,6 +360,9 @@ impl Store for SqliteStore {
         for q in &tx.queues {
             let data = serde_json::to_string(q).map_err(be)?;
             Self::upsert(&mut dbtx, "queues", "Queue", &q.base, &data).await?;
+        }
+        for d in &tx.documents {
+            Self::upsert(&mut dbtx, d.table, d.name, &d.base, &d.data.to_string()).await?;
         }
         for rg in &tx.ring_groups {
             let data = serde_json::to_string(rg).map_err(be)?;
@@ -544,6 +541,36 @@ impl Store for SqliteStore {
     }
     async fn list_ring_groups(&self, tenant: Uuid, limit: usize, cursor: Option<String>) -> Result<Page<RingGroup>, StoreError> {
         self.list("ring_groups", tenant, limit, cursor).await
+    }
+    async fn delete_queue(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
+        self.delete_row("queues", tenant, id).await
+    }
+    async fn get_document(&self, table: &str, tenant: Uuid, id: Uuid) -> Result<Option<serde_json::Value>, StoreError> {
+        self.get_one(table, tenant, id).await
+    }
+    async fn list_documents(
+        &self,
+        table: &str,
+        tenant: Uuid,
+        limit: usize,
+        cursor: Option<String>,
+    ) -> Result<Page<serde_json::Value>, StoreError> {
+        self.list(table, tenant, limit, cursor).await
+    }
+    async fn organisations(&self) -> Result<Vec<Organisation>, StoreError> {
+        let rows = sqlx::query("SELECT data FROM organisations ORDER BY id").fetch_all(&self.pool).await.map_err(be)?;
+        rows.iter().map(|r| serde_json::from_str(r.try_get("data").map_err(be)?).map_err(be)).collect()
+    }
+    async fn copy_to(&self, file: &std::path::Path) -> Result<bool, StoreError> {
+        // Consistent, compacted, and nobody has to wait for it.
+        sqlx::query("VACUUM INTO ?1").bind(file.to_string_lossy()).execute(&self.pool).await.map_err(be)?;
+        Ok(true)
+    }
+    async fn delete_document(&self, table: &str, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
+        self.delete_row(table, tenant, id).await
+    }
+    async fn delete_call_flow(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
+        self.delete_row("call_flows", tenant, id).await
     }
     async fn delete_ring_group(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
         self.delete_row("ring_groups", tenant, id).await

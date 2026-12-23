@@ -33,6 +33,27 @@ const CAP_DIAL_INTERNATIONAL: &str = "calls.dial.international";
 const EMERGENCY_NUMBERS: &[&str] =
     &["911", "112", "999", "000", "111", "119", "110", "108", "118"];
 
+/// The numbers that reach the emergency services from a home country, dialled as they are. These
+/// win over everything, including an extension with the same number. [`EMERGENCY_NUMBERS`] is wider
+/// but only applies where nothing here is called that: `110` is the police in Japan and a hotel
+/// room everywhere else.
+pub fn national_emergency_numbers(default_country_code: &str) -> &'static [&'static str] {
+    match default_country_code.trim().trim_start_matches('+') {
+        "1" => &["911"],
+        "44" => &["999", "112"],
+        "61" => &["000", "112"],
+        "64" => &["111", "112"],
+        "81" => &["110", "119"],
+        "86" => &["110", "119", "120"],
+        "82" => &["112", "119"],
+        "65" => &["995", "999"],
+        "852" => &["999", "112"],
+        "52" => &["911"],
+        "55" => &["190", "192", "193"],
+        _ => &["112"],
+    }
+}
+
 /// Coarse destination classification used to pick a policy rule. Ordered by escalating
 /// fraud/regulatory sensitivity in spirit, though evaluation order (not this order) is
 /// what [`evaluate`] applies.
@@ -70,7 +91,7 @@ pub fn classify(to_ref: &str, default_country_code: &str) -> DestinationClass {
     }
 
     // 2. Internal / on-net: no E.164 normalisation exists for it.
-    if dialplan::is_internal(to_ref) {
+    if dialplan::is_internal(to_ref, default_country_code) {
         return DestinationClass::Internal;
     }
 

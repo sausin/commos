@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://commos.dev/schemas/entities/Certificate.schema.json",
+  "title": "Certificate",
+  "description": "A certificate issued by the platform's own authority (CMOS-09-SEC-060). Its private key is a secret, named by reference only (CMOS-09-SEC-061).",
+  "allOf": [
+    {
+      "$ref": "https://commos.dev/schemas/common.schema.json#/$defs/EntityBase"
+    }
+  ],
+  "properties": {
+    "subject": {
+      "type": "string",
+      "minLength": 1
+    },
+    "names": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The host names and addresses it is good for."
+    },
+    "purpose": {
+      "type": "string",
+      "enum": [
+        "SERVER",
+        "DEVICE",
+        "SERVICE"
+      ]
+    },
+    "state": {
+      "type": "string",
+      "enum": [
+        "ACTIVE",
+        "REVOKED"
+      ]
+    },
+    "serial": {
+      "type": "string"
+    },
+    "fingerprint": {
+      "type": "string",
+      "description": "SHA-256 of the certificate, in hexadecimal."
+    },
+    "not_before": {
+      "$ref": "https://commos.dev/schemas/common.schema.json#/$defs/Timestamp"
+    },
+    "not_after": {
+      "$ref": "https://commos.dev/schemas/common.schema.json#/$defs/Timestamp"
+    },
+    "key_ref": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9+.-]*://.+"
+    },
+    "chain": {
+      "type": "string",
+      "description": "The certificate and its authority's, PEM."
+    }
+  },
+  "required": [
+    "subject",
+    "serial",
+    "fingerprint",
+    "not_before",
+    "not_after",
+    "key_ref"
+  ]
+}

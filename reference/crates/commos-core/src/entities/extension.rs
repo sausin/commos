@@ -21,6 +21,18 @@ pub struct Extension {
     pub route_id: Uuid,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// The phone does not ring; callers are treated as if nobody answered.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub do_not_disturb: bool,
+    /// The phone that is set up as this extension: 12 lowercase hex digits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
+    /// Left out of the directory phones show.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unlisted: bool,
+    /// Numbers the phone's own keys show the state of, and call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub watches: Vec<String>,
 }
 
 impl Extension {
@@ -32,13 +44,48 @@ impl Extension {
             number: number.into(),
             route_id,
             label: None,
+            do_not_disturb: false,
+            mac: None,
+            unlisted: false,
+            watches: Vec::new(),
         }
     }
+
+    /// The MAC of the phone set up as this extension. Setup once kept it as the label.
+    pub fn phone_mac(&self) -> Option<&str> {
+        self.mac.as_deref().or(self.label.as_deref().filter(|l| is_mac(l)))
+    }
+
+    /// What people call it, if it has a name.
+    pub fn name(&self) -> Option<&str> {
+        self.label.as_deref().map(str::trim).filter(|l| !l.is_empty() && !is_mac(l))
+    }
+
+    /// Give it a name, keeping hold of the phone.
+    pub fn rename(&mut self, label: Option<String>) {
+        self.mac = self.phone_mac().map(str::to_string);
+        self.label = label;
+    }
+}
+
+fn is_mac(s: &str) -> bool {
+    s.len() == 12 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renaming_keeps_the_phone() {
+        let mut e = Extension::new(Uuid::now_v7(), "101", Uuid::now_v7());
+        e.label = Some("001565aabbcc".into()); // as setup used to leave it
+        assert_eq!((e.name(), e.phone_mac()), (None, Some("001565aabbcc")));
+        e.rename(Some("Front desk".into()));
+        assert_eq!((e.name(), e.phone_mac()), (Some("Front desk"), Some("001565aabbcc")));
+        e.rename(None);
+        assert_eq!(e.phone_mac(), Some("001565aabbcc"));
+    }
 
     #[test]
     fn new_starts_v0() {

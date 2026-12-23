@@ -10,7 +10,7 @@
 //! plane costs the arm64 cross-build nothing. The maths is validated against the RFC 3711
 //! Appendix B.3 key-derivation test vectors (see the tests).
 //!
-//! **Scope.** One crypto suite (the ubiquitous 80-bit-tag AES-CM), SRTP for RTP (SRTCP is not
+//! **Scope.** Two crypto suites (the ubiquitous 80-bit-tag AES-CM and, for browsers, AES-GCM), SRTP for RTP (SRTCP is not
 //! encrypted — CommOS sends no compound RTCP on these paths), and key-derivation-rate 0 (one
 //! session key per master key, as SDES always uses). The 48-bit packet index is tracked per
 //! stream with the RFC 3711 Appendix roll-over-counter estimation.
@@ -89,11 +89,53 @@ impl SessionKeys {
 /// end's advertised key). [`protect`](Self::protect) and [`unprotect`](Self::unprotect) each
 /// advance this stream's index state.
 pub struct SrtpContext {
+    suite: Suite,
+    /// State of the stream being processed now.
+    cur: StreamState,
+    /// The other streams this key has carried recently, by SSRC. A leg's audio source changes when
+    /// hold music starts or a call is transferred, and each SSRC has its own index (RFC 3711
+    /// §3.2.3): sharing one would reject the new stream or, worse, reuse keystream.
+    others: Vec<StreamState>,
+}
+
+/// A crypto suite, keyed. The common one is kept in place, not behind a pointer: it runs on every packet.
+#[allow(clippy::large_enum_variant)]
+enum Suite {
+    /// AES in counter mode, authenticated with HMAC-SHA1: what phones and carriers use.
+    Cm(AesCm),
+    /// AES-GCM (RFC 7714), which browsers prefer.
+    Gcm(Box<Gcm>),
+}
+
+struct AesCm {
     /// AES with the session encryption key already expanded.
     cipher: aes::Aes128,
     session_salt: [u8; MASTER_SALT_LEN],
     /// HMAC-SHA1 already keyed with the session authentication key; cloned per packet.
     mac: HmacSha1,
+}
+
+struct Gcm {
+    cipher: GcmCipher,
+    salt: [u8; GCM_SALT_LEN],
+}
+
+enum GcmCipher {
+    Aes128(aes_gcm::Aes128Gcm),
+    Aes256(aes_gcm::Aes256Gcm),
+}
+
+/// Master and session salt length for AES-GCM.
+pub const GCM_SALT_LEN: usize = 12;
+const GCM_TAG_LEN: usize = 16;
+
+/// Most streams remembered per key besides the current one.
+const MAX_OTHER_STREAMS: usize = 7;
+
+/// Index and anti-replay state of one SSRC.
+#[derive(Clone, Copy, Default)]
+struct StreamState {
+    ssrc: [u8; 4],
     /// Roll-over counter: the high 32 bits of the 48-bit packet index.
     roc: u32,
     /// Highest sequence number seen so far (for the RFC 3711 Appendix index estimation).
@@ -108,59 +150,7 @@ pub struct SrtpContext {
     replay_started: bool,
 }
 
-impl SrtpContext {
-    /// Derive the session keys for a stream from its SDES master key + salt (RFC 3711 §4.3).
-    pub fn new(master_key: &[u8; MASTER_KEY_LEN], master_salt: &[u8; MASTER_SALT_LEN]) -> Self {
-        let SessionKeys { session_key, session_salt, auth_key } =
-            SessionKeys::derive(master_key, master_salt);
-        SrtpContext {
-            cipher: aes::Aes128::new(&session_key.into()),
-            session_salt,
-            mac: <HmacSha1 as Mac>::new_from_slice(&auth_key).expect("hmac key"),
-            roc: 0,
-            s_l: 0,
-            started: false,
-            replay_top: 0,
-            replay_mask: 0,
-            replay_started: false,
-        }
-    }
-
-    /// Build the AES-CM keystream IV for one packet (RFC 3711 §4.1.1):
-    /// `iv = (salt << 16) XOR (ssrc << 64) XOR (index << 16)`, as a 128-bit counter block.
-    fn keystream_iv(&self, ssrc: [u8; 4], index: u64) -> [u8; 16] {
-        let mut iv = [0u8; 16];
-        iv[..MASTER_SALT_LEN].copy_from_slice(&self.session_salt);
-        for i in 0..4 {
-            iv[4 + i] ^= ssrc[i];
-        }
-        // The 48-bit index (ROC || SEQ) lands in octets 8..14.
-        let idx = index.to_be_bytes(); // 8 bytes; the low 6 are the 48-bit index
-        for i in 0..6 {
-            iv[8 + i] ^= idx[2 + i];
-        }
-        iv
-    }
-
-    /// XOR one packet's keystream over `payload` (encrypts and decrypts alike).
-    fn apply_keystream(&self, ssrc: [u8; 4], index: u64, payload: &mut [u8]) {
-        let iv = self.keystream_iv(ssrc, index);
-        let core = Aes128CtrCore::inner_iv_init(&self.cipher, &iv.into());
-        StreamCipherCoreWrapper::from_core(core).apply_keystream(payload);
-    }
-
-    /// The authentication tag over `portion` (header || encrypted payload) with the roll-over
-    /// counter appended, truncated to [`AUTH_TAG_LEN`] (RFC 3711 §4.2).
-    fn auth_tag(&self, portion: &[u8], roc: u32) -> [u8; AUTH_TAG_LEN] {
-        let mut mac = self.mac.clone();
-        mac.update(portion);
-        mac.update(&roc.to_be_bytes());
-        let full = mac.finalize().into_bytes();
-        let mut tag = [0u8; AUTH_TAG_LEN];
-        tag.copy_from_slice(&full[..AUTH_TAG_LEN]);
-        tag
-    }
-
+impl StreamState {
     /// The 48-bit packet index for a received/sent `seq`, and the resulting roll-over counter,
     /// using the RFC 3711 Appendix estimation. Does not mutate state (the caller commits it only
     /// after authentication succeeds).
@@ -233,60 +223,255 @@ impl SrtpContext {
             }
         }
     }
+}
+
+impl SrtpContext {
+    /// Derive the session keys for a stream from its SDES master key + salt (RFC 3711 §4.3).
+    pub fn new(master_key: &[u8; MASTER_KEY_LEN], master_salt: &[u8; MASTER_SALT_LEN]) -> Self {
+        let SessionKeys { session_key, session_salt, auth_key } =
+            SessionKeys::derive(master_key, master_salt);
+        Self::with(Suite::Cm(AesCm {
+            cipher: aes::Aes128::new(&session_key.into()),
+            session_salt,
+            mac: <HmacSha1 as Mac>::new_from_slice(&auth_key).expect("hmac key"),
+        }))
+    }
+
+    /// The same for AES-GCM, with a master key of 16 or 32 bytes (RFC 7714 §11).
+    #[cfg_attr(not(feature = "tls"), allow(dead_code))]
+    pub fn gcm(master_key: &[u8], master_salt: &[u8; GCM_SALT_LEN]) -> Self {
+        Self::with(Suite::Gcm(Box::new(Gcm::derive(master_key, master_salt))))
+    }
+
+    fn with(suite: Suite) -> Self {
+        SrtpContext { suite, cur: StreamState::default(), others: Vec::new() }
+    }
+
+    /// Carry on with a new master key, if it is one: streams keep their place unless the key really
+    /// changed.
+    pub fn rekey(&mut self, key_salt: &[u8; KEY_SALT_LEN]) {
+        let (key, salt) = split_key_salt(key_salt);
+        let fresh = SrtpContext::new(&key, &salt);
+        if let (Suite::Cm(new), Suite::Cm(old)) = (&fresh.suite, &self.suite) {
+            if new.session_salt != old.session_salt {
+                *self = fresh;
+            }
+        }
+    }
+
+    /// Make `ssrc`'s state current. A single comparison while the stream does not change.
+    fn select(&mut self, ssrc: [u8; 4]) {
+        if self.cur.ssrc == ssrc {
+            return;
+        }
+        let next = match self.others.iter().position(|s| s.ssrc == ssrc) {
+            Some(i) => self.others.swap_remove(i),
+            None => StreamState { ssrc, ..Default::default() },
+        };
+        let prev = std::mem::replace(&mut self.cur, next);
+        if prev.started {
+            if self.others.len() == MAX_OTHER_STREAMS {
+                self.others.remove(0);
+            }
+            self.others.push(prev);
+        }
+    }
 
     /// Encrypt-and-authenticate one plaintext RTP packet into an SRTP packet
     /// (`header || AES-CM(payload) || tag`). Returns `None` if `rtp` is not a well-formed RTP
     /// packet. Advances this (sending) stream's index state.
+    #[cfg(test)]
     pub fn protect(&mut self, rtp: &[u8]) -> Option<Vec<u8>> {
-        let header_len = rtp_header_len(rtp)?;
-        let ssrc: [u8; 4] = rtp[8..12].try_into().ok()?;
+        let mut out = Vec::new();
+        self.protect_into(rtp, &mut out).then_some(out)
+    }
+
+    /// [`Self::protect`] into a reused buffer, so the relay does not allocate per packet.
+    pub fn protect_into(&mut self, rtp: &[u8], out: &mut Vec<u8>) -> bool {
+        let Some(header_len) = rtp_header_len(rtp) else { return false };
+        let ssrc = [rtp[8], rtp[9], rtp[10], rtp[11]];
         let seq = u16::from_be_bytes([rtp[2], rtp[3]]);
-        let (index, v) = self.estimate_index(seq);
+        self.select(ssrc);
+        let (index, v) = self.cur.estimate_index(seq);
 
-        // Sized for the tag up front so appending it never reallocates.
-        let mut out = Vec::with_capacity(rtp.len() + AUTH_TAG_LEN);
+        out.clear();
+        out.reserve(rtp.len() + GCM_TAG_LEN);
         out.extend_from_slice(rtp);
-        self.apply_keystream(ssrc, index, &mut out[header_len..]);
-        // Authenticate header || ciphertext (with ROC), append the 80-bit tag.
-        let tag = self.auth_tag(&out, (index >> 16) as u32);
-        out.extend_from_slice(&tag);
+        match &self.suite {
+            Suite::Cm(s) => {
+                s.apply_keystream(ssrc, index, &mut out[header_len..]);
+                // Authenticate header || ciphertext (with ROC), append the 80-bit tag.
+                let tag = s.auth_tag(out, (index >> 16) as u32);
+                out.extend_from_slice(&tag);
+            }
+            Suite::Gcm(s) => {
+                let (header, payload) = out.split_at_mut(header_len);
+                let Some(tag) = s.seal(s.nonce(ssrc, index), header, payload) else { return false };
+                out.extend_from_slice(&tag);
+            }
+        }
 
-        self.commit(seq, v);
-        Some(out)
+        self.cur.commit(seq, v);
+        true
     }
 
     /// Verify-and-decrypt one SRTP packet back to plaintext RTP. Returns `None` if the packet is
     /// malformed or the authentication tag does not verify (a forged/corrupt packet is dropped).
     /// Advances this (receiving) stream's index state only on success.
+    #[cfg(test)]
     pub fn unprotect(&mut self, srtp: &[u8]) -> Option<Vec<u8>> {
-        if srtp.len() < AUTH_TAG_LEN {
-            return None;
-        }
-        let body_len = srtp.len() - AUTH_TAG_LEN;
-        let body = &srtp[..body_len];
-        let tag = &srtp[body_len..];
-        let header_len = rtp_header_len(body)?;
-        let ssrc: [u8; 4] = body[8..12].try_into().ok()?;
-        let seq = u16::from_be_bytes([body[2], body[3]]);
-        let (index, v) = self.estimate_index(seq);
+        let mut buf = srtp.to_vec();
+        let n = self.unprotect_in_place(&mut buf)?;
+        buf.truncate(n);
+        Some(buf)
+    }
 
-        // Constant-time tag comparison before touching the ciphertext.
-        let expected = self.auth_tag(body, (index >> 16) as u32);
-        if !constant_time_eq(&expected, tag) {
-            return None;
+    /// [`Self::unprotect`] in the receive buffer itself; returns the plaintext length.
+    pub fn unprotect_in_place(&mut self, srtp: &mut [u8]) -> Option<usize> {
+        let tag_len = match self.suite {
+            Suite::Cm(_) => AUTH_TAG_LEN,
+            Suite::Gcm(_) => GCM_TAG_LEN,
+        };
+        let body_len = srtp.len().checked_sub(tag_len)?;
+        let (body, tag) = srtp.split_at_mut(body_len);
+        let header_len = rtp_header_len(body)?;
+        let ssrc = [body[8], body[9], body[10], body[11]];
+        let seq = u16::from_be_bytes([body[2], body[3]]);
+        // An unauthenticated packet must not disturb the current stream, so look its state up
+        // without switching to it.
+        let state = if self.cur.ssrc == ssrc {
+            self.cur
+        } else {
+            self.others.iter().find(|s| s.ssrc == ssrc).copied().unwrap_or_default()
+        };
+        let (index, v) = state.estimate_index(seq);
+
+        match &self.suite {
+            // Constant-time tag comparison before touching the ciphertext.
+            Suite::Cm(s) => {
+                if !constant_time_eq(&s.auth_tag(body, (index >> 16) as u32), tag) {
+                    return None;
+                }
+            }
+            Suite::Gcm(s) => {
+                let (header, payload) = body.split_at_mut(header_len);
+                if !s.open(s.nonce(ssrc, index), header, payload, tag) {
+                    return None;
+                }
+            }
         }
+        self.select(ssrc);
 
         // Anti-replay (RFC 3711 §3.3.2): drop a replayed or too-old (but validly-tagged) packet so
         // a captured frame cannot be re-injected. Checked only after the tag verifies.
-        if !self.replay_admit(index) {
+        if !self.cur.replay_admit(index) {
             return None;
         }
 
-        let mut out = body.to_vec();
-        self.apply_keystream(ssrc, index, &mut out[header_len..]);
+        if let Suite::Cm(s) = &self.suite {
+            s.apply_keystream(ssrc, index, &mut body[header_len..]);
+        }
+        self.cur.commit(seq, v);
+        Some(body_len)
+    }
+}
 
-        self.commit(seq, v);
-        Some(out)
+impl AesCm {
+    /// Build the AES-CM keystream IV for one packet (RFC 3711 §4.1.1):
+    /// `iv = (salt << 16) XOR (ssrc << 64) XOR (index << 16)`, as a 128-bit counter block.
+    fn keystream_iv(&self, ssrc: [u8; 4], index: u64) -> [u8; 16] {
+        let mut iv = [0u8; 16];
+        iv[..MASTER_SALT_LEN].copy_from_slice(&self.session_salt);
+        for i in 0..4 {
+            iv[4 + i] ^= ssrc[i];
+        }
+        // The 48-bit index (ROC || SEQ) lands in octets 8..14.
+        let idx = index.to_be_bytes(); // 8 bytes; the low 6 are the 48-bit index
+        for i in 0..6 {
+            iv[8 + i] ^= idx[2 + i];
+        }
+        iv
+    }
+
+    /// XOR one packet's keystream over `payload` (encrypts and decrypts alike).
+    fn apply_keystream(&self, ssrc: [u8; 4], index: u64, payload: &mut [u8]) {
+        let iv = self.keystream_iv(ssrc, index);
+        let core = Aes128CtrCore::inner_iv_init(&self.cipher, &iv.into());
+        StreamCipherCoreWrapper::from_core(core).apply_keystream(payload);
+    }
+
+    /// The authentication tag over `portion` (header || encrypted payload) with the roll-over
+    /// counter appended, truncated to [`AUTH_TAG_LEN`] (RFC 3711 §4.2).
+    fn auth_tag(&self, portion: &[u8], roc: u32) -> [u8; AUTH_TAG_LEN] {
+        let mut mac = self.mac.clone();
+        mac.update(portion);
+        mac.update(&roc.to_be_bytes());
+        let full = mac.finalize().into_bytes();
+        let mut tag = [0u8; AUTH_TAG_LEN];
+        tag.copy_from_slice(&full[..AUTH_TAG_LEN]);
+        tag
+    }
+}
+
+impl Gcm {
+    fn derive(master_key: &[u8], master_salt: &[u8; GCM_SALT_LEN]) -> Gcm {
+        // The same derivation as for AES-CM, with the salt padded to that one's length.
+        let mut padded = [0u8; MASTER_SALT_LEN];
+        padded[..GCM_SALT_LEN].copy_from_slice(master_salt);
+        let fill = |label, out: &mut [u8]| match master_key.try_into() {
+            Ok(k) => prf_fill(k, kdf_iv(&padded, label), out),
+            Err(_) => {
+                let iv = kdf_iv(&padded, label);
+                ctr::Ctr128BE::<aes::Aes256>::new_from_slices(master_key, &iv)
+                    .expect("a key of 16 or 32 bytes")
+                    .apply_keystream(out);
+            }
+        };
+        let (mut key, mut salt) = (vec![0u8; master_key.len()], [0u8; GCM_SALT_LEN]);
+        fill(LABEL_ENC, &mut key);
+        fill(LABEL_SALT, &mut salt);
+        Gcm::keyed(&key, salt)
+    }
+
+    /// With session keys.
+    fn keyed(key: &[u8], salt: [u8; GCM_SALT_LEN]) -> Gcm {
+        use aes_gcm::KeyInit;
+        let cipher = match key.len() {
+            16 => GcmCipher::Aes128(aes_gcm::Aes128Gcm::new_from_slice(key).expect("16 bytes")),
+            _ => GcmCipher::Aes256(aes_gcm::Aes256Gcm::new_from_slice(key).expect("32 bytes")),
+        };
+        Gcm { cipher, salt }
+    }
+
+    /// RFC 7714 §8.1: `(0, 0, SSRC, ROC, SEQ) XOR salt`.
+    fn nonce(&self, ssrc: [u8; 4], index: u64) -> [u8; GCM_SALT_LEN] {
+        let mut iv = self.salt;
+        let idx = index.to_be_bytes();
+        for (b, x) in iv[2..].iter_mut().zip(ssrc.iter().chain(&idx[2..])) {
+            *b ^= x;
+        }
+        iv
+    }
+
+    fn seal(&self, nonce: [u8; GCM_SALT_LEN], header: &[u8], payload: &mut [u8]) -> Option<[u8; GCM_TAG_LEN]> {
+        use aes_gcm::AeadInOut;
+        let nonce = nonce.into();
+        let tag = match &self.cipher {
+            GcmCipher::Aes128(c) => c.encrypt_inout_detached(&nonce, header, payload.into()),
+            GcmCipher::Aes256(c) => c.encrypt_inout_detached(&nonce, header, payload.into()),
+        };
+        Some(tag.ok()?.into())
+    }
+
+    /// Decrypt `payload` in place, if `tag` says that it and `header` are genuine.
+    fn open(&self, nonce: [u8; GCM_SALT_LEN], header: &[u8], payload: &mut [u8], tag: &[u8]) -> bool {
+        use aes_gcm::AeadInOut;
+        let (nonce, Ok(tag)) = (nonce.into(), <[u8; GCM_TAG_LEN]>::try_from(tag)) else { return false };
+        let done = match &self.cipher {
+            GcmCipher::Aes128(c) => c.decrypt_inout_detached(&nonce, header, payload.into(), &tag.into()),
+            GcmCipher::Aes256(c) => c.decrypt_inout_detached(&nonce, header, payload.into(), &tag.into()),
+        };
+        done.is_ok()
     }
 }
 
@@ -466,6 +651,42 @@ mod tests {
             let protected = send.protect(&clear).unwrap();
             assert_eq!(recv.unprotect(&protected).unwrap(), clear);
         }
-        assert_eq!(recv.roc, 1, "ROC should have rolled over once");
+        assert_eq!(recv.cur.roc, 1, "ROC should have rolled over once");
+    }
+
+    /// RFC 7714 §16.1.1.
+    #[test]
+    fn gcm_matches_the_published_example() {
+        let mut key = [0u8; 16];
+        key.iter_mut().enumerate().for_each(|(i, b)| *b = i as u8);
+        let gcm = Gcm::keyed(&key, *b"Quid pro quo");
+        let header = [0x80, 0x40, 0xf1, 0x7b, 0x80, 0x41, 0xf8, 0xd3, 0x55, 0x01, 0xa0, 0xb2];
+        let nonce = gcm.nonce([0x55, 0x01, 0xa0, 0xb2], 0xf17b);
+        assert_eq!(nonce, [0x51, 0x75, 0x3c, 0x65, 0x80, 0xc2, 0x72, 0x6f, 0x20, 0x71, 0x84, 0x14]);
+        let mut text = *b"Gallia est omnis divisa in partes tres";
+        let tag = gcm.seal(nonce, &header, &mut text).unwrap();
+        assert_eq!(text[..8], [0xf2, 0x4d, 0xe3, 0xa3, 0xfb, 0x34, 0xde, 0x6c]);
+        assert_eq!(tag, [0x89, 0x9d, 0x7f, 0x27, 0xbe, 0xb1, 0x6a, 0x91, 0x52, 0xcf, 0x76, 0x5e, 0xe4, 0x39, 0x0c, 0xce]);
+        assert!(gcm.open(nonce, &header, &mut text, &tag));
+        assert_eq!(&text, b"Gallia est omnis divisa in partes tres");
+    }
+
+    #[test]
+    fn gcm_protects_as_aes_cm_does() {
+        for key in [&[7u8; 16][..], &[7u8; 32]] {
+            let (mut tx, mut rx) = (SrtpContext::gcm(key, &[9; 12]), SrtpContext::gcm(key, &[9; 12]));
+            for seq in [65534u16, 65535, 0, 1] {
+                let mut p = vec![0x80, 0, 0, 0, 0, 0, 0, 1, 1, 2, 3, 4];
+                p[2..4].copy_from_slice(&seq.to_be_bytes());
+                p.extend_from_slice(b"some audio");
+                let sent = tx.protect(&p).unwrap();
+                assert_eq!(sent.len(), p.len() + 16);
+                let mut forged = sent.clone();
+                forged[14] ^= 1;
+                assert!(rx.unprotect(&forged).is_none());
+                assert_eq!(rx.unprotect(&sent).unwrap(), p);
+                assert!(rx.unprotect(&sent).is_none(), "a replay");
+            }
+        }
     }
 }

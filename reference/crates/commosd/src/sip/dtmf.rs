@@ -8,7 +8,7 @@
 //!   signalling-path fallback some phones use.
 //!
 //! A single key-press is transmitted as a *burst* of RTP events (one every packet interval,
-//! the last three with the End bit). [`DtmfCollector`] debounces that burst into exactly one
+//! the last three with the End bit). [`Keys`] makes that burst exactly one
 //! digit, so callers see one digit per press.
 
 /// The dynamic RTP payload type this reference advertises for `telephone-event/8000`.
@@ -62,37 +62,24 @@ pub fn decode_telephone_event(packet: &[u8], pt: u8) -> Option<TelephoneEvent> {
     })
 }
 
-/// Debounces a burst of telephone-event packets into one digit per key-press.
-///
-/// A press produces many RTP packets carrying the same `event`; this emits the digit once, at
-/// the *start* of a new event, and re-arms on the End packet so the same key pressed again is
-/// captured. Feed every telephone-event you decode; act on each `Some(char)`.
+/// Tells key presses apart. One press is many packets carrying the same event and RTP timestamp, the
+/// last of them sent three times, so this belongs to the party's audio and outlives any one question
+/// they are asked: the rest of a press must not answer the next.
 #[derive(Default)]
-pub struct DtmfCollector {
-    /// The event currently in progress (already emitted), or `None` between events.
-    active: Option<u8>,
+pub struct Keys {
+    /// The press heard last: its event, timestamp, and whether it is over.
+    last: Option<(u8, u32, bool)>,
 }
 
-impl DtmfCollector {
-    pub fn new() -> Self {
-        DtmfCollector::default()
-    }
-
-    /// Feed one decoded telephone-event; returns the digit exactly once per key-press (on the
-    /// first packet of a new event), else `None`.
-    pub fn push(&mut self, ev: TelephoneEvent) -> Option<char> {
-        let digit = if self.active != Some(ev.event) {
-            // A new event begins → emit its digit once.
-            self.active = Some(ev.event);
-            event_to_digit(ev.event)
-        } else {
-            None
-        };
-        if ev.end {
-            // Event finished; re-arm so a repeat of the same digit is captured next time.
-            self.active = None;
-        }
-        digit
+impl Keys {
+    /// The key that an RTP packet begins the press of, if it does.
+    pub fn pressed(&mut self, packet: &[u8], pt: u8) -> Option<char> {
+        let ev = decode_telephone_event(packet, pt)?;
+        let ts = u32::from_be_bytes(packet.get(4..8)?.try_into().ok()?);
+        // Some phones wrongly advance the timestamp during a press.
+        let same = self.last.is_some_and(|(e, t, over)| e == ev.event && (t == ts || !over));
+        self.last = Some((ev.event, ts, ev.end));
+        (!same).then(|| event_to_digit(ev.event)).flatten()
     }
 }
 
@@ -174,26 +161,21 @@ mod tests {
     }
 
     #[test]
-    fn collector_emits_one_digit_per_burst() {
-        let mut c = DtmfCollector::new();
-        // A "7" key-press: several packets, the last with End.
-        let digits: Vec<char> = [false, false, false, true]
-            .into_iter()
-            .filter_map(|end| c.push(TelephoneEvent { event: 7, end, duration: 160 }))
-            .collect();
-        assert_eq!(digits, vec!['7'], "exactly one digit per key-press burst");
-
-        // The same digit pressed again after End is captured again.
-        assert_eq!(c.push(TelephoneEvent { event: 7, end: false, duration: 160 }), Some('7'));
-    }
-
-    #[test]
-    fn collector_handles_distinct_consecutive_digits() {
-        let mut c = DtmfCollector::new();
-        assert_eq!(c.push(TelephoneEvent { event: 1, end: false, duration: 0 }), Some('1'));
-        assert_eq!(c.push(TelephoneEvent { event: 1, end: true, duration: 320 }), None);
-        assert_eq!(c.push(TelephoneEvent { event: 2, end: false, duration: 0 }), Some('2'));
-        assert_eq!(c.push(TelephoneEvent { event: 2, end: true, duration: 320 }), None);
+    fn a_press_counts_once_however_often_it_is_sent() {
+        let mut keys = Keys::default();
+        let mut heard = String::new();
+        let mut send = |event, end, ts: u32| {
+            let mut p = te_packet(101, event, end, 160);
+            p[4..8].copy_from_slice(&ts.to_be_bytes());
+            heard.extend(keys.pressed(&p, 101));
+        };
+        for (event, ts) in [(7, 100), (7, 900), (1, 1700)] {
+            [false, false, true, true, true].into_iter().for_each(|end| send(event, end, ts));
+        }
+        send(1, false, 5000);
+        send(1, false, 5160); // wrongly advanced
+        send(1, true, 5320);
+        assert_eq!(heard, "7711");
     }
 
     #[test]

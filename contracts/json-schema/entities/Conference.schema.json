@@ -19,6 +19,10 @@
         "ENDED"
       ]
     },
+    "pin": {
+      "type": "string",
+      "pattern": "^[0-9]{4,12}$"
+    },
     "participants": {
       "type": "array",
       "items": {

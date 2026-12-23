@@ -21,7 +21,7 @@ use crate::control::provisioning::{
 use crate::state::AppState;
 
 /// Map a provisioning-service error onto the right Problem status.
-fn prob(e: ProvisioningError) -> Problem {
+pub(super) fn prob(e: ProvisioningError) -> Problem {
     match e {
         ProvisioningError::NotFound => Problem::not_found("no such entity"),
         ProvisioningError::IllegalState(m) => {
@@ -218,7 +218,9 @@ pub async fn deactivate_user(
     admin: AdminContext,
     Path(i): Path<String>,
 ) -> Result<Json<User>, Problem> {
-    Ok(Json(st.provisioning.deactivate_user(admin.tenant_id, id(&i)?).await.map_err(prob)?))
+    let user = st.provisioning.deactivate_user(admin.tenant_id, id(&i)?).await.map_err(prob)?;
+    st.identities.revoke(admin.tenant_id, user.base.id).await;
+    Ok(Json(user))
 }
 
 #[derive(Deserialize, Default)]
@@ -233,7 +235,9 @@ pub async fn suspend_user(
     body: Option<Json<ReasonBody>>,
 ) -> Result<Json<User>, Problem> {
     let reason = body.and_then(|Json(b)| b.reason);
-    Ok(Json(st.provisioning.suspend_user(admin.tenant_id, id(&i)?, reason).await.map_err(prob)?))
+    let user = st.provisioning.suspend_user(admin.tenant_id, id(&i)?, reason).await.map_err(prob)?;
+    st.identities.revoke(admin.tenant_id, user.base.id).await;
+    Ok(Json(user))
 }
 
 /// `DELETE /v1/users/{id}` — soft-delete (deactivate); deletion is a state transition.
@@ -242,7 +246,9 @@ pub async fn delete_user(
     admin: AdminContext,
     Path(i): Path<String>,
 ) -> Result<Json<User>, Problem> {
-    Ok(Json(st.provisioning.deactivate_user(admin.tenant_id, id(&i)?).await.map_err(prob)?))
+    let user = st.provisioning.deactivate_user(admin.tenant_id, id(&i)?).await.map_err(prob)?;
+    st.identities.revoke(admin.tenant_id, user.base.id).await;
+    Ok(Json(user))
 }
 
 // ----- Devices -----
@@ -391,6 +397,9 @@ pub struct PatchExtensionBody {
     pub number: Option<String>,
     pub label: Option<String>,
     pub destination_ref: Option<String>,
+    pub do_not_disturb: Option<bool>,
+    pub unlisted: Option<bool>,
+    pub watches: Option<Vec<String>>,
 }
 /// `PATCH /v1/extensions/{id}`
 pub async fn patch_extension(
@@ -404,7 +413,14 @@ pub async fn patch_extension(
         .update_extension(
             admin.tenant_id,
             id(&i)?,
-            ExtensionPatch { number: b.number, label: b.label, destination_ref: b.destination_ref },
+            ExtensionPatch {
+                number: b.number,
+                label: b.label,
+                destination_ref: b.destination_ref,
+                do_not_disturb: b.do_not_disturb,
+                unlisted: b.unlisted,
+                watches: b.watches,
+            },
         )
         .await
         .map_err(prob)?;
@@ -470,4 +486,83 @@ pub async fn delete_route(
 ) -> Result<StatusCode, Problem> {
     st.provisioning.delete_route(admin.tenant_id, id(&i)?).await.map_err(prob)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// What to type into a phone or app that is set up by hand.
+#[derive(Serialize)]
+pub struct SipLogin {
+    pub server: String,
+    /// Where to send everything, if that is not where the server's name leads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outbound_proxy: Option<String>,
+    pub username: String,
+    pub password: String,
+    /// The port to open `/phone` on over HTTPS, to call from a web browser instead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub https_port: Option<u16>,
+}
+
+/// What a check-out cleared.
+#[derive(Serialize)]
+pub struct CheckedOut {
+    pub voicemails: usize,
+    pub forwardings: usize,
+}
+
+/// `POST /v1/extensions/{id}/check-out` (admin): the guest has left. Their messages are deleted for
+/// good, and forwarding and do-not-disturb are turned off, so none of it is there for the next one.
+/// Call records are kept: they are what the bill was made from.
+pub async fn check_out(
+    State(st): State<AppState>,
+    admin: AdminContext,
+    Path(i): Path<String>,
+) -> Result<Json<CheckedOut>, Problem> {
+    let tenant = admin.tenant_id;
+    let ext = st.store.get_extension(tenant, id(&i)?).await.map_err(|e| Problem::internal(e.to_string()))?;
+    let ext = ext.ok_or_else(|| Problem::not_found("no such extension"))?;
+    let failed = |e: String| Problem::internal(format!("not everything was cleared; try again: {e}"));
+    let messages = st.voicemails.list_for_mailbox(tenant, &ext.number).await.map_err(|e| failed(e.to_string()))?;
+    for vm in &messages {
+        st.voicemails.delete(tenant, vm.base.id).await.map_err(|e| failed(e.to_string()))?;
+    }
+    let mut rules = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = st.store.list_forwardings(tenant, 200, cursor).await.map_err(|e| failed(e.to_string()))?;
+        rules.extend(page.items.into_iter().filter(|f| f.number == ext.number));
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    for f in &rules {
+        st.store.delete_forwarding(tenant, f.base.id).await.map_err(|e| failed(e.to_string()))?;
+    }
+    if ext.do_not_disturb {
+        let patch = ExtensionPatch { do_not_disturb: Some(false), ..Default::default() };
+        st.provisioning.update_extension(tenant, ext.base.id, patch).await.map_err(prob)?;
+    }
+    tracing::info!(extension = %ext.number, voicemails = messages.len(), forwardings = rules.len(), "checked out");
+    Ok(Json(CheckedOut { voicemails: messages.len(), forwardings: rules.len() }))
+}
+
+/// `GET /v1/extensions/{id}/sip-credential`
+pub async fn get_sip_credential(
+    State(st): State<AppState>,
+    admin: AdminContext,
+    Path(i): Path<String>,
+) -> Result<impl IntoResponse, Problem> {
+    let ext = st.store.get_extension(admin.tenant_id, id(&i)?).await.map_err(internal)?;
+    let ext = ext.ok_or_else(|| Problem::not_found("no such extension"))?;
+    let password = st.provisioning.ensure_credential(admin.tenant_id, &ext.number).await.map_err(prob)?;
+    let server = match st.sip_port {
+        5060 => st.media_ip.to_string(),
+        port => format!("{}:{port}", st.media_ip),
+    };
+    let (server, outbound_proxy) = match super::provision::domain_of(&st, admin.tenant_id).await.map_err(internal)? {
+        Some(domain) => (domain, Some(server)),
+        None => (server, None),
+    };
+    let login = SipLogin { server, outbound_proxy, username: ext.number, password, https_port: st.https_port };
+    Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], Json(login)))
 }

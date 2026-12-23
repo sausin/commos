@@ -9,7 +9,8 @@
 //! links it to the mailbox owner and its originating [`Call`], and drives the
 //! message-waiting indicator (MWI) the SIP plane pushes to the phone.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use commos_core::common::Uuid;
 use commos_core::entities::object::ObjectKind;
@@ -41,21 +42,30 @@ pub struct VoicemailService {
     objects: ObjectService,
     store: Arc<dyn Store>,
     signal: RelaySignal,
+    mailboxes: Arc<Mutex<HashMap<Uuid, Cached>>>,
+    changes: tokio::sync::broadcast::Sender<String>,
 }
+
+/// An index, and when it was read.
+type Cached = (std::time::Instant, Arc<MailboxIndex>);
+
+/// Mailbox number → its messages: id, and whether read.
+type MailboxIndex = HashMap<String, Vec<(Uuid, bool)>>;
 
 impl VoicemailService {
     pub fn new(objects: ObjectService, store: Arc<dyn Store>, signal: RelaySignal) -> Self {
-        VoicemailService { objects, store, signal }
+        let (changes, _) = tokio::sync::broadcast::channel(256);
+        VoicemailService { objects, store, signal, mailboxes: Arc::default(), changes }
     }
 
-    /// Store captured audio as a voicemail for `user_id`'s mailbox: write the bytes as an
+    /// Store captured audio as a voicemail in `mailbox` (an extension number): write the bytes (μ-law) as an
     /// `audio/basic` Object of kind `VOICEMAIL`, link it with an unread [`Voicemail`], and emit
     /// `VoicemailReceived` — all durable.
     pub async fn save(
         &self,
         tenant: Uuid,
         call_id: Uuid,
-        user_id: Option<Uuid>,
+        mailbox: Option<String>,
         audio: &[u8],
     ) -> Result<Voicemail, VoicemailError> {
         // The captured payload is stored verbatim (no transcode). audio/basic == G.711 μ-law.
@@ -65,13 +75,13 @@ impl VoicemailService {
             .await?;
 
         let mut vm = Voicemail::new(tenant, obj.base.id);
-        vm.user_id = user_id;
+        vm.mailbox = mailbox;
         vm.call_id = Some(call_id);
         vm.duration_ms = Some(obj.bytes * 1000 / G711_BYTES_PER_SEC);
 
         let ctx = Correlation::root(tenant);
         let ev = Envelope::new(
-            VoicemailReceived { voicemail_id: vm.base.id, user_id, object_id: obj.base.id },
+            VoicemailReceived { voicemail_id: vm.base.id, user_id: vm.user_id, object_id: obj.base.id },
             &ctx,
             format!("{}:VoicemailReceived", vm.base.id),
         )
@@ -80,7 +90,7 @@ impl VoicemailService {
         self.store
             .commit(Tx { voicemails: vec![vm.clone()], events: vec![ev], ..Default::default() })
             .await?;
-        self.signal.wake();
+        self.changed(tenant, &vm).await;
         Ok(vm)
     }
 
@@ -116,44 +126,77 @@ impl VoicemailService {
             self.store
                 .commit(Tx { voicemails: vec![vm.clone()], ..Default::default() })
                 .await?;
-            self.signal.wake();
+            self.changed(tenant, &vm).await;
         }
         Ok(vm)
     }
 
+    /// The mailbox a voicemail is in.
+    pub async fn mailbox_of(&self, tenant: Uuid, vm: &Voicemail) -> Result<Option<String>, StoreError> {
+        if vm.mailbox.is_some() {
+            return Ok(vm.mailbox.clone());
+        }
+        let Some(call_id) = vm.call_id else { return Ok(None) };
+        let call = self.store.get_call(tenant, call_id).await?;
+        Ok(call.and_then(|c| user_part(&c.to_ref).map(str::to_string)))
+    }
+
     /// All voicemails for the extension `number`'s mailbox, ordered for dial-in playback:
-    /// **unheard (new) first**, and newest-first within each group. Mailbox membership is matched
-    /// the same way as [`Self::mailbox_summary`] — by the originating Call's `to_ref` user-part —
-    /// so it works on the SIP path where there is no CommOS `User` on the inbound INVITE. Used by
-    /// the `*97` retrieval IVR.
-    pub async fn list_for_mailbox(
-        &self,
-        tenant: Uuid,
-        number: &str,
-    ) -> Result<Vec<Voicemail>, VoicemailError> {
+    /// **unheard (new) first**, and newest-first within each group.
+    pub async fn list_for_mailbox(&self, tenant: Uuid, number: &str) -> Result<Vec<Voicemail>, VoicemailError> {
+        let index = self.index(tenant).await?;
+        let mut msgs = Vec::new();
+        for id in index.get(&number.to_ascii_lowercase()).into_iter().flatten() {
+            // One can have been deleted since the index was built.
+            msgs.extend(self.store.get_voicemail(tenant, id.0).await?);
+        }
+        // UUIDv7 ids sort by creation time.
+        msgs.sort_by_key(|v| (v.read, std::cmp::Reverse(v.base.id.to_string())));
+        Ok(msgs)
+    }
+
+    /// Which messages are in which mailbox, and whether each is read. Phones ask for their count
+    /// every time they re-register, so it is kept rather than searched for.
+    async fn index(&self, tenant: Uuid) -> Result<Arc<MailboxIndex>, VoicemailError> {
+        /// Longest a message taken or read through another node can go unnoticed.
+        const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30);
+        if let Some((at, idx)) = self.mailboxes.lock().expect("mailbox index").get(&tenant) {
+            if at.elapsed() < MAX_AGE {
+                return Ok(idx.clone());
+            }
+        }
+        let started = std::time::Instant::now();
+        let mut idx = MailboxIndex::new();
         let mut cursor = None;
-        let mut msgs: Vec<Voicemail> = Vec::new();
         loop {
             let page = self.store.list_voicemails(tenant, 200, cursor).await?;
             for vm in page.items {
-                let Some(call_id) = vm.call_id else { continue };
-                let Some(call) = self.store.get_call(tenant, call_id).await? else { continue };
-                if user_part(&call.to_ref).is_some_and(|u| u.eq_ignore_ascii_case(number)) {
-                    msgs.push(vm);
+                if let Some(number) = self.mailbox_of(tenant, &vm).await? {
+                    idx.entry(number.to_ascii_lowercase()).or_default().push((vm.base.id, vm.read));
                 }
             }
-            match page.next_cursor {
-                Some(c) => cursor = Some(c),
-                None => break,
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
             }
         }
-        // Unheard first; newest-first within each group (UUIDv7 ids sort by creation time).
-        msgs.sort_by(|a, b| {
-            a.read
-                .cmp(&b.read)
-                .then_with(|| b.base.id.to_string().cmp(&a.base.id.to_string()))
-        });
-        Ok(msgs)
+        let idx = Arc::new(idx);
+        self.mailboxes.lock().expect("mailbox index").insert(tenant, (started, idx.clone()));
+        Ok(idx)
+    }
+
+    /// Forget the index: a message was taken, read or deleted.
+    async fn changed(&self, tenant: Uuid, vm: &Voicemail) {
+        self.mailboxes.lock().expect("mailbox index").remove(&tenant);
+        self.signal.wake();
+        if let Ok(Some(mailbox)) = self.mailbox_of(tenant, vm).await {
+            let _ = self.changes.send(mailbox);
+        }
+    }
+
+    /// The mailboxes whose messages change, as they do.
+    pub fn watch(&self) -> tokio::sync::broadcast::Receiver<String> {
+        self.changes.subscribe()
     }
 
     /// Permanently delete a voicemail: remove its audio Object bytes and its metadata row. Used
@@ -166,45 +209,17 @@ impl VoicemailService {
         if !self.store.delete_voicemail(tenant, id).await? {
             return Err(VoicemailError::NotFound);
         }
-        self.signal.wake();
+        self.changed(tenant, &vm).await;
         Ok(())
     }
 
     /// Summarise a mailbox for the message-waiting indicator (MWI): `(new, old)` = unread and
     /// read voicemail counts for the extension `number` (drives `Voice-Message: new/old`).
-    ///
-    /// The mailbox is identified by the **originating Call's `to_ref`** (the dialled callee),
-    /// matched on its SIP user-part — the reliable association available on the SIP path, where
-    /// an inbound INVITE names the callee but not a CommOS `User`. Pages the tenant's voicemails
-    /// and, for each, checks the Call it came from. The working set on a single hub is small, so
-    /// a paged scan with per-voicemail Call lookups is fine (there is no per-mailbox index in
-    /// the reference store).
-    pub async fn mailbox_summary(
-        &self,
-        tenant: Uuid,
-        number: &str,
-    ) -> Result<(u32, u32), VoicemailError> {
-        let mut cursor = None;
-        let (mut new, mut old) = (0u32, 0u32);
-        loop {
-            let page = self.store.list_voicemails(tenant, 200, cursor).await?;
-            for vm in &page.items {
-                let Some(call_id) = vm.call_id else { continue };
-                let Some(call) = self.store.get_call(tenant, call_id).await? else { continue };
-                if user_part(&call.to_ref).is_some_and(|u| u.eq_ignore_ascii_case(number)) {
-                    if vm.read {
-                        old += 1;
-                    } else {
-                        new += 1;
-                    }
-                }
-            }
-            match page.next_cursor {
-                Some(c) => cursor = Some(c),
-                None => break,
-            }
-        }
-        Ok((new, old))
+    pub async fn mailbox_summary(&self, tenant: Uuid, number: &str) -> Result<(u32, u32), VoicemailError> {
+        let index = self.index(tenant).await?;
+        let msgs = index.get(&number.to_ascii_lowercase()).map_or(&[][..], |v| v);
+        let old = msgs.iter().filter(|m| m.1).count() as u32;
+        Ok((msgs.len() as u32 - old, old))
     }
 }
 
@@ -240,12 +255,12 @@ mod tests {
         let (vm_svc, store) = svc();
         let t = Uuid::now_v7();
         let call = Uuid::now_v7();
-        let user = Uuid::now_v7();
         // 16000 bytes of "audio" → 2 seconds of G.711.
         let audio = vec![0x7fu8; 16000];
-        let vm = vm_svc.save(t, call, Some(user), &audio).await.unwrap();
+        let vm = vm_svc.save(t, call, Some("200".into()), &audio).await.unwrap();
         assert_eq!(vm.call_id, Some(call));
-        assert_eq!(vm.user_id, Some(user));
+        // The call dialled somebody else (say, a menu); the message is still in 200's mailbox.
+        assert_eq!(vm_svc.mailbox_summary(t, "200").await.unwrap(), (1, 0));
         assert_eq!(vm.duration_ms, Some(2000));
         assert!(!vm.read);
 

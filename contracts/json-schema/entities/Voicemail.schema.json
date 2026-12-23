@@ -12,6 +12,10 @@
     "user_id": {
       "$ref": "https://commos.dev/schemas/common.schema.json#/$defs/Uuid"
     },
+    "mailbox": {
+      "type": "string",
+      "description": "Extension number whose mailbox holds the message."
+    },
     "call_id": {
       "$ref": "https://commos.dev/schemas/common.schema.json#/$defs/Uuid"
     },

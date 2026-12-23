@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>Phone</title>
+<style>
+__LOOK__
+  .col { max-width: 420px; margin: 0 auto; padding: 0 16px; }
+  main { padding-top: 20px !important; padding-bottom: 48px !important; }
+  header .top { display: flex; align-items: center; gap: 9px; min-height: 58px; }
+  header b { font-size: 18px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  header .top .muted { font-size: 14px; margin-right: auto; white-space: nowrap; }
+  header button.plain { color: var(--text); }
+  .dot { width: 12px; height: 12px; border-radius: 50%; border: 1.5px dashed var(--grey); flex: none; }
+  .dot.live { background: var(--ok); border: 0; }
+  .dot.down { background: var(--err); border: 0; border-radius: 0; clip-path: polygon(50% 4%, 100% 96%, 0 96%); }
+  .notice { font-size: 14.5px; background: var(--panel); border: 1px solid var(--err); border-left-width: 6px; border-radius: 7px; padding: 12px 14px; margin-bottom: 18px; }
+  button { font-size: 16px; padding: 11px 12px 13px; }
+  button:active { padding: 13px 12px 11px; }
+  button.on { border-color: var(--text); box-shadow: inset 0 0 0 1px var(--text); }
+  button.go, button.stop { background: var(--accent); color: var(--on-accent); border-color: var(--accent); box-shadow: none; }
+  button.plain, button.plain:active { background: none; border-color: transparent; box-shadow: none; padding: 6px 8px; font-weight: 500; font-size: 14.5px; text-decoration: underline; text-underline-offset: .2em; }
+  label { display: block; font-weight: 600; margin-bottom: 14px; }
+  label > input { margin-top: 5px; }
+  input, select { font-size: 16px; }
+  #number { font-size: 28px; font-weight: 700; text-align: center; margin: 0 0 12px; height: 60px; font-variant-numeric: tabular-nums; }
+  #number::placeholder { font-weight: 400; font-size: 20px; }
+  .keys { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 14px; }
+  .keys button { font-size: 25px; font-weight: 700; padding: 7px 0 10px; line-height: 1.15; box-shadow: inset 0 -4px 0 color-mix(in srgb, var(--edge) 38%, transparent); }
+  .keys button:active { padding: 10px 0 7px; box-shadow: inset 0 3px 0 color-mix(in srgb, var(--edge) 38%, transparent); }
+  .keys small { display: block; font-size: 12px; color: var(--muted); font-weight: 500; min-height: 14px; }
+  .wide { width: 100%; }
+  .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 8px; }
+  #call { padding: 14px 0 22px; }
+  .who .name { font-size: 36px; line-height: 1.08; font-weight: 700; letter-spacing: -.02em; overflow-wrap: anywhere; text-wrap: balance; }
+  #call .cord { margin-top: 22px; }
+  .ends { display: flex; justify-content: space-between; font-size: 14px; color: var(--muted); margin: 0 0 22px; font-variant-numeric: tabular-nums; }
+  ul { list-style: none; margin: 0; padding: 0; }
+  #recent { margin-top: 28px; }
+  #recent h2 { padding-bottom: 8px; border-bottom: 2px solid var(--text); }
+  li { border-bottom: 1px solid var(--border); }
+  li button, li button:active { display: flex; width: 100%; gap: 10px; background: none; border: 0; border-radius: 0; box-shadow: none; padding: 12px 0; font-weight: 500; text-align: left; }
+  li button:hover .t { text-decoration: underline; text-underline-offset: .2em; }
+  li .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  li .muted { font-size: 14px; font-weight: 500; }
+  li .missed { font-weight: 700; }
+  .small { font-size: 14px; margin: 2px 0 9px; }
+  #settings h2 { font-size: 26px; letter-spacing: -.015em; }
+  .set { padding: 16px 0; border-top: 1px solid var(--border); margin: 0; }
+  #settings > .small + .set { border-top: 0; }
+  .set label:not(.tick), .set b { margin: 0; font-size: 16px; display: block; }
+  .tick { display: flex; gap: 11px; align-items: flex-start; }
+  .tick input { margin: 2px 0 0; }
+  .tick small { display: block; font-weight: 400; font-size: 14px; }
+  summary { cursor: pointer; font-weight: 700; font-size: 16px; }
+</style>
+</head>
+<body>
+<header class="band"><div class="col">
+  <div class="top">
+    <span class="dot" id="dot"></span><b id="me">Phone</b><span class="muted" id="line" role="status"></span>
+    <button class="plain" id="gear" aria-expanded="false" hidden>Settings</button><button class="plain" id="out" hidden>Sign out</button>
+  </div>
+  <section id="call" hidden>
+    <div class="who" aria-live="polite"><div class="name" id="who"></div></div>
+    <div class="cord" id="cord"><svg viewBox="0 0 100 28" preserveAspectRatio="none" aria-hidden="true"><path id="line-shape"/></svg><span class="jack in a"></span><span class="jack b" id="plug"></span>
+      <div class="says"><span class="lamp" id="lamp"></span><span class="state" id="state" aria-live="polite"></span><span id="clock"></span></div></div>
+    <div class="ends"><span>You</span><span id="whonumber"></span></div>
+    <div id="incoming" class="pair" hidden><button id="decline">Decline</button><button class="go" id="answer">Answer</button></div>
+    <div id="during" hidden>
+      <div class="pair"><button id="mute">Mute</button><button id="hold">Hold</button></div>
+      <div class="pair"><button id="keypad" aria-expanded="false">Keypad</button><button id="transfer">Transfer</button></div>
+    </div>
+    <form id="to" hidden><label>Transfer to <input id="tonumber" inputmode="tel" placeholder="Number" autocomplete="off" required></label><button class="wide" style="margin-bottom:8px">Transfer the call</button></form>
+    <button class="stop wide" id="hangup">Hang up</button>
+  </section>
+</div></header>
+<main class="col">
+  <div class="notice" id="notice" role="alert" hidden></div>
+
+  <form id="login" hidden>
+    <label>Extension <input id="user" inputmode="tel" autocomplete="username" required></label>
+    <label>Password <input id="pass" type="password" autocomplete="current-password" required></label>
+    <button class="go wide">Sign in</button>
+    <p class="muted small" style="margin-top:12px">Your administrator has these, or can send you a link that signs you in: People &amp; phones, then Connect.</p>
+  </form>
+
+  <section id="dial" hidden>
+    <form id="dialform"><input id="number" type="tel" aria-label="Number to call" placeholder="Number" autocomplete="off"></form>
+    <div class="keys" id="keys"></div>
+    <button class="go wide" id="callbutton">Call</button>
+    <button class="wide" id="voicemail" style="margin-top:8px">Voicemail</button>
+  </section>
+
+  <section id="settings" hidden>
+    <h2>Settings</h2>
+    <p class="muted small">They are kept in this browser. What is chosen suits most people.</p>
+    <div class="set"><label for="mic">Microphone</label><p class="muted small">What others hear you through. Choose your headset if the computer picks something else.</p><select id="mic"></select></div>
+    <div class="set" id="speakerbox"><label for="speaker">Speaker</label><p class="muted small">What you hear others through. A headset keeps them from hearing themselves.</p><select id="speaker"></select></div>
+    <div class="set"><label for="volume">Ringing</label><p class="muted small">How loud a call for you rings. Normal suits most rooms.</p>
+      <div class="pair" style="margin:0"><select id="volume"><option value="0">Silent</option><option value="0.4">Quiet</option><option value="1">Normal</option><option value="3">Loud</option></select><button type="button" id="tryring">Try it</button></div></div>
+    <div class="set" id="noticebox"><b>Show calls while you do something else</b><p class="muted small" id="noticestate"></p><button type="button" id="allow">Allow it</button></div>
+    <details class="set"><summary>More options</summary>
+      <div class="set" id="ringerbox"><label for="ringer">Ring through</label><p class="muted small">With a headset, let calls ring through the computer's speakers instead, so that you hear them when it is off your head.</p><select id="ringer"></select></div>
+      <label class="set tick"><input type="checkbox" id="clean"><span>Clean up my sound<small class="muted">Removes echo and background noise, and evens out how loud you are. Recommended. Turn it off only if your headset does this itself and you sound choppy.</small></span></label>
+      <label class="set tick"><input type="checkbox" id="intercom"><span>Let colleagues talk to me at once<small class="muted">Intercom calls (*80 and your number) are put through without ringing, with your microphone on. Turn it off and they ring like any other call.</small></span></label>
+      <button type="button" class="plain" id="defaults">Back to what is recommended</button>
+    </details>
+    <button class="wide" id="closesettings">Done</button>
+  </section>
+
+  <section id="recent" hidden><h2>Recent calls</h2><ul id="log"></ul></section>
+  <audio id="audio" autoplay></audio>
+</main>
+<script>
+__JS__
+</script>
+</body>
+</html>

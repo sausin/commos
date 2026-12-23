@@ -14,6 +14,7 @@ mod audio;
 mod bus;
 mod config;
 mod control;
+mod files;
 mod introspect;
 mod media;
 mod metrics;
@@ -25,8 +26,9 @@ mod sip;
 mod state;
 mod store;
 mod telemetry;
+mod tls;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tokio::net::TcpListener;
@@ -35,7 +37,7 @@ use crate::bus::EventBus;
 use crate::config::{Config, ConfigError};
 use crate::control::routing::Routing;
 use crate::introspect::RecentEvents;
-use crate::media::LoopbackMedia;
+use crate::media::{LoopbackMedia, MediaPlane, SipMedia};
 use crate::relay::RelaySignal;
 use crate::state::AppState;
 use crate::store::MemStore;
@@ -58,12 +60,13 @@ mod exit {
 
 fn main() {
     // Parse args before the async runtime so `--help`/config errors exit cleanly.
-    let config_path = match parse_args() {
+    let (config_path, restore) = match parse_args() {
         Ok(p) => p,
         Err(code) => std::process::exit(code),
     };
 
-    let cfg = match Config::load(&config_path) {
+    let load = || control::settings::Settings::load(&config_path);
+    let (mut cfg, mut settings, mut said) = match load() {
         Ok(c) => c,
         Err(e) => {
             // Logging may not be up yet; write plainly to stderr.
@@ -86,7 +89,44 @@ fn main() {
         .build()
         .expect("tokio runtime");
 
-    let code = runtime.block_on(run(cfg));
+    if let Some(file) = restore {
+        let password = std::env::var("COMMOS_BACKUP_PASSWORD").ok().or_else(|| cfg.backup.password.as_ref()?.resolve().ok());
+        let data_dir = PathBuf::from(cfg.data_dir.trim_end_matches('/'));
+        std::process::exit(match runtime.block_on(control::backup::prepare(data_dir, file, password)) {
+            Ok(()) => {
+                println!("The backup is sound. Restart commosd to put it in place (systemctl restart commosd).");
+                exit::OK
+            }
+            Err(e) => {
+                eprintln!("commosd: {e}");
+                exit::UNAVAILABLE
+            }
+        });
+    }
+
+    // A backup being restored goes in place now, while nothing has the database open.
+    let data_dir = PathBuf::from(&cfg.data_dir);
+    match control::backup::finish_restore(&data_dir, Path::new(&cfg.sqlite_path())) {
+        Ok(false) => {}
+        Ok(true) => {
+            tracing::warn!("backup restored; what it replaced is in {}/before-restore", data_dir.display());
+            // What was chosen in the dashboard then has come with it.
+            if let Ok(again) = load() {
+                (cfg, settings, said) = again;
+            }
+        }
+        Err(e) => tracing::error!("cannot put the restored backup in place: {e}"),
+    }
+    for s in said {
+        tracing::warn!("{s}");
+    }
+
+    let restart = state::Restart::default();
+    let code = runtime.block_on(run(cfg, settings, config_path, restart.clone()));
+    drop(runtime);
+    if restart.is_requested() && code == exit::OK {
+        start_again();
+    }
     std::process::exit(code);
 }
 
@@ -122,7 +162,9 @@ fn default_config_path() -> PathBuf {
     PathBuf::from("pbx.yaml")
 }
 
-fn parse_args() -> Result<PathBuf, i32> {
+/// The configuration file, and a backup to restore if one was named.
+fn parse_args() -> Result<(PathBuf, Option<PathBuf>), i32> {
+    let mut restore = None;
     let mut path = default_config_path();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -136,11 +178,22 @@ fn parse_args() -> Result<PathBuf, i32> {
                         exit::USAGE
                     })?;
             }
+            "--restore" => match args.next() {
+                Some(file) => restore = Some(PathBuf::from(file)),
+                None => {
+                    eprintln!("commosd: --restore requires a backup file");
+                    return Err(exit::USAGE);
+                }
+            },
             "-h" | "--help" => {
                 println!(
                     "commosd {} — CommOS single-binary\n\n\
-                     USAGE:\n  commosd [--config <pbx.yaml>]\n\n\
-                     ENV:\n  RUST_LOG   override log level\n",
+                     USAGE:\n  commosd [--config <pbx.yaml>]\n  \
+                     commosd [--config <pbx.yaml>] --restore <backup.tar.gz>\n      \
+                     check a backup and have it put in place at the next start; run it as the user\n      \
+                     commosd runs as\n\n\
+                     ENV:\n  RUST_LOG   override log level\n  \
+                     COMMOS_BACKUP_PASSWORD   for an encrypted backup, if not the one in pbx.yaml\n",
                     env!("COMMOS_VERSION")
                 );
                 return Err(exit::OK);
@@ -155,10 +208,27 @@ fn parse_args() -> Result<PathBuf, i32> {
             }
         }
     }
-    Ok(path)
+    Ok((path, restore))
 }
 
-async fn run(cfg: Config) -> i32 {
+/// Run this program again, in place of this one. Returns only if that fails; then the exit code makes
+/// systemd do it.
+fn start_again() {
+    tracing::info!("starting again");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let mut args = std::env::args_os();
+        let name = args.next().unwrap_or_default();
+        // It may have been replaced by a newer one since we started.
+        let program = std::env::current_exe().ok().filter(|p| p.exists()).unwrap_or_else(|| name.into());
+        let error = std::process::Command::new(program).args(args).exec();
+        tracing::error!("cannot start again: {error}");
+    }
+    std::process::exit(exit::UNAVAILABLE);
+}
+
+async fn run(cfg: Config, chosen: control::settings::Settings, config_path: PathBuf, restart: state::Restart) -> i32 {
     // --- wire the subsystems ---------------------------------------------------------
     let recent = RecentEvents::new();
     let bus = EventBus::new(recent.clone());
@@ -171,7 +241,15 @@ async fn run(cfg: Config) -> i32 {
     };
 
     let (fact_tx, mut fact_rx) = tokio::sync::mpsc::unbounded_channel::<media::MediaFact>();
-    let media = Arc::new(LoopbackMedia::new(fact_tx));
+    // With SIP on, the control plane's commands act on real phones. Without it there are none, and
+    // calls are simulated so the API can still be exercised.
+    let sip_enabled = cfg.sip_listen.is_some() || cfg.sips_listen.is_some();
+    let (command_tx, command_rx) = tokio::sync::mpsc::unbounded_channel();
+    let media: Arc<dyn MediaPlane> = if sip_enabled {
+        Arc::new(SipMedia(command_tx))
+    } else {
+        Arc::new(LoopbackMedia::new(fact_tx))
+    };
     let signal = RelaySignal::new();
     let policy = control::policy::PolicyLimits {
         allow_international: cfg.allow_international,
@@ -265,7 +343,7 @@ async fn run(cfg: Config) -> i32 {
                 return exit::CONFIG;
             }
         },
-        None => match ensure_jwt_secret(&cfg.data_dir) {
+        None => match ensure_secret(&cfg.data_dir, "jwt.key") {
             Ok(s) => Some(s),
             Err(e) => {
                 tracing::error!("cannot establish a JWT signing secret: {e}");
@@ -311,42 +389,131 @@ async fn run(cfg: Config) -> i32 {
         tracing::info!("admin auth: enabled — privileged setup requires POST /admin/login");
     }
 
-    // SIP signalling ingress (Volume 7): a real softphone can REGISTER, and an INVITE creates
-    // an inbound Call, reports ring/answer as media facts, sets up an RTP echo path, and is
-    // answered with SDP. The ingress maps to a single tenant for now (Volume 9).
-    if cfg.sip_listen.is_some() || cfg.sips_listen.is_some() {
-        let default_tenant = commos_core::common::Uuid::parse(SIP_DEFAULT_TENANT)
-            .expect("valid default SIP tenant");
+    let default_tenant = commos_core::common::Uuid::parse(SIP_DEFAULT_TENANT)
+        .expect("valid default SIP tenant");
+    let dial_tables = Arc::new(control::dialtable::DialTables::new(store.clone()));
+    let door = Arc::new(sip::door::Door::default());
+
+    let pin_key = match ensure_secret(&cfg.data_dir, "pin.key") {
+        Ok(k) => k,
+        Err(e) => {
+            tracing::error!("cannot establish a key to keep PINs with: {e}");
+            return exit::CONFIG;
+        }
+    };
+    let identities = control::identities::Identities::new(store.clone(), routing.clone(), &pin_key);
+    let phones = control::phones::Phones::new(store.clone(), routing.clone(), registrations.clone());
+    let audit = control::audit::Audit::new(store.clone(), routing.clone());
+    let certificates = certificates(&cfg, default_tenant, store.clone(), routing.clone());
+    #[cfg(feature = "tls")]
+    let encrypt = match cfg.sips_listen.or(cfg.https_listen) {
+        None => None,
+        Some(_) => match certificates.served().await {
+            Ok(c) => Some(tokio_rustls::TlsAcceptor::from(c.server_config())),
+            Err(e) => {
+                tracing::error!("there is no certificate to encrypt connections with: {e}");
+                return exit::CONFIG;
+            }
+        },
+    };
+    #[cfg(not(feature = "tls"))]
+    if cfg.sips_listen.or(cfg.https_listen).is_some() {
+        tracing::warn!("sips_listen and https_listen need a commosd that was built with TLS; they are OFF");
+    }
+    let backup_password = match cfg.backup.password.as_ref().map(|p| p.resolve()).transpose() {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::error!("backup.password: {e}");
+            return exit::CONFIG;
+        }
+    };
+    let backups = control::backup::Backups::new(
+        control::backup::Settings {
+            data_dir: cfg.data_dir.trim_end_matches('/').into(),
+            dir: cfg.backup_dir().into(),
+            config: Some(config_path),
+            password: backup_password,
+            keep: cfg.backup.keep,
+            recordings: cfg.backup.recordings,
+        },
+        store.clone(),
+        default_tenant,
+    );
+    let mailer = cfg.smtp.as_ref().map(|smtp| Arc::new(control::smtp::SmtpTransport::from(smtp)));
+    let automations = control::automations::Automations::new(store.clone(), routing.clone(), mailer.clone());
+
+    // SIP signalling ingress (Volume 7): phones and carriers, of every organisation on this box.
+    let mut exchange = None;
+    if sip_enabled {
         // Load the music-on-hold loop once (operator `.ulaw` files, or a synthesised tune).
         let moh = std::sync::Arc::new(sip::moh::MohSource::load(&cfg.moh_dir()));
+        moh.prepare();
         tracing::info!(
             synthesised = moh.synthesised, loop_ms = moh.loop_ms(), enabled = cfg.music_on_hold,
             "music-on-hold source loaded"
         );
-        let server = std::sync::Arc::new(sip::SipServer::new(
-            registrations.clone(),
-            routing.clone(),
-            cfg.media_ip,
-            default_tenant,
-            store.clone(),
-            cfg.require_sip_auth,
-            cfg.sip_realm.clone(),
-            cfg.record_calls,
-            recordings.clone(),
-            cfg.voicemail_enabled,
-            cfg.on_decline,
-            cfg.no_answer_rings,
-            voicemails.clone(),
-            ivrs.clone(),
-            objects.clone(),
-            cfg.default_country_code.clone(),
-            cfg.srtp,
-            cfg.trunk_srtp,
-            cfg.sounds_dir(),
-            cfg.display_name_file(),
-            moh,
-            cfg.music_on_hold,
-        ));
+        let settings = sip::Settings {
+                media_ip: cfg.media_ip,
+                external_ip: cfg.external_ip,
+                tenant: default_tenant,
+                require_auth: cfg.require_sip_auth,
+                realm: cfg.sip_realm.clone(),
+                record_calls: cfg.record_calls,
+                voicemail_enabled: cfg.voicemail_enabled,
+                on_decline: cfg.on_decline,
+                no_answer: sip::server::RING * cfg.no_answer_rings.max(1),
+                default_cc: cfg.default_country_code.clone(),
+                emergency_numbers: cfg.emergency_numbers.clone(),
+                srtp: cfg.srtp,
+                trunk_srtp: cfg.trunk_srtp,
+                sounds_dir: cfg.sounds_dir(),
+                display_name_file: cfg.display_name_file(),
+                music_on_hold: cfg.music_on_hold,
+                timezone: cfg.timezone.clone(),
+        };
+        let services = sip::Services {
+                registrations: registrations.clone(),
+                routing: routing.clone(),
+                store: store.clone(),
+                table: dial_tables.of(default_tenant),
+                recordings: recordings.clone(),
+                voicemails: voicemails.clone(),
+                ivrs: ivrs.clone(),
+                objects: objects.clone(),
+                moh,
+                trunking: trunking.clone(),
+                ringing: control::ringing::RingingService::new(store.clone(), signal.clone()),
+                provisioning: provisioning.clone(),
+                phones: phones.clone(),
+                identities: identities.clone(),
+            door: door.clone(),
+            tls: tls::client(),
+        };
+        let open = {
+            let tables = dial_tables.clone();
+            move |tenant| {
+                let settings = sip::Settings { tenant, ..settings.clone() };
+                let services = sip::Services { table: tables.of(tenant), ..services.clone() };
+                Arc::new(sip::SipServer::new(settings, services))
+            }
+        };
+        let server = sip::Exchange::new(door.clone(), open(default_tenant));
+        exchange = Some(server.clone());
+        tokio::spawn(server.clone().control_loop(command_rx));
+        server.warn_about_shadowed_extensions().await;
+        // Take in organisations as they come and go.
+        {
+            let (server, store) = (server.clone(), store.clone());
+            tokio::spawn(async move {
+                loop {
+                    match store.organisations().await {
+                        Ok(all) => server.set_members(&all, &open),
+                        Err(e) => tracing::warn!(error = %e, "cannot look up who shares this box"),
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                }
+            });
+        }
         if cfg.require_sip_auth {
             tracing::info!(realm = %cfg.sip_realm, "SIP digest auth: REQUIRED");
         } else {
@@ -368,16 +535,18 @@ async fn run(cfg: Config) -> i32 {
                 "voicemail: ENABLED (record-on-no-answer for internal extensions; MWI via SIP NOTIFY)"
             );
         } else {
-            tracing::info!("voicemail: DISABLED (no-answer falls back to the echo path)");
+            tracing::info!("voicemail: DISABLED (an unanswered caller is told so)");
         }
         if cfg.srtp {
-            tracing::info!("SRTP: ENABLED (encrypt echo/voicemail media when the caller offers RTP/SAVP + SDES)");
+            tracing::info!("SRTP: ENABLED (for phones that connect over TLS)");
         } else {
             tracing::info!("SRTP: DISABLED (media answered in the clear even when offered)");
         }
 
-        // UDP ingress.
-        if let Some(sip_addr) = cfg.sip_listen {
+        // UDP ingress. With only TLS phones it is still needed for trunks; any port will do.
+        let trunks_only = std::net::SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), 0);
+        {
+            let sip_addr = cfg.sip_listen.unwrap_or(trunks_only);
             // The #1 misconfiguration that silently breaks audio: SIP is reachable on the LAN but
             // the SDP advertises a loopback RTP address, so calls connect and no one can hear
             // anything. Warn loudly with the address to use (detected LAN IP if we can find one).
@@ -393,36 +562,27 @@ async fn run(cfg: Config) -> i32 {
                 );
             }
             let udp = server.clone();
+            let known = phones_file(&cfg);
             tokio::spawn(async move {
-                if let Err(e) = udp.run(sip_addr).await {
+                if let Err(e) = udp.run(sip_addr, &known).await {
                     tracing::error!("SIP ingress stopped: {e}");
                 }
             });
             tracing::info!(addr = %sip_addr, "SIP signalling ingress listening (UDP)");
         }
 
-        // TLS ingress (SIPS) — opt-in, and only in a `--features tls` build. Encrypting the
-        // signalling channel protects the SDES SRTP keys and call metadata in transit.
+        // Phones may prefer a connection, encrypted or not.
+        let mut listeners = Vec::new();
+        listeners.extend(cfg.sip_listen.map(|a| (a, None)));
         #[cfg(feature = "tls")]
-        if let Some(sips_addr) = cfg.sips_listen {
-            match load_sip_tls(&cfg) {
-                Ok(tls_config) => {
-                    let tls_server = server.clone();
-                    tokio::spawn(async move {
-                        if let Err(e) = sip::tls::run_tls(tls_server, sips_addr, tls_config).await {
-                            tracing::error!("SIP/TLS ingress stopped: {e}");
-                        }
-                    });
+        listeners.extend(cfg.sips_listen.map(|a| (a, encrypt.clone())));
+        for (addr, encrypt) in listeners {
+            let server = server.clone();
+            tokio::spawn(async move {
+                if let Err(e) = sip::stream::listen(server, addr, encrypt).await {
+                    tracing::error!(%addr, "cannot take SIP connections: {e}");
                 }
-                Err(e) => {
-                    tracing::error!("SIP/TLS ingress could not start: {e}");
-                    return exit::CONFIG;
-                }
-            }
-        }
-        #[cfg(not(feature = "tls"))]
-        if cfg.sips_listen.is_some() {
-            tracing::warn!("sips_listen is set but this binary was built without `--features tls`; the SIPS ingress is DISABLED");
+            });
         }
     }
 
@@ -441,8 +601,9 @@ async fn run(cfg: Config) -> i32 {
     }
 
     let bind = cfg.listen.to_string();
-    let app_state = AppState::new(
-        store.clone(),
+    let app_state = AppState {
+        exchange,
+        store: store.clone(),
         routing,
         messaging,
         realtime,
@@ -456,21 +617,48 @@ async fn run(cfg: Config) -> i32 {
         objects,
         recordings,
         voicemails,
-        metrics.clone(),
+        metrics: metrics.clone(),
         agents,
         registrations,
         auth,
         admin,
-        cfg.media_ip,
-        cfg.sip_listen.map(|a| a.port()).unwrap_or(5060),
-        cfg.ntp_server.clone(),
-        cfg.timezone.clone(),
+        media_ip: cfg.media_ip,
+        sip_port: cfg.sip_listen.map(|a| a.port()).unwrap_or(5060),
+        dial_tables,
+        ntp_server: cfg.ntp_server.clone(),
+        timezone: cfg.timezone.clone(),
         phone_admin_password,
-        cfg.provision_dir(),
-        describe_storage(&cfg),
-        bus.clone(),
+        provision_dir: cfg.provision_dir(),
+        storage_location: describe_storage(&cfg),
+        identities: identities.clone(),
+        audit,
+        automations: automations.clone(),
+        phones: phones.clone(),
+        secret_refs: secret_refs(&cfg),
+        door: door.clone(),
+        certificates: certificates.clone(),
+        backups: backups.clone(),
+        restart: restart.clone(),
+        settings: chosen,
+        phone_encryption: cfg.phone_encryption && cfg.sips_listen.is_some() && cfg!(feature = "tls"),
+        sips_port: cfg.sips_listen.map(|a| a.port()),
+        https_port: cfg.https_listen.filter(|_| cfg!(feature = "tls")).map(|a| a.port()),
+        bus: bus.clone(),
         recent,
-    );
+        ready: Default::default(),
+        started_at: commos_core::common::Timestamp::now(),
+    };
+    tokio::spawn(control::housekeeping::run(control::housekeeping::Rounds {
+        phones,
+        identities,
+        objects: app_state.objects.clone(),
+        store: store.clone(),
+        owner: default_tenant,
+        door,
+        certificates,
+        backups,
+        zone: control::flow::default_zone(cfg.timezone.as_deref()),
+    }));
 
     // --- shutdown plumbing -----------------------------------------------------------
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -487,32 +675,16 @@ async fn run(cfg: Config) -> i32 {
     tokio::spawn(control::webhooks::run(
         store.clone(),
         signal.clone(),
+        app_state.webhooks.cache.clone(),
         bus.clone(),
         shutdown_rx.clone(),
     ));
+    tokio::spawn(automations.run(bus.clone(), shutdown_rx.clone()));
 
     // Voicemail-to-email dispatcher (optional): email new voicemails to the mailbox owner.
     // Runs only when an `smtp:` relay is configured. A password that fails to resolve disables
     // the feature (warn) rather than failing boot — telephony must not depend on the mailer.
-    if let Some(smtp_cfg) = &cfg.smtp {
-        let auth = match (&smtp_cfg.username, &smtp_cfg.password) {
-            (Some(user), Some(secret)) => match secret.resolve() {
-                Ok(pw) => Some((user.clone(), pw)),
-                Err(e) => {
-                    tracing::error!(error = %e,
-                        "smtp.password could not be resolved; SMTP AUTH disabled");
-                    None
-                }
-            },
-            _ => None,
-        };
-        let transport = control::smtp::SmtpTransport {
-            host: smtp_cfg.host.clone(),
-            port: smtp_cfg.port,
-            from: smtp_cfg.from.clone(),
-            helo: smtp_cfg.helo.clone(),
-            auth,
-        };
+    if let (Some(smtp_cfg), Some(mailer)) = (&cfg.smtp, mailer) {
         let mailboxes: std::collections::HashMap<String, Vec<String>> = smtp_cfg
             .mailboxes
             .iter()
@@ -522,7 +694,7 @@ async fn run(cfg: Config) -> i32 {
             .filter(|(_, v)| !v.is_empty())
             .collect();
         let emailer = control::voicemail_email::VoicemailEmailer::new(
-            transport,
+            mailer,
             mailboxes,
             smtp_cfg.attach_audio,
             store.clone(),
@@ -567,6 +739,16 @@ async fn run(cfg: Config) -> i32 {
 
     let router = api::router(app_state.clone());
 
+    #[cfg(feature = "tls")]
+    if let (Some(addr), Some(encrypt)) = (cfg.https_listen, encrypt) {
+        let router = router.clone().layer(axum::Extension(api::webphone::Encrypted));
+        tokio::spawn(async move {
+            if let Err(e) = api::https::serve(addr, encrypt, router).await {
+                tracing::error!(%addr, "cannot serve the dashboard over HTTPS: {e}");
+            }
+        });
+    }
+
     // Warm-up done: mark ready so the load balancer admits this node (CMOS-14-DEP-033).
     app_state.set_ready(true);
     tracing::info!(
@@ -577,13 +759,19 @@ async fn run(cfg: Config) -> i32 {
     );
 
     let state_for_shutdown = app_state.clone();
+    let stopping = Arc::new(tokio::sync::Notify::new());
+    let stop = stopping.clone();
     let graceful = async move {
-        wait_for_signal().await;
+        tokio::select! {
+            _ = wait_for_signal() => {}
+            _ = restart.requested() => {}
+        }
         // Drain: report not-ready first so the LB stops sending new work, then let
         // in-flight requests finish (CMOS-14-DEP-051).
         tracing::info!("shutdown signal received — draining");
         state_for_shutdown.set_ready(false);
         let _ = shutdown_tx.send(true);
+        stop.notify_one();
     };
 
     // Serve with peer connection info so extractors can classify each request by its source
@@ -593,9 +781,22 @@ async fn run(cfg: Config) -> i32 {
         router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .with_graceful_shutdown(graceful);
-    if let Err(e) = serve.await {
-        tracing::error!("server error: {e}");
-        return exit::UNAVAILABLE;
+    // Somebody watching the event stream would keep us here for as long as they like.
+    let enough = async {
+        stopping.notified().await;
+        tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+    };
+    tokio::select! {
+        r = async { serve.await } => if let Err(e) = r {
+            tracing::error!("server error: {e}");
+            return exit::UNAVAILABLE;
+        },
+        _ = enough => {}
+    }
+
+    // Phones do not sign in again just because we were away.
+    if let Err(e) = app_state.registrations.save(&phones_file(&cfg)) {
+        tracing::warn!("cannot note which phones are connected; they are back once they sign in again: {e}");
     }
 
     // Let the relay finish its final drain.
@@ -604,24 +805,48 @@ async fn run(cfg: Config) -> i32 {
     exit::OK
 }
 
-/// Build the rustls config for the SIPS listener from the configured certificate path and key
-/// reference, so a missing or unreadable/invalid cert/key surfaces as a boot-time error rather
-/// than a silent failure inside the accept loop.
-#[cfg(feature = "tls")]
-fn load_sip_tls(cfg: &Config) -> Result<Arc<tokio_rustls::rustls::ServerConfig>, String> {
-    let cert_path = cfg
-        .sip_tls_cert
-        .as_ref()
-        .ok_or("sips_listen is set but sip_tls_cert is not configured")?;
-    let key_ref = cfg
-        .sip_tls_key
-        .as_ref()
-        .ok_or("sips_listen is set but sip_tls_key is not configured")?;
-    let cert_pem =
-        std::fs::read(cert_path).map_err(|e| format!("reading sip_tls_cert '{cert_path}': {e}"))?;
-    let key_pem = key_ref.resolve().map_err(|e| e.to_string())?.into_bytes();
-    let config = sip::tls::load_server_config(&cert_pem, &key_pem).map_err(|e| e.to_string())?;
-    Ok(Arc::new(config))
+/// Which phones were connected when we stopped, for when we start again.
+fn phones_file(cfg: &Config) -> PathBuf {
+    PathBuf::from(format!("{}/phones.json", cfg.data_dir.trim_end_matches('/')))
+}
+
+/// This box's certificates: the operator's own if they named one.
+fn certificates(
+    cfg: &Config,
+    owner: commos_core::common::Uuid,
+    store: Arc<dyn store::Store>,
+    routing: Routing,
+) -> control::certificates::Certificates {
+    let files = match (&cfg.sip_tls_cert, &cfg.sip_tls_key) {
+        (Some(chain), Some(key)) => Some(control::certificates::Files { chain: chain.clone(), key: key.clone() }),
+        (None, None) => None,
+        _ => {
+            tracing::warn!("sip_tls_cert and sip_tls_key go together; using a certificate of our own instead");
+            None
+        }
+    };
+    let mut names: Vec<String> = vec![cfg.media_ip.to_string()];
+    names.extend(cfg.external_ip.map(|ip| ip.to_string()));
+    let host = std::fs::read_to_string("/etc/hostname").unwrap_or_default().trim().to_ascii_lowercase();
+    if !host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.') {
+        names.push(format!("{host}.local"));
+        names.push(host);
+    }
+    control::certificates::Certificates::new(&cfg.data_dir, owner, names, files, store, routing)
+}
+
+/// Where each secret in the configuration is kept.
+fn secret_refs(cfg: &Config) -> Arc<[(String, String)]> {
+    let all = [
+        ("admin password", &cfg.admin_password),
+        ("phone admin password", &cfg.phone_admin_password),
+        ("API token key", &cfg.jwt_secret),
+        ("database", &cfg.database_url),
+        ("SIP TLS key", &cfg.sip_tls_key),
+        ("backup password", &cfg.backup.password),
+        ("email password", &cfg.smtp.as_ref().and_then(|s| s.password.clone())),
+    ];
+    all.into_iter().filter_map(|(name, s)| Some((name.to_string(), s.as_ref()?.ref_uri.clone()))).collect()
 }
 
 /// Establish an HS256 JWT signing secret when the operator has not configured one, so signed
@@ -629,9 +854,9 @@ fn load_sip_tls(cfg: &Config) -> Result<Arc<tokio_rustls::rustls::ServerConfig>,
 /// OS CSPRNG and persisted at `{data_dir}/secrets/jwt.key` (0600 on unix) so tokens survive
 /// restarts; subsequent boots reuse it. A configured `jwt_secret` reference always takes
 /// precedence over this and this path is not reached.
-fn ensure_jwt_secret(data_dir: &str) -> Result<Vec<u8>, String> {
+fn ensure_secret(data_dir: &str, name: &str) -> Result<Vec<u8>, String> {
     let dir = format!("{}/secrets", data_dir.trim_end_matches('/'));
-    let path = format!("{dir}/jwt.key");
+    let path = format!("{dir}/{name}");
 
     // Reuse an existing secret if we already generated one.
     if let Ok(bytes) = std::fs::read(&path) {
@@ -649,24 +874,7 @@ fn ensure_jwt_secret(data_dir: &str) -> Result<Vec<u8>, String> {
     let mut secret = [0u8; 32];
     getrandom::getrandom(&mut secret).map_err(|e| format!("CSPRNG: {e}"))?;
 
-    // Write restrictively: the secret must not be world-readable.
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|e| format!("writing {path}: {e}"))?;
-        f.write_all(&secret).map_err(|e| format!("writing {path}: {e}"))?;
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(&path, secret).map_err(|e| format!("writing {path}: {e}"))?;
-    }
+    files::write_private(Path::new(&path), &secret).map_err(|e| format!("writing {path}: {e}"))?;
 
     tracing::warn!(
         path = %path,

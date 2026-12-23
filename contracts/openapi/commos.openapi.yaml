@@ -1459,6 +1459,14 @@ paths:
               schema:
                 $ref: ../json-schema/entities/CallFlow.schema.json
         default: *id001
+    delete:
+      tags:
+      - routing
+      operationId: delete_call_flows
+      responses:
+        '204':
+          description: deleted
+        default: *id001
     patch:
       tags:
       - routing
@@ -1807,6 +1815,27 @@ paths:
       - routing
       operationId: transfer_calls
       summary: transfer action on call (emits the corresponding event).
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: ../json-schema/entities/Call.schema.json
+        '202':
+          description: accepted
+        '403': *id001
+        default: *id001
+  /calls/{id}:add:
+    parameters:
+    - $ref: '#/components/parameters/Id'
+    post:
+      tags:
+      - routing
+      operationId: add_calls
+      summary: call somebody else (to_ref), who joins those on the call when they answer.
       parameters:
       - $ref: '#/components/parameters/IdempotencyKey'
       responses:
@@ -3374,6 +3403,8 @@ components:
     Cursor:
       name: cursor
       in: query
+      description: The next_cursor of the previous page. Lists run oldest first; start with the value 'newest' to run
+        newest first.
       schema:
         type: string
     IdempotencyKey:

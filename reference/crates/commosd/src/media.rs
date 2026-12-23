@@ -32,8 +32,11 @@ pub enum MediaCommand {
     Hold { call_id: Uuid },
     /// Resume held media.
     Resume { call_id: Uuid },
-    /// Redirect the Call's media leg to a new target (REFER / re-INVITE).
-    Transfer { call_id: Uuid, to_ref: String },
+    /// Connect one party of the Call to a new target instead of the other party. `by` is who is
+    /// transferring (and so drops out), when known.
+    Transfer { call_id: Uuid, to_ref: String, by: Option<String> },
+    /// Call somebody else, who joins those on the Call.
+    Add { call_id: Uuid, to_ref: String },
     /// Tear the Call down (BYE / hangup).
     Hangup { call_id: Uuid },
 }
@@ -72,7 +75,28 @@ pub trait MediaPlane: Send + Sync {
     fn dispatch(&self, cmd: MediaCommand) -> MediaAck;
 }
 
-/// In-process media binding. It acknowledges commands and — having no real network peer —
+/// Hands commands to the SIP plane ([`crate::sip::SipServer::control_loop`]), which reports what
+/// really happens on the phones.
+pub struct SipMedia(pub UnboundedSender<MediaCommand>);
+
+impl MediaPlane for SipMedia {
+    fn dispatch(&self, cmd: MediaCommand) -> MediaAck {
+        let call_id = match &cmd {
+            MediaCommand::Originate { call_id, .. }
+            | MediaCommand::Hold { call_id }
+            | MediaCommand::Resume { call_id }
+            | MediaCommand::Transfer { call_id, .. }
+            | MediaCommand::Add { call_id, .. }
+            | MediaCommand::Hangup { call_id } => *call_id,
+        };
+        match self.0.send(cmd) {
+            Ok(()) => MediaAck::Accepted { call_id },
+            Err(_) => MediaAck::Rejected { call_id, reason: "the SIP plane is not running".into() },
+        }
+    }
+}
+
+/// Stand-in used when the SIP plane is disabled. It acknowledges commands and — having no real network peer —
 /// simulates the peer ringing then answering by emitting the corresponding facts. A real
 /// SIP/RTP engine implements the same trait and reports facts from actual signalling.
 pub struct LoopbackMedia {
@@ -102,11 +126,11 @@ impl MediaPlane for LoopbackMedia {
             }
             MediaCommand::Hold { call_id } => MediaAck::Accepted { call_id },
             MediaCommand::Resume { call_id } => MediaAck::Accepted { call_id },
-            MediaCommand::Transfer { call_id, to_ref } => {
+            MediaCommand::Transfer { call_id, to_ref, .. } => {
                 tracing::info!(%call_id, to = %to_ref, "media: transfer");
                 MediaAck::Accepted { call_id }
             }
-            MediaCommand::Hangup { call_id } => MediaAck::Accepted { call_id },
+            MediaCommand::Add { call_id, .. } | MediaCommand::Hangup { call_id } => MediaAck::Accepted { call_id },
         }
     }
 }

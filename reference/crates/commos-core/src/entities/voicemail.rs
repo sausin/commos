@@ -22,6 +22,10 @@ pub struct Voicemail {
     /// The mailbox owner this voicemail is for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_id: Option<Uuid>,
+    /// The extension number whose mailbox this is in. Absent on messages taken before it was
+    /// recorded, whose mailbox is the number their Call dialled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mailbox: Option<String>,
     /// The Call that produced the voicemail.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub call_id: Option<Uuid>,
@@ -42,6 +46,7 @@ impl Voicemail {
         Voicemail {
             base: EntityBase::new(tenant),
             user_id: None,
+            mailbox: None,
             call_id: None,
             object_id,
             duration_ms: None,

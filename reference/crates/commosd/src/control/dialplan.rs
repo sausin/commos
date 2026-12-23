@@ -22,6 +22,8 @@
 //!   → replace the `00` with `+`.
 //! * a national number with a leading trunk `0` (`02071838750`, 7+ digits after the `0`)
 //!   → strip the `0` and apply `default_country_code` → `+44…`.
+//! * a bare national number of the length used where there is no trunk `0` (`4155550100` in `+1`)
+//!   → apply `default_country_code`.
 //! * a short extension (`sip:100@host`, `100`) → `None` (internal).
 //!
 //! Visual separators (spaces, `-`, `(`, `)`, `.`) are stripped before classification.
@@ -56,7 +58,23 @@ pub fn normalize_e164(input: &str, default_country_code: &str) -> Option<String>
         return leading_digits(rest).map(|d| format!("+{d}"));
     }
 
-    // 4b. International access prefix ('00' + country code + number) → '+…'.
+    let cc = default_country_code.trim().trim_start_matches('+');
+    // 4b. This country's own international access prefix, where it is not '00'. Checked first:
+    // some start with the '0' that otherwise marks a national number, and taking '011 44 …' for a
+    // US number would slip it past the international-calling block.
+    let idd = match cc {
+        "1" => Some("011"),
+        "61" => Some("0011"),
+        "81" => Some("010"),
+        "82" | "852" | "65" => Some("001"),
+        _ => None,
+    };
+    if let Some(rest) = idd.and_then(|p| cleaned.strip_prefix(p)) {
+        if rest.len() >= 8 && rest.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(format!("+{rest}"));
+        }
+    }
+    // The common one ('00' + country code + number) → '+…'.
     if let Some(rest) = cleaned.strip_prefix("00") {
         return leading_digits(rest)
             .filter(|d| d.len() >= 8)
@@ -73,10 +91,20 @@ pub fn normalize_e164(input: &str, default_country_code: &str) -> Option<String>
     // National number with a trunk '0' but no country code → apply the default CC.
     if let Some(national) = digits.strip_prefix('0') {
         if national.len() >= 7 {
-            let cc = default_country_code.trim().trim_start_matches('+');
             return Some(format!("+{cc}{national}"));
         }
         return None;
+    }
+
+    // Countries with no trunk '0' dial national numbers bare, at a fixed length.
+    let national_len = match cc {
+        "1" | "7" | "30" | "91" => 10,
+        "34" | "48" | "351" | "420" => 9,
+        "45" | "47" | "65" | "852" => 8,
+        _ => 0,
+    };
+    if digits.len() == national_len {
+        return Some(format!("+{cc}{digits}"));
     }
 
     // A full international number that already carries its country code (11+ digits).
@@ -89,12 +117,8 @@ pub fn normalize_e164(input: &str, default_country_code: &str) -> Option<String>
 }
 
 /// `true` when `destination` is internal (on-net): it has no E.164 normalisation.
-///
-/// Uses `"+1"` as the default country code — internal/extension classification does not
-/// depend on the country code (only trunk-`0` expansion does), so the choice is immaterial.
-#[allow(dead_code)] // public companion to `normalize_e164`; used by callers/tests as the surface grows.
-pub fn is_internal(destination: &str) -> bool {
-    normalize_e164(destination, "+1").is_none()
+pub fn is_internal(destination: &str, default_country_code: &str) -> bool {
+    normalize_e164(destination, default_country_code).is_none()
 }
 
 /// Strip a `sip:` / `sips:` / `tel:` scheme and any `@host` (and `;params`) from `addr`,
@@ -175,8 +199,8 @@ mod tests {
     fn short_extension_is_internal() {
         assert_eq!(normalize_e164("sip:100@host", "+1"), None);
         assert_eq!(normalize_e164("100", "+1"), None);
-        assert!(is_internal("sip:100@host"));
-        assert!(is_internal("100"));
+        assert!(is_internal("sip:100@host", "+1"));
+        assert!(is_internal("100", "+1"));
     }
 
     #[test]
@@ -212,9 +236,9 @@ mod tests {
 
     #[test]
     fn is_internal_matches_normalize() {
-        assert!(!is_internal("+14155550100"));
-        assert!(!is_internal("sip:+14155550100@gw"));
-        assert!(is_internal("sip:alice@host")); // alphanumeric user → not a number
+        assert!(!is_internal("+14155550100", "+1"));
+        assert!(!is_internal("sip:+14155550100@gw", "+1"));
+        assert!(is_internal("sip:alice@host", "+1")); // alphanumeric user → not a number
     }
 
     #[test]
@@ -222,5 +246,23 @@ mod tests {
         assert_eq!(normalize_e164("sip:alice@host", "+1"), None);
         // Digits followed by letters are not a plain number.
         assert_eq!(normalize_e164("sip:100x@host", "+1"), None);
+    }
+
+    #[test]
+    fn numbers_as_people_dial_them() {
+        for (dialled, cc, e164) in [
+            ("4155550100", "1", Some("+14155550100")),
+            ("(415) 555-0100", "1", Some("+14155550100")),
+            ("011442071838750", "1", Some("+442071838750")),
+            ("00442071838750", "1", Some("+442071838750")),
+            ("0011442071838750", "61", Some("+442071838750")),
+            ("22334455", "47", Some("+4722334455")),
+            ("02071838750", "44", Some("+442071838750")),
+            ("4155550100", "44", None), // not a national length there
+            ("911", "1", None),
+            ("204", "1", None),
+        ] {
+            assert_eq!(normalize_e164(dialled, cc).as_deref(), e164, "{dialled} in +{cc}");
+        }
     }
 }

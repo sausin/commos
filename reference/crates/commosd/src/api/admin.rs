@@ -117,6 +117,19 @@ impl AdminAuth {
         self.attempts.lock().expect("admin attempts mutex").remove(&ip);
     }
 
+    /// Start a session for somebody who has already proved they know the password.
+    pub fn start_session(&self) -> String {
+        // Opaque 256-bit token from two UUIDv7s (getrandom-backed via the uuid crate);
+        // dashes stripped so it is a single hex-ish opaque string with no structure to
+        // parse or guess. ~148 bits of randomness, which is ample for a session token.
+        let token = format!("{}{}", Uuid::now_v7(), Uuid::now_v7()).replace('-', "");
+        let now = now_unix();
+        let mut sessions = self.sessions.lock().expect("admin session mutex not poisoned");
+        sessions.retain(|_, &mut exp| exp > now);
+        sessions.insert(token.clone(), now + SESSION_TTL_SECS);
+        token
+    }
+
     /// Attempt a login. On a constant-time match against the configured password hash, mint a
     /// fresh opaque token, store it with a 12h expiry, and return it. Returns `None` if no
     /// password is configured (dev mode) or the password does not match.
@@ -126,14 +139,7 @@ impl AdminAuth {
         if !constant_time_eq_bytes(&presented, configured) {
             return None;
         }
-        // Opaque 256-bit token from two UUIDv7s (getrandom-backed via the uuid crate);
-        // dashes stripped so it is a single hex-ish opaque string with no structure to
-        // parse or guess. ~148 bits of randomness, which is ample for a session token.
-        let token = format!("{}{}", Uuid::now_v7(), Uuid::now_v7()).replace('-', "");
-        let expires = now_unix() + SESSION_TTL_SECS;
-        let mut sessions = self.sessions.lock().expect("admin session mutex not poisoned");
-        sessions.insert(token.clone(), expires);
-        Some(token)
+        Some(self.start_session())
     }
 
     /// Constant-time check of a plaintext password against the configured one **without** minting
@@ -192,6 +198,32 @@ pub struct AdminContext {
     pub token: Option<String>,
 }
 
+/// The header with which the box's administrator says which organisation a request is about.
+pub const ACT_FOR: &str = "x-commos-tenant";
+
+/// Which organisation an administrator's request is about: the box's owner, unless it says otherwise.
+pub(super) fn acting_for(parts: &Parts) -> Result<Uuid, Problem> {
+    let named = parts.headers.get(ACT_FOR).map(|v| v.to_str().unwrap_or_default());
+    Uuid::parse(named.unwrap_or(ADMIN_DEV_TENANT))
+        .map_err(|_| Problem::bad_request(format!("{ACT_FOR} is not a valid UUIDv7")))
+}
+
+impl AdminContext {
+    /// Whether they run this box, rather than one of the organisations on it.
+    pub fn owns_the_box(&self) -> Result<(), Problem> {
+        let owner = Uuid::parse(ADMIN_DEV_TENANT).is_ok_and(|t| t == self.tenant_id);
+        // With a session they gave the box's own password.
+        match self.token.is_some() || (self.dev_mode && owner) {
+            true => Ok(()),
+            false => Err(Problem::new(
+                axum::http::StatusCode::FORBIDDEN,
+                "forbidden",
+                "only the administrator of this box can do that",
+            )),
+        }
+    }
+}
+
 #[async_trait]
 impl<S> FromRequestParts<S> for AdminContext
 where
@@ -200,6 +232,10 @@ where
     type Rejection = Problem;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        // A user who has been given the capability this takes.
+        if let Some(g) = parts.extensions.get::<super::guard::Granted>() {
+            return Ok(AdminContext { tenant_id: g.0, dev_mode: false, token: None });
+        }
         let trusted = super::peer::is_trusted_peer(parts);
         let header = parts
             .headers
@@ -239,9 +275,8 @@ where
             return Err(Problem::unauthorized("invalid or expired admin session"));
         }
 
-        let tenant_id = Uuid::parse(ADMIN_DEV_TENANT).expect("ADMIN_DEV_TENANT is a valid UUIDv7");
         Ok(AdminContext {
-            tenant_id,
+            tenant_id: acting_for(parts)?,
             dev_mode: false,
             token: Some(token.to_string()),
         })

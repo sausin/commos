@@ -15,6 +15,7 @@ use commos_core::events::call_transferred::TransferType;
 
 use super::auth::TenantContext;
 use super::problem::Problem;
+use crate::control::dest::Dest;
 use crate::control::routing::{OriginateRequest, RoutingError};
 use crate::state::AppState;
 use crate::store::{StoreError, Tx};
@@ -25,7 +26,7 @@ fn parse_id(id: &str) -> Result<Uuid, Problem> {
 }
 
 /// Map a Routing error to its Problem-details response (Volume 4 §5).
-fn map_routing_err(e: RoutingError) -> Problem {
+pub(super) fn map_routing_err(e: RoutingError) -> Problem {
     match e {
         RoutingError::NotFound => Problem::not_found("no such call"),
         RoutingError::IllegalState(m) => Problem::new(StatusCode::CONFLICT, "illegal_state", m),
@@ -187,6 +188,16 @@ pub struct TransferBody {
     pub from_ref: Option<String>,
 }
 
+/// `GET /v1/parked-calls`: calls waiting to be picked up from any phone.
+pub async fn parked_calls(State(st): State<AppState>, _t: TenantContext) -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "items": st.routing.parking.all(), "next_cursor": null }))
+}
+
+/// `GET /v1/lamps`: which extensions are ringing or busy, and who is talking to whom, right now.
+pub async fn lamps(State(st): State<AppState>, tenant: TenantContext) -> Json<crate::sip::Lit> {
+    Json(st.exchange.as_ref().map(|x| x.lit(tenant.tenant_id)).unwrap_or_default())
+}
+
 /// `POST /v1/calls/{id}:transfer`
 pub async fn transfer_call(
     State(st): State<AppState>,
@@ -204,6 +215,28 @@ pub async fn transfer_call(
         .await
         .map(Json)
         .map_err(map_routing_err)
+}
+
+/// Body for `add`.
+#[derive(Deserialize)]
+pub struct AddBody {
+    /// Whom to call: `sip:201`, or `external:+14155550100`.
+    pub to_ref: String,
+}
+
+/// `POST /v1/calls/{id}:add`: call somebody else, who joins those on the call when they answer.
+pub async fn add_to_call(
+    State(st): State<AppState>,
+    tenant: TenantContext,
+    Path(id): Path<String>,
+    Json(body): Json<AddBody>,
+) -> Result<(StatusCode, Json<Call>), Problem> {
+    let id = parse_id(&id)?;
+    if !matches!(Dest::parse(&body.to_ref), Dest::Extension(n) | Dest::External(n) if !n.is_empty()) {
+        return Err(Problem::bad_request("to_ref must be an extension or an outside number"));
+    }
+    let call = st.routing.add(tenant.tenant_id, id, body.to_ref).await.map_err(map_routing_err)?;
+    Ok((StatusCode::ACCEPTED, Json(call)))
 }
 
 // --- Optimistic-concurrency update (OpenAPI `update_calls`). ------------------------------

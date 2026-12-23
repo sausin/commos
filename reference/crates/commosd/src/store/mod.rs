@@ -21,13 +21,15 @@ pub mod sqlite;
 
 use axum::async_trait;
 
-use commos_core::common::Uuid;
+use commos_core::common::{EntityBase, Uuid};
+use commos_core::entities::document::Document;
 use commos_core::entities::call::Call;
 use commos_core::entities::call_flow::{CallFlow, CallFlowRevision};
 use commos_core::entities::carrier::Carrier;
 use commos_core::entities::cdr::Cdr;
 use commos_core::entities::channel::Channel;
 use commos_core::entities::device::Device;
+use commos_core::entities::document::Organisation;
 use commos_core::entities::did::Did;
 use commos_core::entities::extension::Extension;
 use commos_core::entities::forwarding::Forwarding;
@@ -92,9 +94,43 @@ pub struct Tx {
     pub recordings: Vec<Recording>,
     /// Voicemails — a mailbox ↔ audio Object link; the `read` flag versions forward.
     pub voicemails: Vec<Voicemail>,
+    /// Entities stored as they are, whatever they mean.
+    pub documents: Vec<Doc>,
     pub events: Vec<serde_json::Value>,
     /// Optional idempotency key to record for a create (CMOS-04-API: `Idempotency-Key`).
     pub idempotency: Option<(Uuid, String, Uuid)>, // (tenant, key, call_id)
+}
+
+/// A [`Document`] on its way into the store.
+#[derive(Clone)]
+pub struct Doc {
+    pub table: &'static str,
+    pub name: &'static str,
+    pub base: EntityBase,
+    pub data: serde_json::Value,
+}
+
+impl Doc {
+    pub fn of<T: Document>(d: &T) -> Result<Doc, StoreError> {
+        let data = serde_json::to_value(d).map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(Doc { table: T::TABLE, name: T::NAME, base: d.base().clone(), data })
+    }
+}
+
+/// Every document of a type, for loading configuration into memory.
+pub async fn all_documents<T: Document>(store: &dyn Store, tenant: Uuid) -> Result<Vec<T>, StoreError> {
+    let mut out = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = store.list_documents(T::TABLE, tenant, 200, cursor).await?;
+        for d in page.items {
+            out.push(serde_json::from_value(d).map_err(|e| StoreError::Backend(e.to_string()))?);
+        }
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            return Ok(out);
+        }
+    }
 }
 
 /// A record awaiting relay to the Event Bus.
@@ -102,6 +138,47 @@ pub struct Tx {
 pub struct OutboxRecord {
     pub seq: u64,
     pub event: serde_json::Value,
+}
+
+/// Where in a listing to carry on from. Lists run oldest first; the cursor `newest` starts at the
+/// other end instead, and the cursors that follow from it keep going backwards.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Position {
+    After(Option<Uuid>),
+    Before(Option<Uuid>),
+}
+
+impl Position {
+    pub fn parse(cursor: Option<&str>) -> Result<Position, StoreError> {
+        let id = |s: &str| Uuid::parse(s).map(Some).map_err(|_| StoreError::BadCursor);
+        match cursor {
+            None | Some("") => Ok(Position::After(None)),
+            Some("newest") => Ok(Position::Before(None)),
+            Some(c) => match c.strip_prefix("before:") {
+                Some(c) => id(c).map(Position::Before),
+                None => id(c).map(Position::After),
+            },
+        }
+    }
+
+    /// The cursor for whatever follows `id`.
+    pub fn next(&self, id: &str) -> String {
+        match self {
+            Position::After(_) => id.to_string(),
+            Position::Before(_) => format!("before:{id}"),
+        }
+    }
+
+    /// The SQL comparison and order that go with this direction, and the id to compare against.
+    fn sql(&self) -> (&'static str, &'static str, Uuid) {
+        const LAST: &str = "ffffffff-ffff-7fff-bfff-ffffffffffff";
+        const FIRST: &str = "00000000-0000-7000-8000-000000000000";
+        let end = |s| Uuid::parse(s).expect("valid UUIDv7");
+        match self {
+            Position::After(id) => (">", "ASC", id.unwrap_or_else(|| end(FIRST))),
+            Position::Before(id) => ("<", "DESC", id.unwrap_or_else(|| end(LAST))),
+        }
+    }
 }
 
 /// A page of a cursor-paginated listing (Volume 4 pagination: `{items, next_cursor}`).
@@ -112,6 +189,8 @@ pub struct Page<T> {
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
+    #[error("the cursor is not one this server gave out")]
+    BadCursor,
     #[error("optimistic-concurrency conflict on {entity} {id}: expected version {expected}")]
     VersionConflict {
         entity: &'static str,
@@ -132,6 +211,24 @@ pub trait Store: Send + Sync {
     /// Atomically apply a transaction: upsert entities and append their events to the
     /// outbox. This is the single write path (CMOS-03-ARCH-030).
     async fn commit(&self, tx: Tx) -> Result<(), StoreError>;
+
+    // Documents, by the table of their type.
+    async fn get_document(&self, table: &str, tenant: Uuid, id: Uuid) -> Result<Option<serde_json::Value>, StoreError>;
+    async fn list_documents(
+        &self,
+        table: &str,
+        tenant: Uuid,
+        limit: usize,
+        cursor: Option<String>,
+    ) -> Result<Page<serde_json::Value>, StoreError>;
+    async fn delete_document(&self, table: &str, tenant: Uuid, id: Uuid) -> Result<bool, StoreError>;
+
+    /// Every organisation on this box, oldest first: the one read that is not for a single tenant.
+    async fn organisations(&self) -> Result<Vec<Organisation>, StoreError>;
+    /// Write a copy of everything, as it is at one moment, to a new file. `false` if this store cannot.
+    async fn copy_to(&self, _file: &std::path::Path) -> Result<bool, StoreError> {
+        Ok(false)
+    }
 
     async fn get_call(&self, tenant: Uuid, id: Uuid) -> Result<Option<Call>, StoreError>;
     async fn list_calls(
@@ -216,6 +313,8 @@ pub trait Store: Send + Sync {
         limit: usize,
         cursor: Option<String>,
     ) -> Result<Page<RingGroup>, StoreError>;
+    async fn delete_queue(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError>;
+    async fn delete_call_flow(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError>;
     async fn delete_ring_group(&self, tenant: Uuid, id: Uuid) -> Result<bool, StoreError>;
 
     // Per-extension forwarding / follow-me rules — config CRUD, tenant-scoped.

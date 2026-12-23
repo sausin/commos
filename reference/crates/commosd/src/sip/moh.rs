@@ -1,35 +1,23 @@
 //! Music on hold — a looping audio source streamed to a held (or waiting) caller.
 //!
-//! Today a held call hears whatever silence the held phone emits (see `TODO.md`); this
-//! provides a real hold-music source. It loads operator-supplied G.711 μ-law files from
-//! `{data_dir}/moh` (the same headerless `.ulaw` format as the IVR/voicemail prompts), and if
-//! none are present synthesises a gentle, non-silent tone loop so hold is never dead air.
+//! Loads operator-supplied G.711 μ-law files from `{data_dir}/moh` (the same headerless `.ulaw`
+//! format as the IVR/voicemail prompts), and if none are present synthesises a gentle, non-silent
+//! tone loop so hold is never dead air.
 //!
-//! The source is loaded once at startup and shared behind an [`std::sync::Arc`]. The audio is
-//! stored as μ-law (CommOS's storage codec) and transcoded to the leg's negotiated codec at
-//! stream time, exactly like the prompt path. [`MohSource::stream_until`] plays the loop to a
-//! latched peer on a 20 ms cadence until a stop signal fires — the same mechanism the ringback
-//! loop and `ivr::play` use, so it is the reusable engine for both hold and (later) queue-wait
-//! treatment.
-//!
-//! [`MohSource::stream_until`] streams the loop to a caller waiting in a queue (see the
-//! queue-wait driver in [`super::server`]). Splicing it into the live two-leg **hold** bridge
-//! (so a bridged caller put on hold hears it) additionally needs a bridge-relay "play a source
-//! to a held leg" mode and remains a documented follow-up.
+//! The source is loaded once at startup and shared behind an [`std::sync::Arc`]. A bridge plays it
+//! to a held party ([`super::rtp`]); everything else that waits plays it with
+//! [`super::ivr::play_loop`].
 
-use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
 
-use tokio::net::UdpSocket;
-use tokio::sync::watch;
-
+use super::codec::Codec;
 use super::g711::{self, G711};
-use super::ivr;
+use super::g722;
 
 /// 20 ms of 8 kHz G.711 = 160 samples/bytes — the frame size the whole media plane uses.
 const FRAME_BYTES: usize = 160;
-const FRAME_INTERVAL: Duration = Duration::from_millis(20);
+/// Five minutes.
+const HD_BYTES: usize = 5 * 60 * 8000;
 
 /// A looping hold-music source. The stored `ulaw` buffer is a whole number of 20 ms frames
 /// (padded with silence if needed) and is never empty, so streaming can always cycle it.
@@ -38,6 +26,8 @@ pub struct MohSource {
     ulaw: Arc<[u8]>,
     /// The A-law transcode of `ulaw`, built the first time a PCMA leg needs it.
     alaw: OnceLock<Arc<[u8]>>,
+    /// The same for HD calls, up to [`HD_BYTES`] of it, once it is ready.
+    g722: Arc<OnceLock<Arc<[u8]>>>,
     /// Whether this source was synthesised (no operator files found) — surfaced for logging.
     pub synthesised: bool,
 }
@@ -87,7 +77,22 @@ impl MohSource {
     }
 
     fn from_ulaw(ulaw: Vec<u8>, synthesised: bool) -> Self {
-        Self { ulaw: pad_to_frame(ulaw).into(), alaw: OnceLock::new(), synthesised }
+        Self { ulaw: pad_to_frame(ulaw).into(), alaw: OnceLock::new(), g722: Arc::default(), synthesised }
+    }
+
+    /// Prepare the music for HD calls. It can take a second or so on a small computer, so it is done
+    /// apart, before anybody needs it.
+    pub fn prepare(&self) {
+        let (ulaw, to) = (self.ulaw.clone(), self.g722.clone());
+        std::thread::spawn(move || to.set(g722::from_ulaw(&ulaw[..ulaw.len().min(HD_BYTES)]).into()));
+    }
+
+    /// The loop in whatever a call is in, if we can encode that.
+    pub fn for_call(&self, codec: &Codec) -> Option<Arc<[u8]>> {
+        match codec.name.as_str() {
+            "G722" => self.g722.get().cloned(),
+            name => Some(self.for_codec(G711::from_name(name)?)),
+        }
     }
 
     /// The raw μ-law loop (whole 20 ms frames, non-empty).
@@ -110,46 +115,6 @@ impl MohSource {
                 .alaw
                 .get_or_init(|| g711::transcode_ulaw(&self.ulaw, codec).into())
                 .clone(),
-        }
-    }
-
-    /// Stream the hold loop to `peer` on a 20 ms cadence in the negotiated `codec`/`pt`, looping
-    /// forever until `stop` flips to `true` (or the receiver is dropped). Reuses
-    /// [`ivr::rtp_frame`] for RTP packetisation, mirroring the ringback/`play` loops.
-    pub async fn stream_until(
-        &self,
-        sock: &UdpSocket,
-        peer: SocketAddr,
-        pt: u8,
-        codec: G711,
-        mut stop: watch::Receiver<bool>,
-    ) {
-        let audio = self.for_codec(codec);
-        if audio.is_empty() {
-            return;
-        }
-        let frames: Vec<&[u8]> = audio.chunks(FRAME_BYTES).collect();
-        let mut ticker = tokio::time::interval(FRAME_INTERVAL);
-        let mut seq: u16 = 0;
-        let mut ts: u32 = 0;
-        let mut idx = 0usize;
-        loop {
-            tokio::select! {
-                _ = stop.changed() => {
-                    if *stop.borrow() { break; }
-                }
-                _ = ticker.tick() => {
-                    let frame = frames[idx % frames.len()];
-                    // Marker bit on the very first packet of the stream (talk-spurt start).
-                    let pkt = ivr::rtp_frame(pt, seq, ts, frame, seq == 0);
-                    if sock.send_to(&pkt, peer).await.is_err() {
-                        break;
-                    }
-                    seq = seq.wrapping_add(1);
-                    ts = ts.wrapping_add(FRAME_BYTES as u32);
-                    idx += 1;
-                }
-            }
         }
     }
 }
@@ -243,30 +208,5 @@ mod tests {
         let m = MohSource::load(dir.to_str().unwrap());
         assert_eq!(m.ulaw().len(), FRAME_BYTES);
         std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[tokio::test]
-    async fn stream_until_sends_frames_then_stops() {
-        // A receiver socket to catch the streamed RTP; the source streams until we signal stop.
-        let recv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let recv_addr = recv.local_addr().unwrap();
-        let send = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-
-        let (stop_tx, stop_rx) = watch::channel(false);
-        let moh = MohSource::synth();
-        let streamer = tokio::spawn(async move {
-            moh.stream_until(&send, recv_addr, G711::Ulaw.payload_type(), G711::Ulaw, stop_rx).await;
-        });
-
-        // Receive a couple of frames to prove the stream is live and well-formed RTP.
-        let mut buf = [0u8; 512];
-        let n = recv.recv(&mut buf).await.unwrap();
-        assert!(n >= 12 + FRAME_BYTES, "RTP header + a 160-byte payload");
-        assert_eq!(buf[0], 0x80, "RTP v2, no padding/extension");
-        assert_eq!(buf[1] & 0x7f, G711::Ulaw.payload_type(), "payload type in the packet");
-
-        stop_tx.send(true).unwrap();
-        // The streamer observes the stop and returns.
-        tokio::time::timeout(Duration::from_secs(1), streamer).await.unwrap().unwrap();
     }
 }

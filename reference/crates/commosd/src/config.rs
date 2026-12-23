@@ -6,7 +6,6 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -98,9 +97,16 @@ pub struct Config {
     pub no_answer_rings: u32,
 
     /// IP address advertised to callers in SDP for RTP media. Default `127.0.0.1` (loopback
-    /// echo test); set to the server's LAN/public address for real phones.
+    /// echo test); set to the server's LAN/public address for real phones. If it is not set, the address
+    /// this computer uses towards the internet is taken when CommOS starts.
     #[serde(default = "default_media_ip")]
     pub media_ip: IpAddr,
+
+    /// This box's address as seen from the internet, when it is behind a router. Given to carriers
+    /// (never to phones on the local network) so they know where to send calls and audio. Only
+    /// needed with a carrier that does not work that out by itself.
+    #[serde(default)]
+    pub external_ip: Option<IpAddr>,
 
     /// NTP time server written into provisioned phone configs, so handsets on an isolated
     /// network (no Internet) sync their clock from an internal source. `None` (the default)
@@ -112,7 +118,7 @@ pub struct Config {
 
     /// Timezone written into provisioned phone configs so handsets show the correct *local*
     /// time (NTP only supplies UTC). A POSIX TZ string, e.g. `PST8PDT`, `GMT-5`, `CET-1CEST`.
-    /// `None` (the default) emits no timezone directive — phones keep their own/UTC setting.
+    /// If it is not set, this computer's is used. `null` emits none — phones keep their own/UTC setting.
     /// On an isolated network this is usually the real fix for a wrong clock display.
     #[serde(default)]
     pub timezone: Option<String>,
@@ -148,22 +154,38 @@ pub struct Config {
     pub trunk_srtp: bool,
 
     /// TLS address the SIP signalling ingress binds for **SIPS** (SIP over TLS, RFC 3261). `null`
-    /// (the default) disables it — TLS is opt-in and requires a build with `--features tls`. The
+    /// (the default) disables it. The
     /// IANA SIPS port is `5061`. Encrypting the signalling channel protects the SDES SRTP keys
     /// (and every header — who calls whom) from a passive network observer.
     #[serde(default)]
     pub sips_listen: Option<SocketAddr>,
 
-    /// PEM certificate chain served on the SIPS listener. A public certificate, so a plain path
-    /// (not a secret reference). Required when `sips_listen` is set.
+    /// PEM certificate chain shown on the SIPS and HTTPS listeners. A public certificate, so a plain
+    /// path (not a secret reference). Read again whenever it changes. Without one, CommOS issues its
+    /// own ([`crate::control::certificates`]).
     #[serde(default)]
     pub sip_tls_cert: Option<String>,
 
     /// PEM private key for the SIPS certificate — a **reference**, never inline
-    /// (CMOS-14-DEP-083); e.g. `{ ref_uri: "file:///etc/commos/tls/sip-key.pem" }`. Required when
-    /// `sips_listen` is set.
+    /// (CMOS-14-DEP-083); e.g. `{ ref_uri: "file:///etc/commos/tls/sip-key.pem" }`. Goes with
+    /// `sip_tls_cert`.
     #[serde(default)]
     pub sip_tls_key: Option<SecretRef>,
+
+    /// Address to serve the API and dashboard on over HTTPS, besides `listen`. `null` disables it. Uses
+    /// the same certificate as `sips_listen`. Browsers only allow a page to use the microphone if it
+    /// came over HTTPS, so if it is not set, port 8443 is used if it is free.
+    #[serde(default)]
+    pub https_listen: Option<SocketAddr>,
+
+    /// Set phones up to encrypt their calls (needs `sips_listen`). They must accept this box's
+    /// certificate; Yealink phones are told where to fetch the authority that signed it.
+    #[serde(default)]
+    pub phone_encryption: bool,
+
+    /// Nightly backups. On by default, under `{data_dir}/backups`.
+    #[serde(default)]
+    pub backup: BackupConfig,
 
     /// HS256 JWT signing secret — a **reference**, never inline (CMOS-14-DEP-083). When set,
     /// `/v1` bearer tokens are verified as JWTs (Volume 9). When unset (default), only the
@@ -240,6 +262,12 @@ pub struct Config {
     #[serde(default = "default_country_code")]
     pub default_country_code: String,
 
+    /// Numbers that call the emergency services here, besides the ones for
+    /// `default_country_code`. They always go straight out through a trunk, past every calling
+    /// restriction, even if an extension has the same number.
+    #[serde(default)]
+    pub emergency_numbers: Vec<String>,
+
     /// Allow international calls (Volume 9 toll-fraud guardrail). Default `false` — outbound
     /// international is **blocked** until an operator opts in, the safe default for a PBX.
     #[serde(default)]
@@ -297,6 +325,23 @@ impl Config {
     /// Root of the local object store, `{data_dir}/objects`.
     pub fn objects_dir(&self) -> String {
         format!("{}/objects", self.data_dir.trim_end_matches('/'))
+    }
+
+    /// Where backups are kept, `{data_dir}/backups` unless configured.
+    pub fn backup_dir(&self) -> String {
+        match &self.backup.dir {
+            Some(dir) if !dir.trim().is_empty() => dir.trim_end_matches('/').to_string(),
+            _ => format!("{}/backups", self.data_dir.trim_end_matches('/')),
+        }
+    }
+
+    /// The file the built-in database is in, whether or not that is the one in use.
+    pub fn sqlite_path(&self) -> String {
+        let named = self.database_url.as_ref().and_then(|r| r.resolve().ok());
+        match named.filter(|d| !d.starts_with("postgres") && !d.ends_with(":memory:") && d != "memory://") {
+            Some(d) => d.trim_start_matches("sqlite:").to_string(),
+            None => self.default_sqlite_path(),
+        }
     }
 
     /// Directory holding music-on-hold audio. Explicit `moh_dir` wins; otherwise it is
@@ -359,10 +404,37 @@ impl SecretRef {
     }
 }
 
-/// SMTP relay + voicemail-to-email settings. Only plaintext submission to a trusted relay is
-/// implemented (mirroring the `http://`-only webhook client and local-PostgreSQL posture);
-/// STARTTLS to an external provider is a documented add behind the `tls` feature. The relay
-/// password is a **reference**, never inline (CMOS-14-DEP-083).
+/// Backups: how many, where, and what is in them.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackupConfig {
+    /// How many nightly backups to keep. `0` makes none.
+    #[serde(default = "default_backups")]
+    pub keep: usize,
+    /// Where to keep them; `{data_dir}/backups` unless said otherwise. Another disk is better.
+    #[serde(default)]
+    pub dir: Option<String>,
+    /// Put call recordings into the nightly ones too. They can get very large.
+    #[serde(default)]
+    pub recordings: bool,
+    /// Encrypt them with this — a **reference**, never inline (CMOS-14-DEP-083). It is needed to
+    /// restore one, so keep it somewhere else as well.
+    #[serde(default)]
+    pub password: Option<SecretRef>,
+}
+
+fn default_backups() -> usize {
+    7
+}
+
+impl Default for BackupConfig {
+    fn default() -> Self {
+        BackupConfig { keep: default_backups(), dir: None, recordings: false, password: None }
+    }
+}
+
+/// SMTP relay + voicemail-to-email settings. The relay password is a **reference**, never inline
+/// (CMOS-14-DEP-083).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SmtpConfig {
@@ -371,6 +443,10 @@ pub struct SmtpConfig {
     /// SMTP relay port (25 = SMTP, 587 = submission).
     #[serde(default = "default_smtp_port")]
     pub port: u16,
+    /// `auto` (the default) encrypts on port 465 and wherever a server that is not on the local network
+    /// offers it; `required` or `off`.
+    #[serde(default)]
+    pub encryption: crate::control::smtp::Encryption,
     /// Envelope + `From:` sender address for outbound notifications.
     pub from: String,
     /// EHLO domain to announce. Empty → derived from the `from` address's domain.
@@ -446,6 +522,7 @@ impl Default for Config {
             on_decline: OnDecline::default(),
             no_answer_rings: default_no_answer_rings(),
             media_ip: default_media_ip(),
+            external_ip: None,
             ntp_server: None,
             timezone: None,
             phone_admin_password: None,
@@ -454,6 +531,9 @@ impl Default for Config {
             sips_listen: None,
             sip_tls_cert: None,
             sip_tls_key: None,
+            https_listen: None,
+            phone_encryption: false,
+            backup: BackupConfig::default(),
             jwt_secret: None,
             dev_tokens: default_true(),
             database_url: None,
@@ -467,6 +547,7 @@ impl Default for Config {
             s3_region: default_s3_region(),
             s3_path_style: true,
             default_country_code: default_country_code(),
+            emergency_numbers: Vec::new(),
             allow_international: false,
             max_concurrent_calls: None,
             admin_password: None,
@@ -547,21 +628,8 @@ pub enum ConfigError {
 }
 
 impl Config {
-    /// Load and validate `pbx.yaml`. A missing file yields defaults (single-binary,
-    /// zero-dependency boot), which keeps the primary artifact runnable out of the box.
-    pub fn load(path: &Path) -> Result<Config, ConfigError> {
-        if !path.exists() {
-            tracing::warn!(path = %path.display(), "no pbx.yaml found; booting with defaults");
-            return Ok(Config::default());
-        }
-        let raw = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
-            path: path.display().to_string(),
-            source,
-        })?;
-        Self::from_yaml(&raw)
-    }
-
-    /// Parse + validate from a YAML string (also the unit-test entry point).
+    /// Parse and validate `pbx.yaml`. [`crate::control::settings`] reads it, and puts on top of it what
+    /// was chosen in the dashboard.
     pub fn from_yaml(raw: &str) -> Result<Config, ConfigError> {
         reject_inline_secrets(raw)?;
         let cfg: Config =

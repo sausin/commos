@@ -31,7 +31,7 @@ use crate::store::Store;
 /// Emails new voicemails to their mailbox owner. Cheap to clone (handles + small maps).
 #[derive(Clone)]
 pub struct VoicemailEmailer {
-    transport: SmtpTransport,
+    transport: Arc<SmtpTransport>,
     /// Mailbox (extension) number → recipient email address(es).
     mailboxes: HashMap<String, Vec<String>>,
     attach_audio: bool,
@@ -50,7 +50,7 @@ struct Resolved {
 
 impl VoicemailEmailer {
     pub fn new(
-        transport: SmtpTransport,
+        transport: Arc<SmtpTransport>,
         mailboxes: HashMap<String, Vec<String>>,
         attach_audio: bool,
         store: Arc<dyn Store>,
@@ -142,7 +142,7 @@ impl VoicemailEmailer {
         let Some(vm) = self.store.get_voicemail(tenant, vm_id).await? else {
             return Ok(None);
         };
-        // The mailbox is the dialled extension — the originating Call's to_ref user-part.
+        // Messages taken before mailboxes were recorded belong to whoever the Call dialled.
         let call = match vm.call_id {
             Some(cid) => self.store.get_call(tenant, cid).await?,
             None => None,
@@ -150,7 +150,7 @@ impl VoicemailEmailer {
         let Some(call) = call else {
             return Ok(None);
         };
-        let Some(mailbox) = user_part(&call.to_ref) else {
+        let Some(mailbox) = vm.mailbox.clone().or_else(|| user_part(&call.to_ref)) else {
             return Ok(None);
         };
         let recipients = self.mailboxes.get(&mailbox).cloned().unwrap_or_default();
@@ -216,6 +216,7 @@ mod tests {
             from: "voicemail@commos.local".into(),
             helo: "commos.local".into(),
             auth: None,
+            encryption: Default::default(),
         }
     }
 
@@ -227,7 +228,7 @@ mod tests {
         ));
         let objects = ObjectService::new(blob, store.clone(), RelaySignal::new());
         let voicemails = VoicemailService::new(objects, store.clone(), RelaySignal::new());
-        VoicemailEmailer::new(transport(), mailboxes, false, store, voicemails)
+        VoicemailEmailer::new(Arc::new(transport()), mailboxes, false, store, voicemails)
     }
 
     #[test]

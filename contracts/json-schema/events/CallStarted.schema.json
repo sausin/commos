@@ -34,6 +34,10 @@
         },
         "device_id": {
           "$ref": "https://commos.dev/schemas/common.schema.json#/$defs/Uuid"
+        },
+        "emergency": {
+          "type": "boolean",
+          "description": "Whether it is to an emergency number."
         }
       },
       "required": [

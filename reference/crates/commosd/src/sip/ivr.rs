@@ -10,20 +10,17 @@
 //! up to a small attempt cap.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
 
-use tokio::net::UdpSocket;
 use tokio::sync::mpsc::UnboundedReceiver;
-use tokio::sync::watch;
 use tokio::time::{Duration, Instant};
 
-use super::dtmf::{decode_telephone_event, DtmfCollector};
+use super::dtmf::rtp_payload_type;
+use super::g711::{self, G711};
+use super::leg::{LegMedia, MAX_RTP};
 
 /// One PCMU RTP frame is 20 ms == 160 μ-law bytes at 8 kHz.
 const FRAME_BYTES: usize = 160;
 const FRAME_INTERVAL: Duration = Duration::from_millis(20);
-/// A fixed SSRC for the reference's outbound stream (single media source per session).
-const SSRC: u32 = 0x00C0_FFEE;
 /// Default attempt cap for a `repeat` invalid_action, so a wrong-key loop always terminates.
 const DEFAULT_MAX_ATTEMPTS: u32 = 3;
 /// Fixed RTP header length (no CSRC/extension — the common case for G.711 desk phones).
@@ -95,185 +92,152 @@ pub enum IvrOutcome {
     Invalid,
 }
 
-/// The result of a completed IVR session: the [`IvrOutcome`] plus the caller's latched RTP
-/// address (so a follow-on action — e.g. a voicemail beep — can keep talking to the caller).
-pub struct IvrResult {
-    pub outcome: IvrOutcome,
-    pub peer: Option<SocketAddr>,
-}
-
-/// Run the IVR menu on `sock`: play the prompt, collect a digit, and resolve it — repeating on
+/// Run the IVR menu on `leg`: play the prompt, collect a digit, and resolve it — repeating on
 /// invalid input per `invalid_action` up to `max_attempts`. Injected SIP INFO digits arrive on
-/// `info_rx`. Returns the outcome and the caller's latched address.
+/// `info_rx`.
 pub async fn run_ivr(
-    sock: &UdpSocket,
+    leg: &mut LegMedia,
     cfg: &IvrConfig,
     info_rx: &mut UnboundedReceiver<char>,
-) -> IvrResult {
-    let mut peer: Option<SocketAddr> = None;
-    let mut outcome = IvrOutcome::Timeout;
-    let audio_pt = cfg.codec.payload_type();
+) -> IvrOutcome {
+    let pt = cfg.codec.payload_type();
     for _ in 0..cfg.max_attempts.max(1) {
-        match play_and_collect(sock, &cfg.prompt, audio_pt, cfg.te_pt, cfg.timeout, info_rx, &mut peer).await {
-            Some(digit) => {
-                outcome = if let Some(dest) = cfg.options.get(&digit) {
-                    IvrOutcome::Selected { digit, destination: dest.clone() }
-                } else {
-                    // Unmatched digit → apply invalid_action.
-                    match cfg.invalid_action.as_str() {
-                        "repeat" => continue,
-                        "hangup" => IvrOutcome::Invalid,
-                        dest => IvrOutcome::Selected { digit, destination: dest.to_string() },
-                    }
-                };
-                break;
-            }
-            None => {
-                // No input this attempt: repeat replays the prompt; anything else ends here.
-                if cfg.invalid_action == "repeat" {
-                    continue;
-                }
-                outcome = IvrOutcome::Timeout;
-                break;
+        let pressed =
+            play_and_collect(leg, &cfg.prompt, pt, cfg.te_pt, cfg.timeout, info_rx).await;
+        let matched = pressed.and_then(|d| cfg.options.get(&d).map(|dest| (d, dest)));
+        if let Some((digit, dest)) = matched {
+            return IvrOutcome::Selected { digit, destination: dest.clone() };
+        }
+        match (cfg.invalid_action.as_str(), pressed) {
+            ("repeat", _) => continue,
+            (_, None) => return IvrOutcome::Timeout,
+            ("hangup", Some(_)) => return IvrOutcome::Invalid,
+            (dest, Some(digit)) => {
+                return IvrOutcome::Selected { digit, destination: dest.to_string() }
             }
         }
     }
-    IvrResult { outcome, peer }
+    IvrOutcome::Timeout
 }
 
-/// One attempt: latch the caller (persisting `peer` across attempts), stream `prompt` (G.711 at
-/// payload type `audio_pt`) as RTP while decoding inbound DTMF, and return the first digit
-/// collected (in-band or injected) within `timeout`, else `None`. Also reused by the voicemail
-/// retrieval driver ([`crate::sip::server`]) to play a prompt and collect one menu digit.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn play_and_collect(
-    sock: &UdpSocket,
+/// Stream `prompt` while decoding DTMF, and return the first digit pressed (in-band or injected),
+/// or `None` if there is none within `timeout` of the prompt **ending**. Pressing a digit cuts the
+/// prompt short.
+pub async fn play_and_collect(
+    leg: &mut LegMedia,
     prompt: &[u8],
     audio_pt: u8,
     te_pt: u8,
     timeout: Duration,
     info_rx: &mut UnboundedReceiver<char>,
-    peer: &mut Option<SocketAddr>,
 ) -> Option<char> {
-    let frames: Vec<&[u8]> = if prompt.is_empty() {
-        Vec::new()
-    } else {
-        prompt.chunks(FRAME_BYTES).collect()
-    };
-    let mut frame_idx = 0usize;
-    let mut seq: u16 = 0;
-    let mut ts: u32 = 0;
-    let mut first_frame = true;
-    let mut collector = DtmfCollector::new();
-    let mut buf = [0u8; 2048];
-
+    let mut frames = prompt.chunks(FRAME_BYTES);
+    let mut first = true;
+    let mut buf = [0u8; MAX_RTP];
     let mut ticker = tokio::time::interval(FRAME_INTERVAL);
-    let deadline = tokio::time::sleep_until(Instant::now() + timeout);
+    // A caller who sends no audio at all is never heard from, so the prompt never starts; bound that
+    // case by the same total time.
+    let length = FRAME_INTERVAL * frames.len() as u32;
+    let deadline = tokio::time::sleep_until(Instant::now() + length + timeout);
     tokio::pin!(deadline);
 
     loop {
         tokio::select! {
             _ = &mut deadline => return None,
-            // Out-of-band SIP INFO digit.
             Some(d) = info_rx.recv() => return Some(d),
-            // Inbound RTP: latch the caller, decode DTMF.
-            r = sock.recv_from(&mut buf) => {
-                if let Ok((n, from)) = r {
-                    peer.get_or_insert(from);
-                    if let Some(ev) = decode_telephone_event(&buf[..n], te_pt) {
-                        if let Some(d) = collector.push(ev) {
-                            return Some(d);
-                        }
+            r = leg.recv(&mut buf) => {
+                if let Ok(Some(n)) = r {
+                    if let Some(d) = leg.keys.pressed(&buf[..n], te_pt) {
+                        return Some(d);
                     }
                 }
             }
-            // Playout tick: once latched, send the next prompt frame (if any remain).
-            _ = ticker.tick() => {
-                if let (Some(dst), true) = (*peer, frame_idx < frames.len()) {
-                    let payload = frames[frame_idx];
-                    let pkt = rtp_frame(audio_pt, seq, ts, payload, first_frame);
-                    let _ = sock.send_to(&pkt, dst).await;
-                    seq = seq.wrapping_add(1);
-                    ts = ts.wrapping_add(payload.len() as u32);
-                    frame_idx += 1;
-                    first_frame = false;
+            _ = ticker.tick(), if frames.len() > 0 => {
+                if leg.peer.is_some() {
+                    if let Some(f) = frames.next() {
+                        leg.send_audio(audio_pt, f, first).await;
+                        first = false;
+                    }
                 }
             }
         }
     }
 }
 
-/// Play `audio` (G.711 at payload type `pt`) to `peer` as RTP at 20 ms cadence, returning once
-/// every frame is sent. Used for the voicemail "leave a message" beep after an IVR selects
-/// voicemail.
-pub async fn play(sock: &UdpSocket, peer: SocketAddr, pt: u8, audio: &[u8]) {
-    let mut seq: u16 = 0;
-    let mut ts: u32 = 0;
-    let mut first = true;
+/// Play `audio` (G.711 at payload type `pt`) at 20 ms cadence, returning once it is all sent. What
+/// the party says meanwhile is read and dropped, so it does not pile up for whoever reads next.
+pub async fn play(leg: &mut LegMedia, pt: u8, audio: &[u8]) {
     let mut ticker = tokio::time::interval(FRAME_INTERVAL);
-    for chunk in audio.chunks(FRAME_BYTES) {
-        ticker.tick().await;
-        let _ = sock.send_to(&rtp_frame(pt, seq, ts, chunk, first), peer).await;
-        seq = seq.wrapping_add(1);
-        ts = ts.wrapping_add(chunk.len() as u32);
-        first = false;
+    let mut buf = [0u8; MAX_RTP];
+    let mut frames = audio.chunks(FRAME_BYTES);
+    let mut first = true;
+    while frames.len() > 0 {
+        tokio::select! {
+            _ = ticker.tick() => {
+                if let Some(f) = frames.next() {
+                    leg.send_audio(pt, f, first).await;
+                    first = false;
+                }
+            }
+            r = leg.recv(&mut buf) => if r.is_err() { return },
+        }
     }
 }
 
-/// A shared in-memory buffer for a voicemail message; bounded by the deposit time limit.
-pub type Capture = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
+/// Play `audio` over and over, for ringback and hold music. Never returns; race it against
+/// whatever ends the wait. `pos` is where in the loop to continue from, so music resumes where it
+/// left off.
+pub async fn play_loop(leg: &mut LegMedia, pt: u8, audio: &[u8], pos: &mut usize) {
+    let mut ticker = tokio::time::interval(FRAME_INTERVAL);
+    let mut buf = [0u8; MAX_RTP];
+    let mut first = true;
+    loop {
+        tokio::select! {
+            _ = ticker.tick(), if !audio.is_empty() => {
+                if *pos >= audio.len() {
+                    *pos = 0;
+                }
+                let end = (*pos + FRAME_BYTES).min(audio.len());
+                leg.send_audio(pt, &audio[*pos..end], first).await;
+                *pos = end;
+                first = false;
+            }
+            r = leg.recv(&mut buf) => if r.is_err() { std::future::pending::<()>().await },
+        }
+    }
+}
 
-/// Capture the caller's inbound PCMU audio (payload, RTP header stripped) into `capture` until
-/// `stop` is signalled or `max` elapses — the voicemail recording phase after an IVR menu.
-/// Telephone-event (DTMF) packets are skipped. Mirrors the recording capture path so hangup
-/// (graceful `stop`) persists whatever was captured.
-pub async fn record_until_stop(
-    sock: &UdpSocket,
-    te_pt: u8,
-    capture: &Capture,
-    stop: &mut watch::Receiver<bool>,
-    max: Duration,
-) {
-    let mut buf = [0u8; 2048];
+/// Append the party's audio to `into` until `max` has elapsed, as μ-law whatever the leg's codec
+/// is: μ-law is what stored voicemail is. The caller ends it sooner by dropping the future, and
+/// keeps what was captured.
+pub async fn record(leg: &mut LegMedia, codec: G711, te_pt: u8, into: &mut Vec<u8>, max: Duration) {
+    let mut buf = [0u8; MAX_RTP];
     let deadline = tokio::time::sleep_until(Instant::now() + max);
     tokio::pin!(deadline);
     loop {
         tokio::select! {
             _ = &mut deadline => return,
-            _ = stop.changed() => return,
-            r = sock.recv_from(&mut buf) => {
-                let Ok((n, _from)) = r else { return };
-                // Skip DTMF telephone-events; capture PCMU payload only.
-                if super::dtmf::rtp_payload_type(&buf[..n]) == Some(te_pt) {
-                    continue;
+            r = leg.recv(&mut buf) => match r {
+                Ok(Some(n)) if n > RTP_HEADER_LEN && rtp_payload_type(&buf[..n]) != Some(te_pt) => {
+                    let audio = &buf[RTP_HEADER_LEN..n];
+                    match codec {
+                        G711::Ulaw => into.extend_from_slice(audio),
+                        G711::Alaw => into.extend(audio.iter().map(|&b| g711::alaw_to_ulaw(b))),
+                    }
                 }
-                if n > RTP_HEADER_LEN {
-                    let mut g = capture.lock().expect("capture mutex");
-                    g.extend_from_slice(&buf[RTP_HEADER_LEN..n]);
-                }
-            }
+                Ok(_) => {}
+                Err(_) => return,
+            },
         }
     }
-}
-
-/// Build a G.711 RTP packet at payload type `pt` with a 12-byte header. `marker` is set on the
-/// first packet of the talkspurt (RFC 3550 §5.1). Shared with the ring-back playout in
-/// [`crate::sip::server`].
-pub fn rtp_frame(pt: u8, seq: u16, ts: u32, payload: &[u8], marker: bool) -> Vec<u8> {
-    let mut p = Vec::with_capacity(12 + payload.len());
-    p.push(0x80); // version 2, no padding/extension/CSRC
-    p.push((if marker { 0x80 } else { 0x00 }) | (pt & 0x7f)); // marker + payload type
-    p.extend_from_slice(&seq.to_be_bytes());
-    p.extend_from_slice(&ts.to_be_bytes());
-    p.extend_from_slice(&SSRC.to_be_bytes());
-    p.extend_from_slice(payload);
-    p
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::sip::dtmf::TELEPHONE_EVENT_PT;
+    use std::net::SocketAddr;
+    use tokio::net::UdpSocket;
     use tokio::sync::mpsc;
 
     /// A telephone-event RTP packet for `event`, at the negotiated payload type.
@@ -298,8 +262,8 @@ mod tests {
 
     #[tokio::test]
     async fn plays_prompt_and_collects_matched_digit() {
-        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let port = server.local_addr().unwrap().port();
+        let mut server = LegMedia::bind().await.unwrap();
+        let port = server.port;
         let phone = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let srv_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
 
@@ -307,7 +271,7 @@ mod tests {
         let (_tx, mut rx) = mpsc::unbounded_channel::<char>();
 
         // Drive the IVR on the server socket.
-        let handle = tokio::spawn(async move { run_ivr(&server, &config, &mut rx).await.outcome });
+        let handle = tokio::spawn(async move { run_ivr(&mut server, &config, &mut rx).await });
 
         // Latch the session, then press "1".
         phone.send_to(&[0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF], srv_addr).await.unwrap();
@@ -331,21 +295,21 @@ mod tests {
 
     #[tokio::test]
     async fn injected_info_digit_is_collected() {
-        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut server = LegMedia::bind().await.unwrap();
         let config = cfg(&[('9', "hangup")], "hangup");
         let (tx, mut rx) = mpsc::unbounded_channel::<char>();
         tx.send('9').unwrap(); // SIP INFO digit arrives immediately
-        let outcome = run_ivr(&server, &config, &mut rx).await.outcome;
+        let outcome = run_ivr(&mut server, &config, &mut rx).await;
         assert_eq!(outcome, IvrOutcome::Selected { digit: '9', destination: "hangup".into() });
     }
 
     #[tokio::test]
     async fn no_input_with_hangup_action_times_out() {
-        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut server = LegMedia::bind().await.unwrap();
         let config = cfg(&[('1', "voicemail")], "hangup"); // no repeat → single attempt
         let (_tx, mut rx) = mpsc::unbounded_channel::<char>();
         // No caller, no digit → the collection window expires.
-        let outcome = run_ivr(&server, &config, &mut rx).await.outcome;
+        let outcome = run_ivr(&mut server, &config, &mut rx).await;
         assert_eq!(outcome, IvrOutcome::Timeout);
     }
 

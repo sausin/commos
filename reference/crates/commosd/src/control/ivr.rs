@@ -28,6 +28,7 @@ pub struct IvrPatch {
     pub options: Option<serde_json::Value>,
     pub timeout_ms: Option<i64>,
     pub invalid_action: Option<String>,
+    pub label: Option<String>,
 }
 
 /// The IVR service. Stateless between requests — all state lives in the [`Store`].
@@ -51,11 +52,13 @@ impl IvrService {
         prompt_object_id: Option<Uuid>,
         timeout_ms: Option<i64>,
         invalid_action: Option<String>,
+        label: Option<String>,
     ) -> Result<Ivr, IvrError> {
         let mut ivr = Ivr::new(tenant, options);
         ivr.prompt_object_id = prompt_object_id;
         ivr.timeout_ms = timeout_ms;
         ivr.invalid_action = invalid_action;
+        ivr.label = label;
         self.store
             .commit(Tx { ivrs: vec![ivr.clone()], ..Default::default() })
             .await?;
@@ -91,6 +94,9 @@ impl IvrService {
         if let Some(a) = patch.invalid_action {
             ivr.invalid_action = Some(a);
         }
+        if let Some(l) = patch.label {
+            ivr.label = Some(l);
+        }
         ivr.base.touch();
         self.store
             .commit(Tx { ivrs: vec![ivr.clone()], ..Default::default() })
@@ -124,7 +130,7 @@ mod tests {
         let s = svc();
         let t = Uuid::now_v7();
         let ivr = s
-            .create(t, serde_json::json!({"1": "queue:sales"}), None, Some(5000), Some("repeat".into()))
+            .create(t, serde_json::json!({"1": "queue:sales"}), None, Some(5000), Some("repeat".into()), None)
             .await
             .unwrap();
         assert_eq!(ivr.timeout_ms, Some(5000));
@@ -152,7 +158,7 @@ mod tests {
         let s = svc();
         let a = Uuid::now_v7();
         let b = Uuid::now_v7();
-        let ivr = s.create(a, serde_json::json!({}), None, None, None).await.unwrap();
+        let ivr = s.create(a, serde_json::json!({}), None, None, None, None).await.unwrap();
         assert!(matches!(s.get(b, ivr.base.id).await, Err(IvrError::NotFound)));
     }
 }

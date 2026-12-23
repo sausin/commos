@@ -1,298 +1,291 @@
-//! Call-queue answer path and the queue-wait driver (greeting + MoH + agent ring).
+//! Waiting in a queue: music and announcements until a member answers, or a call back instead.
+//!
+//! Whoever came first is served first: a caller is put through only when there are more people free than
+//! callers before them. Somebody who asked to be called back keeps their place,
+//! unless they do not answer.
 
 use super::*;
+use super::call::{Call, Next};
+use super::dial::{Rung, Target};
+use super::party::Who;
+use crate::control::dest::Dest;
+use crate::control::routing::{OriginateRequest, Outcome};
+use crate::sip::queuewait::{next_registered, WaitConfig};
+use crate::sip::{g711::{self, G711}, ivr};
+use commos_core::entities::call::{CallState, Direction};
+use commos_core::entities::queue::{Queue, QueueStrategy};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-impl SipServer {
-    /// Answer a caller who reached a `queue:<uuid>` target and hand them to the queue-wait
-    /// treatment loop: they are answered immediately (never left ringing) and then hear a
-    /// greeting, music-on-hold, and periodic announcements while CommOS repeatedly tries to
-    /// place them with an available registered member, overflowing after the queue's
-    /// `max_wait_ms`. Mirrors [`Self::answer_with_ivr`]: bind a caller RTP socket, spawn the
-    /// driver, answer `200`, and track it as a [`Media::Ivr`] session so a caller BYE stops it.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn answer_with_queue(
-        &self,
-        resp: &Responder,
-        msg: &SipMessage,
-        call_id: Uuid,
-        call_id_hdr: &str,
-        queue_id: Uuid,
-        g711: g711::G711,
-        te_pt: u8,
-    ) -> std::io::Result<()> {
-        let tenant = self.default_tenant;
-        let queue = match self.store.get_queue(tenant, queue_id).await {
-            Ok(Some(q)) => q,
-            _ => {
-                tracing::warn!(%queue_id, "queue not found; falling back to echo");
-                return self.answer_with_echo(resp, msg, call_id, call_id_hdr).await;
-            }
-        };
+/// How often to see whether it is somebody's turn to be called back.
+const LOOK: Duration = Duration::from_secs(2);
+/// How often to try to reach them, and how long to leave between.
+const TRIES: u32 = 3;
+const APART: Duration = Duration::from_secs(60);
+/// After this long nobody expects the call any more.
+const STALE: Duration = Duration::from_secs(4 * 3600);
 
-        // Preload prompts (transcoded to the negotiated codec) so the spawned driver — which has
-        // no `&self` — can voice them. A missing prompt file falls back to a short beep.
-        let greeting = self
-            .load_prompt("queue-greeting", g711)
-            .await
-            .unwrap_or_else(|| g711::beep(200, g711));
-        let hold_prompt = self
-            .load_prompt("queue-thankyou", g711)
-            .await
-            .unwrap_or_else(|| g711::beep(120, g711));
+/// A place in a queue, given up when dropped.
+struct Place {
+    server: Arc<SipServer>,
+    queue: Uuid,
+    key: u64,
+}
 
-        let sock = match UdpSocket::bind("0.0.0.0:0").await {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(error = %e, "could not bind queue RTP socket; falling back to echo");
-                return self.answer_with_echo(resp, msg, call_id, call_id_hdr).await;
-            }
-        };
-        let rtp_port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
-
-        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-        let display = self.call_display_name(call_id).await;
-        let wait = crate::sip::queuewait::WaitConfig::from_max_wait_ms(queue.max_wait_ms);
-        let task = tokio::spawn(Self::queue_wait_driver(
-            sock,
-            g711,
-            te_pt,
-            self.media_ip,
-            call_id,
-            self.moh.clone(),
-            self.music_on_hold,
-            self.registrations.clone(),
-            queue.members.clone(),
-            tenant,
-            wait,
-            queue.overflow_ref.clone(),
-            self.no_answer_timeout,
-            greeting,
-            hold_prompt,
-            display,
-            stop_rx,
-        ));
-
-        let audio = codec::Codec {
-            pt: g711.payload_type(),
-            name: g711.sdp_name().to_string(),
-            clock: 8000,
-        };
-        let sdp = self.build_sdp(rtp_port, &audio, te_pt, None);
-        if !call_id_hdr.is_empty() {
-            self.dialogs.lock().expect("dialogs mutex").insert(
-                call_id_hdr.to_string(),
-                Dialog {
-                    call_id,
-                    media: Media::Ivr {
-                        task,
-                        stop: stop_tx,
-                    },
-                    callee: None,
-                    caller: None,
-                    info_tx: None,
-                    answer_sdp: sdp.clone(),
-                },
-            );
-        } else {
-            let _ = stop_tx.send(true);
-        }
-
-        self.mark_answered(call_id).await;
-        let ok = self.build_invite_ok(msg, &sdp, call_id);
-        tracing::info!(%call_id, %queue_id, rtp_port, members = queue.members.len(),
-            "SIP INVITE answered (queue wait)");
-        resp.send(ok.as_bytes()).await
+impl Place {
+    fn take(server: &Arc<SipServer>, queue: Uuid) -> Place {
+        static KEYS: AtomicU64 = AtomicU64::new(1);
+        let key = KEYS.fetch_add(1, Ordering::Relaxed);
+        server.waiting_lines.lock().expect("queues").entry(queue).or_default().push(key);
+        Place { server: server.clone(), queue, key }
     }
 
-    /// The queue-wait treatment loop (spawned; no `&self`). Latches the caller's RTP, plays the
-    /// greeting, then loops: try to place the caller with the next registered member (via
-    /// [`ivr_transfer`], which rings them and splices on answer); if none answers, play
-    /// music-on-hold for a poll interval with a periodic announcement; overflow once
-    /// `max_wait` elapses. Ends when the caller hangs up (`stop`), a member connects, or
-    /// overflow completes.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn queue_wait_driver(
-        sock: UdpSocket,
-        codec: g711::G711,
-        te_pt: u8,
-        media_ip: IpAddr,
-        call_id: Uuid,
-        moh: Arc<crate::sip::moh::MohSource>,
-        music_on_hold: bool,
-        registrations: RegistrationRegistry,
-        members: Vec<String>,
-        tenant: Uuid,
-        wait: crate::sip::queuewait::WaitConfig,
-        overflow_ref: Option<String>,
-        no_answer_timeout: Duration,
-        greeting: Vec<u8>,
-        hold_prompt: Vec<u8>,
-        display: Option<String>,
-        mut stop_rx: tokio::sync::watch::Receiver<bool>,
-    ) {
-        let pt = codec.payload_type();
-        // Latch the caller's RTP source (symmetric RTP) from their first packet, so we know
-        // where to stream hold music. Give up if they never send media.
-        let mut buf = vec![0u8; MAX_DATAGRAM];
-        let peer = {
-            let latch =
-                tokio::time::timeout(Duration::from_secs(10), sock.recv_from(&mut buf)).await;
-            match latch {
-                Ok(Ok((_, from))) => from,
-                _ => {
-                    tracing::warn!(%call_id, "queue: caller sent no RTP; ending wait");
-                    return;
-                }
+    /// How many came before.
+    fn ahead(&self) -> usize {
+        let lines = self.server.waiting_lines.lock().expect("queues");
+        lines.get(&self.queue).and_then(|l| l.iter().position(|k| *k == self.key)).unwrap_or(0)
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut lines = self.server.waiting_lines.lock().expect("queues");
+        if let Some(line) = lines.get_mut(&self.queue) {
+            line.retain(|k| *k != self.key);
+            if line.is_empty() {
+                lines.remove(&self.queue);
+            }
+        }
+    }
+}
+
+impl Call {
+    pub(super) async fn queue(&mut self, id: Uuid) -> Next {
+        let queue = match self.server.svc.store.get_queue(self.server.cfg.tenant, id).await {
+            Ok(Some(q)) => q,
+            other => {
+                tracing::error!(call_id = %self.id, %id, error = ?other.err(), "queue not found");
+                return self.unobtainable(404, "Not Found", Outcome::Failed("NO_SUCH_QUEUE")).await;
             }
         };
+        match self.wait_in_line(&queue).await {
+            Err(next) => next,
+            Ok(()) => match queue.overflow_ref.as_deref().filter(|r| !r.trim().is_empty()) {
+                Some(to) => Next::Go(Dest::parse(to)),
+                None => Next::End(Outcome::Ended("QUEUE_TIMEOUT")),
+            },
+        }
+    }
 
-        // Greeting.
-        ivr::play(&sock, peer, pt, &greeting).await;
+    /// Keep the caller company until a member takes the call (`Err`), or they have waited long
+    /// enough (`Ok`).
+    async fn wait_in_line(&mut self, queue: &Queue) -> Result<(), Next> {
+        let wait = WaitConfig::from_max_wait_ms(queue.max_wait_ms);
+        let g = self.answer().await?;
+        let place = Place::take(&self.server, queue.base.id);
+        let greeting = self.prompt("queue-greeting", g).await.unwrap_or_else(|| g711::beep(200, g));
+        let still_here = self.prompt("queue-thankyou", g).await.unwrap_or_else(|| g711::beep(120, g));
+        let offer = self.callback_offer(queue, g).await;
+        let music = if self.server.cfg.music_on_hold { self.server.svc.moh.for_codec(g) } else { Arc::default() };
+        let pt = g.payload_type();
+        self.play(&greeting).await?;
 
         let start = tokio::time::Instant::now();
-        let mut announced = 0u32;
-        let mut cursor = 0usize;
-        loop {
-            if *stop_rx.borrow() {
-                break; // caller hung up
-            }
-            if wait.overflow_due(start.elapsed()) {
-                tracing::info!(%call_id, "queue: max wait reached; overflowing");
-                ivr::play(&sock, peer, pt, &hold_prompt).await;
-                if let Some(dest) = overflow_ref.as_deref() {
-                    if let Some(reg) = find_registered(&registrations, tenant, dest) {
-                        let _ = ivr_transfer(
-                            &sock,
-                            peer,
-                            &reg,
-                            media_ip,
-                            call_id,
-                            codec,
-                            te_pt,
-                            no_answer_timeout,
-                            display.clone(),
-                            &mut stop_rx,
-                        )
-                        .await;
+        let mut announced = 0;
+        let mut told = false;
+        let mut turn = self.server.rotation.fetch_add(1, Ordering::Relaxed);
+        let mut pos = 0;
+        while !wait.overflow_due(start.elapsed()) {
+            let mut free = self.server.free_members(queue, &self.payer).await;
+            let ahead = place.ahead();
+            let targets: Vec<_> = if free.iter().filter(|f| !f.is_empty()).count() <= ahead {
+                Vec::new() // for those before them
+            } else if queue.strategy == QueueStrategy::Ringall {
+                free.into_iter().flatten().collect()
+            } else {
+                match next_free(&queue.members, &free, turn) {
+                    Some(i) => {
+                        turn = i + 1;
+                        std::mem::take(&mut free[i])
                     }
+                    None => Vec::new(),
                 }
-                break;
-            }
-
-            // Try to place the caller with the next registered member.
-            if let Some(i) = crate::sip::queuewait::next_registered(
-                &members,
-                |m| find_registered(&registrations, tenant, m).is_some(),
-                cursor,
-            ) {
-                cursor = i + 1;
-                if let Some(reg) = find_registered(&registrations, tenant, &members[i]) {
-                    // ivr_transfer rings the member (ring-back to the caller) and, on answer,
-                    // relays until hangup. `true` → the caller was connected and the call is done.
-                    if ivr_transfer(
-                        &sock,
-                        peer,
-                        &reg,
-                        media_ip,
-                        call_id,
-                        codec,
-                        te_pt,
-                        no_answer_timeout,
-                        display.clone(),
-                        &mut stop_rx,
-                    )
-                    .await
-                    {
-                        return;
-                    }
-                    // Member did not answer → keep the caller waiting.
-                    if *stop_rx.borrow() {
-                        break;
-                    }
+            };
+            if !targets.is_empty() {
+                let mut ring = self.server.cfg.no_answer;
+                if let Some(max) = wait.max_wait {
+                    ring = ring.min(max.saturating_sub(start.elapsed()).max(Duration::from_secs(1)));
+                }
+                if let Rung::Answered(member) = self.ring_while(targets, ring, (pt, &music), &mut pos).await? {
+                    drop(place);
+                    return Err(self.talk(*member).await);
                 }
             }
-
-            // Periodic "still holding" announcement.
-            if wait.announce_due(start.elapsed(), announced) {
-                ivr::play(&sock, peer, pt, &hold_prompt).await;
+            let due = wait.announce_due(start.elapsed(), announced);
+            if due {
+                self.play(&still_here).await?;
                 announced += 1;
             }
-
-            // Hold music for one poll interval (or until the caller hangs up). When hold music
-            // is disabled, just wait quietly.
-            if music_on_hold {
-                let _ = tokio::time::timeout(
-                    wait.poll_every,
-                    moh.stream_until(&sock, peer, pt, codec, stop_rx.clone()),
-                )
-                .await;
-            } else {
-                tokio::select! {
-                    _ = tokio::time::sleep(wait.poll_every) => {}
-                    _ = stop_rx.changed() => {}
+            // At once if they have to wait, and then now and again.
+            if due || !std::mem::replace(&mut told, true) {
+                if queue.tell_position.unwrap_or(true) {
+                    let said = self.position(place.ahead(), g).await;
+                    self.play(&said).await?;
+                }
+                if let Some(offer) = &offer {
+                    if self.ask(offer, Duration::from_secs(3)).await? == Some('1') {
+                        let bye = self.prompt("vm-goodbye", g).await.unwrap_or_else(|| g711::beep(400, g));
+                        tracing::info!(call_id = %self.id, "queue: wants to be called back");
+                        tokio::spawn(call_back(place, queue.clone(), self.caller.who.clone()));
+                        self.play(&bye).await?;
+                        return Err(Next::End(Outcome::Ended("CALL_BACK")));
+                    }
                 }
             }
+            let me = self.caller.dialog.id;
+            let listening = ivr::play_loop(&mut self.caller.media, pt, &music, &mut pos);
+            self.inbox.during(me, tokio::time::timeout(wait.poll_every, listening)).await?.ok();
         }
-        tracing::info!(%call_id, waited_s = start.elapsed().as_secs(), "queue wait ended");
+        tracing::info!(call_id = %self.id, waited_s = start.elapsed().as_secs(), "queue: waited long enough");
+        Ok(())
     }
+
+    /// What offers to call them back, if the queue does that and we could.
+    async fn callback_offer(&self, queue: &Queue, g: G711) -> Option<Vec<u8>> {
+        let recording = queue.callback_object_id?;
+        let who = &self.caller.who;
+        if !self.server.can_call_back(queue, who).await {
+            tracing::info!(call_id = %self.id, number = %who.number, "queue: no call back offered to this number");
+            return None;
+        }
+        match self.server.svc.objects.get_bytes(self.server.cfg.tenant, recording).await {
+            Ok((_, bytes)) => Some(g711::transcode_ulaw(&bytes, g)), // kept as μ-law
+            Err(e) => {
+                tracing::warn!(error = %e, %recording, "queue: the recording that offers to call back is missing");
+                None
+            }
+        }
+    }
+
+    /// "You are next", or "you are caller number three". Nothing if the recordings are not installed.
+    async fn position(&self, ahead: usize, g: G711) -> Vec<u8> {
+        let mut names = match ahead {
+            0 => vec!["queue-youarenext".to_string()],
+            _ => vec!["queue-thereare".to_string()],
+        };
+        if ahead > 0 {
+            names.extend(spoken(ahead + 1));
+            names.push("queue-callswaiting".into());
+        }
+        let mut said = Vec::new();
+        for n in &names {
+            match self.prompt(n, g).await {
+                Some(p) => said.extend(p),
+                None => return Vec::new(), // half a sentence is worse than none
+            }
+        }
+        said
+    }
+}
+
+/// The recordings that say a number. Beyond 99 it is only "ninety-nine", which is bad enough.
+fn spoken(n: usize) -> Vec<String> {
+    let digits = |n: usize| format!("digits/{n}");
+    match n.min(99) {
+        n @ 0..=20 => vec![digits(n)],
+        n if n % 10 == 0 => vec![digits(n)],
+        n => vec![digits(n - n % 10), digits(n % 10)],
+    }
+}
+
+fn next_free(members: &[String], free: &[Vec<Target>], from: usize) -> Option<usize> {
+    next_registered(members, |m| members.iter().position(|x| x == m).is_some_and(|i| !free[i].is_empty()), from)
+}
+
+impl SipServer {
+    /// What to ring for each member who could take a call now. Someone already on a call is left alone.
+    async fn free_members(&self, queue: &Queue, payer: &str) -> Vec<Vec<Target>> {
+        let mut free = Vec::with_capacity(queue.members.len());
+        for m in &queue.members {
+            let dest = Dest::parse(m);
+            let busy = matches!(&dest, Dest::Extension(n) if self.on_a_call(n));
+            free.push(if busy { Vec::new() } else { self.targets(&dest, payer).await });
+        }
+        free
+    }
+
+    /// Whether the queue's members may call this number. A caller can claim to be anybody, and must not have
+    /// us call an expensive number that way.
+    async fn can_call_back(&self, queue: &Queue, who: &Who) -> bool {
+        if who.internal {
+            return true;
+        }
+        let member = queue.members.iter().find_map(|m| match Dest::parse(m) {
+            Dest::Extension(n) => Some(n),
+            _ => None,
+        });
+        match member {
+            Some(m) => !self.is_emergency(&who.number) && self.way_out(&who.number, &m, false).await.is_ok(),
+            None => false,
+        }
+    }
+}
+
+/// When it is their turn, ring a member, and connect whoever answers to them.
+async fn call_back(mut place: Place, queue: Queue, who: Who) {
+    let (server, tenant) = (place.server.clone(), place.server.cfg.tenant);
+    let (direction, to_ref) = match who.internal {
+        true => (Direction::Internal, format!("sip:{}", who.number)),
+        false => (Direction::Outbound, format!("external:{}", who.number)),
+    };
+    let start = tokio::time::Instant::now();
+    let mut turn = server.rotation.fetch_add(1, Ordering::Relaxed);
+    let mut tries = 0;
+    while tries < TRIES && start.elapsed() < STALE {
+        tokio::time::sleep(LOOK).await;
+        if place.ahead() > 0 {
+            continue;
+        }
+        let free = server.free_members(&queue, "").await;
+        let Some(i) = next_free(&queue.members, &free, turn) else { continue };
+        turn = i + 1;
+        tries += 1;
+        tracing::info!(queue = %queue.base.id, number = %who.number, tries, "queue: calling back");
+        let req = OriginateRequest {
+            direction,
+            from_ref: queue.members[i].clone(),
+            to_ref: to_ref.clone(),
+            idempotency_key: None,
+        };
+        let id = match server.svc.routing.originate(tenant, req).await {
+            Ok(call) => call.base.id,
+            Err(e) => {
+                tracing::warn!(error = %e, "queue: cannot call back");
+                return;
+            }
+        };
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            match server.svc.store.get_call(tenant, id).await {
+                Ok(Some(c)) if matches!(c.state, CallState::Answered | CallState::Held | CallState::Ended) => return,
+                Ok(Some(c)) if !c.state.is_terminal() => {}
+                _ => break,
+            }
+        }
+        if tries < TRIES {
+            // Nobody waits for somebody who did not answer: next time it is behind those who came since.
+            drop(place);
+            tokio::time::sleep(APART).await;
+            place = Place::take(&server, queue.base.id);
+        }
+    }
+    tracing::warn!(queue = %queue.base.id, number = %who.number, "queue: gave up calling back");
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    /// The queue-wait driver latches the caller, plays treatment audio, and — with no member to
-    /// answer — overflows and exits cleanly once `max_wait` elapses (never hangs on hold music).
-    #[tokio::test]
-    async fn queue_wait_driver_overflows_and_exits_with_no_members() {
-        use crate::control::registrations::RegistrationRegistry;
-
-        let driver_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let driver_addr = driver_sock.local_addr().unwrap();
-        let caller = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        // The caller sends one RTP-sized packet so the driver latches its address.
-        caller.send_to(&[0u8; 172], driver_addr).await.unwrap();
-
-        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-        let moh = Arc::new(crate::sip::moh::MohSource::synth());
-        let wait = crate::sip::queuewait::WaitConfig {
-            max_wait: Some(Duration::from_millis(300)),
-            announce_every: Duration::from_secs(30),
-            poll_every: Duration::from_millis(50),
-        };
-        let beep = g711::beep(20, g711::G711::Ulaw);
-        let driver = tokio::spawn(SipServer::queue_wait_driver(
-            driver_sock,
-            g711::G711::Ulaw,
-            dtmf::TELEPHONE_EVENT_PT,
-            "127.0.0.1".parse().unwrap(),
-            Uuid::now_v7(),
-            moh,
-            true,
-            RegistrationRegistry::new(),
-            Vec::new(), // no members → nobody to place the caller with
-            Uuid::now_v7(),
-            wait,
-            None, // no overflow target
-            Duration::from_secs(1),
-            beep.clone(),
-            beep,
-            None,
-            stop_rx,
-        ));
-
-        // The caller receives treatment audio (greeting / hold music).
-        let mut buf = [0u8; 2048];
-        assert!(
-            tokio::time::timeout(Duration::from_secs(2), caller.recv_from(&mut buf))
-                .await
-                .is_ok(),
-            "caller should hear queue treatment audio"
-        );
-        // The driver overflows shortly after max_wait and finishes (does not hang on MoH).
-        tokio::time::timeout(Duration::from_secs(3), driver)
-            .await
-            .expect("driver should finish after overflow")
-            .unwrap();
+    #[test]
+    fn says_numbers() {
+        let said = |n| super::spoken(n).join(" ").replace("digits/", "");
+        assert_eq!([said(2), said(13), said(40), said(57), said(400)], ["2", "13", "40", "50 7", "90 9"]);
     }
 }

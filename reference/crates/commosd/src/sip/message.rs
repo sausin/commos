@@ -561,7 +561,7 @@ fn header_params(value: &str) -> &str {
 /// Find a `;name=value` parameter (case-insensitive name) in a header value, searching only
 /// the parameter region so a `;tag=` inside an angle-bracketed URI is not confused with a
 /// header parameter of the same name.
-fn find_param(value: &str, key: &str) -> Option<String> {
+pub(crate) fn find_param(value: &str, key: &str) -> Option<String> {
     for part in header_params(value).split(';') {
         let part = part.trim();
         if part.is_empty() {
@@ -601,13 +601,23 @@ fn dialog_tag(seed: &str) -> String {
 /// and the peer's responses (including the callee's answer) are silently lost — the call then
 /// looks unanswered and wrongly diverts to voicemail.
 pub fn via_header(sent_by: SocketAddr) -> String {
-    format!("SIP/2.0/UDP {sent_by};rport;branch=z9hG4bK{}", rand_tag())
+    via("UDP", sent_by, &branch())
+}
+
+/// [`via_header`] for a given transport and [`branch`].
+pub fn via(transport: &str, sent_by: SocketAddr, branch: &str) -> String {
+    format!("SIP/2.0/{transport} {sent_by};rport;branch={branch}")
+}
+
+/// A fresh Via branch, which identifies the transaction.
+pub fn branch() -> String {
+    format!("z9hG4bK{}", rand_tag())
 }
 
 /// A CSPRNG-backed opaque token (128 bits, hex) for a locally-originated request's Via branch,
 /// From tag, and Call-ID. Unpredictable so an off-path attacker cannot guess the transaction
 /// identifiers and forge a matching response or in-dialog request over UDP.
-fn rand_tag() -> String {
+pub fn rand_tag() -> String {
     let mut b = [0u8; 16];
     getrandom::getrandom(&mut b).expect("OS CSPRNG available for SIP tag generation");
     let mut s = String::with_capacity(4 + 32);

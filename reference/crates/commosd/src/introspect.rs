@@ -33,6 +33,13 @@ impl RecentEvents {
         ring.push_back(event);
     }
 
+    /// What has come after the event with this id: everything we have, if it is too long ago.
+    pub fn since(&self, id: &str) -> Vec<EventJson> {
+        let ring = self.inner.lock().expect("introspection ring not poisoned");
+        let from = ring.iter().rposition(|e| e["id"] == id).map_or(0, |i| i + 1);
+        ring.iter().skip(from).cloned().collect()
+    }
+
     /// Snapshot newest-last.
     pub fn snapshot(&self) -> Vec<serde_json::Value> {
         let ring = self.inner.lock().expect("introspection ring not poisoned");

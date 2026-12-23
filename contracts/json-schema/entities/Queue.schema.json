@@ -33,6 +33,17 @@
     },
     "overflow_ref": {
       "type": "string"
+    },
+    "tell_position": {
+      "type": "boolean",
+      "description": "Tell callers how many are before them. Unset is yes."
+    },
+    "callback_object_id": {
+      "$ref": "https://commos.dev/schemas/common.schema.json#/$defs/Uuid",
+      "description": "A recording that says to press 1 to be called back. Without one, that is not offered."
+    },
+    "label": {
+      "type": "string"
     }
   },
   "required": [

@@ -190,6 +190,10 @@ impl Recorder {
         self.0.state.lock().expect("recorder mutex not poisoned").format = format;
     }
 
+    pub fn format(&self) -> AudioFormat {
+        self.0.state.lock().expect("recorder mutex not poisoned").format
+    }
+
     /// Append audio. Never blocks on storage.
     pub fn write(&self, audio: &[u8]) {
         let mut st = self.0.state.lock().expect("recorder mutex not poisoned");

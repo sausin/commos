@@ -17,6 +17,9 @@ pub struct CallStarted {
     pub to_ref: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device_id: Option<Uuid>,
+    /// Whether it is to an emergency number.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub emergency: bool,
 }
 
 impl EventPayload for CallStarted {

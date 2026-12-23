@@ -255,7 +255,7 @@ mod tests {
         store.put_sip_credential(tenant, "100", "s3cr3t").await.unwrap();
 
         let regs = RegistrationRegistry::new();
-        regs.register(tenant, "sip:100@127.0.0.1".to_string(), format!("sip:100@{phone_addr}"), None, 3600);
+        regs.register(tenant, "sip:100@127.0.0.1".to_string(), format!("sip:100@{phone_addr}"), None, 3600, None);
 
         // The fake phone: read NOTIFY #1, reply 401 with a challenge, then capture NOTIFY #2.
         let phone_task = tokio::spawn(async move {

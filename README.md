@@ -33,20 +33,27 @@ sudo scripts/install.sh --build --systemd     # detects your LAN IP, writes pbx.
 scripts/install.sh --build --data-dir ./data  # prints the exact command to run it
 ```
 
+Or with **Docker**, on Linux (amd64 or arm64):
+
+```bash
+docker run -d --name commos --restart unless-stopped --network host \
+  -v commos:/var/lib/commos ghcr.io/sausin/commos
+docker logs commos                            # says where the dashboard is, and its password
+```
+
+It is a small Alpine image, runs without privileges, and keeps everything in the `commos` volume. It needs the
+host's network because phones send sound to a port chosen for each call. Use `ghcr.io/sausin/commos:0.4` to get
+only fixes to 0.4, or `:0.4.0` for exactly that version; `latest` is the newest release. There is a
+[`compose.yaml`](compose.yaml) too.
+
 The binary boots on an **embedded SQLite** database — durable, with **no server to install**.
 Then:
 
-1. Open **`http://<box-ip>:8080/onboarding`** — answer two questions (what kind of place, how
-   many phones) and CommOS proposes an extension plan, a network layout, discovered phones, and
-   the exact DNS/DHCP lines so phones provision themselves. If the box has several network
-   interfaces it asks which one carries the phones so the right subnet is picked; you line up
-   each handset (by MAC — discovered ones are pre-filled, or type in a MAC for a phone not yet
-   powered on) with the extension it should own **and the name to show on its LCD**; and SSL
-   stays **off by default** — LAN phones reject a self-signed cert, so provisioning runs over
-   plain HTTP unless you have a CA-signed certificate (media is SRTP-encrypted either way). One
-   click applies it, tells you exactly **where the config was saved**, and offers a **Reboot
-   phones now** button that resyncs the handsets (SIP `check-sync`) so they come up registered
-   without a manual power-cycle.
+1. Open **`http://<box-ip>:8080/dashboard`** and follow **Find the phones on your network**. Four steps:
+   what kind of place it is and how many phones there will be; which phones were found, each with the
+   number and **the name to show on its screen** (add one by MAC if it has no power yet); a look over what
+   will be made; and how the phones learn where this box is, with the address for DHCP option 66 and a
+   button that **asks them to restart**. Doing it again later adds to what there is.
 2. Point each phone's SIP account at **`<box-ip>:5060`** (username = its extension) and place a
    call. Dial another extension for a two-way call; dial your own number for an echo test.
 3. Watch it live at **`/dashboard`**, scrape **`/metrics`**, or drive everything over the API.
@@ -101,6 +108,10 @@ list:
   lifecycle (`INITIATED → RINGING → ANSWERED → …`); hold / resume / transfer / hangup; a two-leg
   RTP bridge between registered phones (symmetric-RTP latching); SDP **codec negotiation**
   (transparent pass-through of any codec for bridged/trunked calls; PCMU/PCMA for prompts).
+- **Settings in the dashboard** — “Choose for me” asks what kind of place it is and fills in the rest;
+  “Every option” goes through all of them step by step, each with what it does, what is recommended and why.
+- **Calling from a web browser** — `/phone` is a softphone in a page, with hold, transfer, keypad and
+  voicemail. The dashboard has a link for each extension that signs its user in. It needs `https_listen`.
 - **PSTN / SIP trunking** — outbound calls to a carrier gateway (with digest auth) and inbound
   DID routing to any internal destination.
 - **Voicemail** — record-on-no-answer with a spoken "leave a message after the tone" greeting,
@@ -129,7 +140,7 @@ list:
   entities ride the same store, outbox, and API — proving voice is one workload of many.
 
 Everything is **multi-tenant** and runs from a **single binary** on either embedded SQLite
-(default, zero dependencies) or PostgreSQL (multi-node / HA).
+(default, zero dependencies, and right for nearly everybody) or a PostgreSQL server you already run.
 
 ## Capabilities
 
@@ -144,9 +155,9 @@ Shipped ✓ · Partial ◐ · Planned ○
 | Attribution chain ✓      | Recording ✓            | Billing / CDR + rating ✓    |
 | Capabilities / RBAC ◐    | Queues / ACD ✓         | Config-as-code ✓            |
 | OIDC / SSO ○             | Messaging · Presence ◐ | Metrics / observability ✓   |
-| WebAuthn / MFA ○         | Video / WebRTC ○       | Event streaming ◐           |
-| Device identity ○        | Conferences ○          | Automation ○                |
-| PIN / RFID / Bluetooth ○ | PSTN / SIP trunking ✓  | WASM plugins ○              |
+| WebAuthn / MFA ○         | Browser calling ✓      | Event streaming ◐           |
+| Device identity ○        | Conferences ✓          | Automation ✓                |
+| PIN ✓ · RFID ○           | PSTN / SIP trunking ✓  | WASM plugins ○              |
 
 ## Architecture
 
@@ -194,8 +205,8 @@ inlined** (an inline secret is rejected at boot):
 # pbx.yaml
 media_ip: "192.168.1.10"                          # the address advertised to phones for RTP
 sip_listen: "0.0.0.0:5060"                        # SIP/UDP ingress (null disables it)
-sips_listen: "0.0.0.0:5061"                       # SIP-over-TLS ingress (needs a --features tls build)
-sip_tls_cert: "/etc/commos/tls/sip-fullchain.pem" # PEM cert chain for SIPS
+sips_listen: "0.0.0.0:5061"                       # SIP-over-TLS ingress (null disables it)
+sip_tls_cert: "/etc/commos/tls/sip-fullchain.pem" # PEM cert chain; omit both and CommOS issues its own
 sip_tls_key: { ref_uri: "file:///etc/commos/tls/sip-key.pem" }  # key by reference, never inline
 record_calls: true                                # stream call audio to storage
 recordings_dir: "/mnt/nas/commos"                 # e.g. a mounted NAS share; object storage if unset
@@ -263,10 +274,10 @@ first-class **consumer**, not a dependency baked into the core.
 
 ## Scale
 
-The architecture is the same at every size. The control plane is **stateless** — all state lives
-in the store — so you scale out by adding nodes behind a load balancer and pointing them at one
-PostgreSQL. Start on a single Raspberry Pi with embedded SQLite; grow to a multi-node cluster
-without changing a line of application code.
+The architecture is meant to be the same at every size: start on a single Raspberry Pi with embedded
+SQLite, and grow without changing a line of application code. **Today that means one box.** Which phones are
+connected, and the calls in progress, are kept in the memory of the box they are on, so several boxes that
+share one PostgreSQL share their settings and history, but cannot yet put calls through to each other's phones.
 
 ```
 5  →  50  →  500  →  5,000  →  50,000  →  500,000 users
@@ -304,7 +315,7 @@ commos/
 ├─ conformance/     executable conformance harness (run.py + scenarios)
 └─ reference/       the commosd reference implementation
    ├─ ARCHITECTURE.md   contributor onboarding: layers, request lifecycles, feature map
-   ├─ deploy/           pbx.example.yaml · commosd.service (systemd) · docker-compose.yml
+   ├─ deploy/           pbx.example.yaml · commosd.service (systemd) · docker-compose.yml (PostgreSQL)
    ├─ scripts/          install.sh (installer) · smoke.sh (call-path smoke test)
    └─ crates/
       ├─ commos-core/   the domain model — pure data types, no I/O, no daemon deps
@@ -343,7 +354,9 @@ cargo build --release --target aarch64-unknown-linux-gnu --bin commosd # Raspber
 ```
 
 Releases are cut by pushing a `v*` tag; every architecture is built, checksummed, and signed with
-a keyless build-provenance attestation, then attached to a GitHub Release:
+a keyless build-provenance attestation, then attached to a GitHub Release. The same tag publishes the
+container image `ghcr.io/sausin/commos` for amd64 and arm64: `v0.4.1` becomes `0.4.1`, and also `0.4` and
+`latest` unless a newer version has them; a trial version such as `v0.5.0-rc.1` gets only its own name.
 
 | Architecture | libc | Target triple | Typical hardware |
 |---|---|---|---|
@@ -359,8 +372,8 @@ out of the box. See [`reference/README.md`](reference/README.md) for the full op
 
 An actively developed reference implementation on a frozen contract spine. The foundational
 volumes (Philosophy, Domain Model, Events, API, Architecture) are `FROZEN`; the platform surface
-above is real and growing. Production hardening — TLS/SRTP, full OIDC/RBAC, PSTN trunking,
-conferencing, WebRTC — is on the roadmap, tracked against the same contracts.
+above is real and growing. What is still open, OIDC and testing on more kinds of phones among it, is in
+[`TODO.md`](TODO.md).
 
 ```
 Phase 1 — Core Communications   ✓ Identity  ✓ SIP/RTP  ✓ Provisioning  ✓ Recording  ✓ Voicemail  ✓ IVR

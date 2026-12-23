@@ -96,6 +96,9 @@ pub struct ExtensionPatch {
     pub number: Option<String>,
     pub label: Option<String>,
     pub destination_ref: Option<String>,
+    pub do_not_disturb: Option<bool>,
+    pub unlisted: Option<bool>,
+    pub watches: Option<Vec<String>>,
 }
 
 /// The Provisioning service. Stateless between requests — all state lives in the [`Store`]
@@ -200,6 +203,24 @@ impl Provisioning {
         self.commit(Tx { users: vec![user.clone()], events: vec![ev], ..Default::default() })
             .await?;
         Ok(user)
+    }
+
+    /// Let a user do something, or no longer. Says whether that changed anything.
+    pub async fn allow(&self, tenant: Uuid, id: Uuid, capability: &str, yes: bool) -> Result<(User, bool), ProvisioningError> {
+        if capability.trim().is_empty() {
+            return Err(ProvisioningError::Invalid("capability is required".into()));
+        }
+        let mut user = self.store.get_user(tenant, id).await?.ok_or(ProvisioningError::NotFound)?;
+        if user.capabilities.iter().any(|c| c == capability) == yes {
+            return Ok((user, false));
+        }
+        match yes {
+            true => user.capabilities.push(capability.to_string()),
+            false => user.capabilities.retain(|c| c != capability),
+        }
+        user.base.touch();
+        self.commit(Tx { users: vec![user.clone()], ..Default::default() }).await?;
+        Ok((user, true))
     }
 
     /// Move a User to `ACTIVE` and emit `UserActivated`.
@@ -487,7 +508,19 @@ impl Provisioning {
             touched = true;
         }
         if let Some(label) = patch.label {
-            ext.label = Some(label);
+            ext.rename(Some(label).filter(|l| !l.trim().is_empty()));
+            touched = true;
+        }
+        if let Some(on) = patch.unlisted {
+            ext.unlisted = on;
+            touched = true;
+        }
+        if let Some(w) = patch.watches {
+            ext.watches = w.into_iter().map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect();
+            touched = true;
+        }
+        if let Some(on) = patch.do_not_disturb {
+            ext.do_not_disturb = on;
             touched = true;
         }
         if let Some(dest) = patch.destination_ref {

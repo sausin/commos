@@ -140,6 +140,16 @@ impl AgentRegistry {
         Ok(agent)
     }
 
+    /// The agent has gone. False if they were not there.
+    pub async fn sign_out(&self, tenant: Uuid, agent: Uuid) -> Result<bool, StoreError> {
+        let gone = self.agents.lock().expect("agent mutex not poisoned").remove(&(tenant, agent));
+        if gone.is_none() {
+            return Ok(false);
+        }
+        self.emit_state_changed(tenant, agent, "OFFLINE".into()).await?;
+        Ok(true)
+    }
+
     /// All agents for a tenant (tenant-scoped; other tenants are invisible).
     pub fn list(&self, tenant: Uuid) -> Vec<Agent> {
         let map = self.agents.lock().expect("agent mutex not poisoned");

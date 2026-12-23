@@ -81,6 +81,19 @@ pub async fn create_carrier(
 pub async fn get_carrier(State(st): State<AppState>, t: TenantContext, Path(id): Path<String>) -> Result<Json<Carrier>, Problem> {
     Ok(Json(st.trunking.get_carrier(t.tenant_id, tid(&id)?).await.map_err(terr)?))
 }
+#[derive(Deserialize)]
+pub struct PatchCarrier {
+    pub name: String,
+}
+/// `PATCH /v1/carriers/{id}`
+pub async fn patch_carrier(
+    State(st): State<AppState>,
+    admin: AdminContext,
+    Path(id): Path<String>,
+    Json(b): Json<PatchCarrier>,
+) -> Result<Json<Carrier>, Problem> {
+    Ok(Json(st.trunking.rename_carrier(admin.tenant_id, tid(&id)?, b.name).await.map_err(terr)?))
+}
 /// `DELETE /v1/carriers/{id}`
 pub async fn delete_carrier(State(st): State<AppState>, admin: AdminContext, Path(id): Path<String>) -> Result<StatusCode, Problem> {
     st.trunking.delete_carrier(admin.tenant_id, tid(&id)?).await.map_err(terr)?;
@@ -98,7 +111,9 @@ pub struct CreateGateway {
 }
 #[derive(Deserialize)]
 pub struct PatchGateway {
-    pub health: GatewayHealth,
+    pub address: Option<String>,
+    pub enabled: Option<bool>,
+    pub health: Option<GatewayHealth>,
 }
 
 /// `GET /v1/gateways`
@@ -129,14 +144,40 @@ pub async fn create_gateway(
 pub async fn get_gateway(State(st): State<AppState>, t: TenantContext, Path(id): Path<String>) -> Result<Json<Gateway>, Problem> {
     Ok(Json(st.trunking.get_gateway(t.tenant_id, tid(&id)?).await.map_err(terr)?))
 }
-/// `PATCH /v1/gateways/{id}` — set the observed health (`ONLINE`/`OFFLINE`).
+/// `PATCH /v1/gateways/{id}`
 pub async fn patch_gateway(
     State(st): State<AppState>,
     admin: AdminContext,
     Path(id): Path<String>,
     Json(b): Json<PatchGateway>,
 ) -> Result<Json<Gateway>, Problem> {
-    Ok(Json(st.trunking.set_gateway_health(admin.tenant_id, tid(&id)?, b.health).await.map_err(terr)?))
+    Ok(Json(st.trunking.update_gateway(admin.tenant_id, tid(&id)?, b.address, b.enabled, b.health).await.map_err(terr)?))
+}
+/// How a line is doing, for the dashboard.
+#[derive(Serialize)]
+pub struct GatewayStatus {
+    pub gateway_id: Uuid,
+    pub answering: bool,
+    /// `NONE` (it takes no login), `OK`, `NO_ANSWER` or `REFUSED`.
+    pub login: &'static str,
+    pub problem: Option<String>,
+}
+/// `GET /v1/gateway-status`: whether each carrier answers and accepts our login, right now.
+pub async fn gateway_status(State(st): State<AppState>, t: TenantContext) -> Result<Json<Page<GatewayStatus>>, Problem> {
+    use crate::control::trunking::Login;
+    let page = st.trunking.list_gateways(t.tenant_id, 200, None).await.map_err(terr)?;
+    let items = page.items.iter().filter_map(|g| {
+        let s = st.trunking.status.get(g.base.id)?;
+        let (login, refused) = match s.login {
+            Login::None => ("NONE", None),
+            Login::Ok => ("OK", None),
+            Login::NoAnswer => ("NO_ANSWER", None),
+            Login::Refused(401 | 403 | 407) => ("REFUSED", Some("they refuse our username or password".to_string())),
+            Login::Refused(code) => ("REFUSED", Some(format!("they refuse to log us in (code {code})"))),
+        };
+        Some(GatewayStatus { gateway_id: g.base.id, answering: s.answering, login, problem: s.problem.or(refused) })
+    });
+    Ok(Json(Page { items: items.collect(), next_cursor: None }))
 }
 /// `DELETE /v1/gateways/{id}`
 pub async fn delete_gateway(State(st): State<AppState>, admin: AdminContext, Path(id): Path<String>) -> Result<StatusCode, Problem> {
@@ -162,7 +203,11 @@ pub struct CreateTrunk {
 /// configured without seeing them.
 fn redact_trunk(mut t: Trunk) -> Trunk {
     if t.auth.is_some() {
-        t.auth = Some(serde_json::json!({ "configured": true }));
+        // Everything but the password.
+        let mut shown = t.auth.take().and_then(|a| a.as_object().cloned()).unwrap_or_default();
+        shown.retain(|k, _| matches!(k.as_str(), "username" | "caller_id" | "from" | "register" | "accept_from"));
+        shown.insert("configured".into(), true.into());
+        t.auth = Some(shown.into());
     }
     t
 }
@@ -196,6 +241,22 @@ pub async fn create_trunk(
 pub async fn get_trunk(State(st): State<AppState>, t: TenantContext, Path(id): Path<String>) -> Result<Json<Trunk>, Problem> {
     let trunk = st.trunking.get_trunk(t.tenant_id, tid(&id)?).await.map_err(terr)?;
     Ok(Json(redact_trunk(trunk)))
+}
+#[derive(Deserialize)]
+pub struct PatchTrunk {
+    pub channels_max: Option<i64>,
+    pub codecs: Option<Vec<String>>,
+    pub auth: Option<serde_json::Map<String, serde_json::Value>>,
+}
+/// `PATCH /v1/trunks/{id}`
+pub async fn patch_trunk(
+    State(st): State<AppState>,
+    admin: AdminContext,
+    Path(id): Path<String>,
+    Json(b): Json<PatchTrunk>,
+) -> Result<Json<Trunk>, Problem> {
+    let t = st.trunking.update_trunk(admin.tenant_id, tid(&id)?, b.channels_max, b.codecs, b.auth).await;
+    Ok(Json(redact_trunk(t.map_err(terr)?)))
 }
 /// `DELETE /v1/trunks/{id}`
 pub async fn delete_trunk(State(st): State<AppState>, admin: AdminContext, Path(id): Path<String>) -> Result<StatusCode, Problem> {
@@ -235,6 +296,21 @@ pub async fn create_did(
 /// `GET /v1/dids/{id}`
 pub async fn get_did(State(st): State<AppState>, t: TenantContext, Path(id): Path<String>) -> Result<Json<Did>, Problem> {
     Ok(Json(st.trunking.get_did(t.tenant_id, tid(&id)?).await.map_err(terr)?))
+}
+#[derive(Deserialize)]
+pub struct PatchDid {
+    pub carrier_id: Option<String>,
+    pub destination_ref: Option<String>,
+}
+/// `PATCH /v1/dids/{id}`
+pub async fn patch_did(
+    State(st): State<AppState>,
+    admin: AdminContext,
+    Path(id): Path<String>,
+    Json(b): Json<PatchDid>,
+) -> Result<Json<Did>, Problem> {
+    let carrier = opt_id(b.carrier_id, "carrier_id")?;
+    Ok(Json(st.trunking.update_did(admin.tenant_id, tid(&id)?, carrier, b.destination_ref).await.map_err(terr)?))
 }
 /// `DELETE /v1/dids/{id}`
 pub async fn delete_did(State(st): State<AppState>, admin: AdminContext, Path(id): Path<String>) -> Result<StatusCode, Problem> {

@@ -10,10 +10,16 @@ use crate::api::admin::{AdminAuth, HasAdminAuth};
 use crate::api::auth::{AuthConfig, HasAuthConfig};
 use crate::bus::EventBus;
 use crate::control::agents::AgentRegistry;
+use crate::control::audit::Audit;
+use crate::control::backup::Backups;
+use crate::control::certificates::Certificates;
+use crate::control::automations::Automations;
 use crate::control::callflow::CallFlowService;
+use crate::control::identities::Identities;
 use crate::control::ivr::IvrService;
 use crate::control::messaging::MessagingService;
 use crate::control::objects::ObjectService;
+use crate::control::phones::Phones;
 use crate::control::provisioning::Provisioning;
 use crate::control::queue::QueueService;
 use crate::control::realtime::RealtimeService;
@@ -28,9 +34,30 @@ use crate::introspect::RecentEvents;
 use crate::metrics::Metrics;
 use crate::store::Store;
 
+/// Asks the program to stop, once it has finished what it is doing, and start again.
+#[derive(Clone, Default)]
+pub struct Restart(Arc<(AtomicBool, tokio::sync::Notify)>);
+
+impl Restart {
+    pub fn request(&self) {
+        self.0 .0.store(true, Ordering::SeqCst);
+        self.0 .1.notify_one();
+    }
+
+    pub fn is_requested(&self) -> bool {
+        self.0 .0.load(Ordering::SeqCst)
+    }
+
+    pub async fn requested(&self) {
+        self.0 .1.notified().await;
+    }
+}
+
 /// Cheap-to-clone application state (all fields are `Arc`/handles).
 #[derive(Clone)]
 pub struct AppState {
+    /// Where phones' messages go. `None` when telephony is off.
+    pub exchange: Option<Arc<crate::sip::Exchange>>,
     pub store: Arc<dyn Store>,
     pub routing: Routing,
     pub messaging: MessagingService,
@@ -68,6 +95,8 @@ pub struct AppState {
     /// SIP registrar address advertised to phones (for auto-provisioning configs).
     pub media_ip: std::net::IpAddr,
     pub sip_port: u16,
+    /// The SIP plane's copies of the routing configuration, dropped when the API changes anything.
+    pub dial_tables: Arc<crate::control::dialtable::DialTables>,
     /// NTP time server written into provisioned phone configs. `None` → phones are pointed at
     /// the CommOS host (`media_ip`); set to a dedicated internal NTP appliance to override.
     pub ntp_server: Option<String>,
@@ -84,82 +113,37 @@ pub struct AppState {
     /// Human-readable description of the system of record (e.g. the SQLite file path), surfaced
     /// to the operator at the end of onboarding so they know where their configuration lives.
     pub storage_location: String,
+    /// PINs, and who is who.
+    pub identities: Identities,
+    /// Who changed what.
+    pub audit: Audit,
+    /// Whenever this happens, do that.
+    pub automations: Automations,
+    /// Which phone is which extension's.
+    pub phones: Phones,
+    /// Who is kept from talking to the SIP port.
+    pub door: Arc<crate::sip::door::Door>,
+    pub certificates: Certificates,
+    pub backups: Backups,
+    pub restart: Restart,
+    /// What can be changed in the dashboard.
+    pub settings: crate::control::settings::Settings,
+    /// Give phones settings that encrypt their calls, if this box takes encrypted connections.
+    pub phone_encryption: bool,
+    pub sips_port: Option<u16>,
+    /// Where the dashboard, the API and the web phone are served over HTTPS.
+    pub https_port: Option<u16>,
+    /// What each secret in the configuration is for, and where it is kept.
+    pub secret_refs: Arc<[(String, String)]>,
     pub bus: EventBus,
     pub recent: RecentEvents,
     /// Readiness flag — a node reports not-ready before it can serve and again while
     /// draining (CMOS-14-DEP-033), gating load-balancer membership.
-    ready: Arc<AtomicBool>,
+    pub ready: Arc<AtomicBool>,
     pub started_at: commos_core::common::Timestamp,
 }
 
 impl AppState {
-    // A wiring constructor called exactly once from `main`; each argument is a distinct
-    // shared handle, so bundling them into a struct would add indirection without clarity.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        store: Arc<dyn Store>,
-        routing: Routing,
-        messaging: MessagingService,
-        realtime: RealtimeService,
-        queues: QueueService,
-        ringing: RingingService,
-        call_flows: CallFlowService,
-        ivrs: IvrService,
-        trunking: TrunkingService,
-        provisioning: Provisioning,
-        webhooks: WebhookService,
-        objects: ObjectService,
-        recordings: RecordingService,
-        voicemails: VoicemailService,
-        metrics: Metrics,
-        agents: AgentRegistry,
-        registrations: RegistrationRegistry,
-        auth: AuthConfig,
-        admin: AdminAuth,
-        media_ip: std::net::IpAddr,
-        sip_port: u16,
-        ntp_server: Option<String>,
-        timezone: Option<String>,
-        phone_admin_password: Option<String>,
-        provision_dir: String,
-        storage_location: String,
-        bus: EventBus,
-        recent: RecentEvents,
-    ) -> Self {
-        AppState {
-            store,
-            routing,
-            messaging,
-            realtime,
-            queues,
-            ringing,
-            call_flows,
-            ivrs,
-            trunking,
-            provisioning,
-            webhooks,
-            objects,
-            recordings,
-            voicemails,
-            metrics,
-            agents,
-            registrations,
-            auth,
-            admin,
-            media_ip,
-            sip_port,
-            ntp_server,
-            timezone,
-            phone_admin_password,
-            provision_dir,
-            storage_location,
-            bus,
-            recent,
-            ready: Arc::new(AtomicBool::new(false)),
-            started_at: commos_core::common::Timestamp::now(),
-        }
-    }
-
     pub fn set_ready(&self, ready: bool) {
         self.ready.store(ready, Ordering::SeqCst);
     }
@@ -182,5 +166,12 @@ impl HasAuthConfig for AppState {
 impl HasAdminAuth for AppState {
     fn admin_auth(&self) -> &AdminAuth {
         &self.admin
+    }
+}
+
+impl AppState {
+    /// Tenant of the box's owner.
+    pub fn owner(&self) -> commos_core::common::Uuid {
+        commos_core::common::Uuid::parse(crate::api::admin::ADMIN_DEV_TENANT).expect("valid UUIDv7")
     }
 }

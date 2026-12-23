@@ -31,13 +31,14 @@
 #   --no-admin-password    Do NOT set an admin password. The operator console (dashboard,
 #                          onboarding, metrics) is then reachable only from the local network and
 #                          admin actions fall back to dev mode. Not recommended off a trusted LAN.
-#   --tls                  Enable SIP-over-TLS (SIPS). With no --tls-cert, a self-signed cert is
-#                          generated (openssl required); builds the binary with --features tls.
-#   --tls-cert <path>      Use this PEM certificate chain for SIPS (e.g. a Let's Encrypt
+#   --tls                  Enable SIP-over-TLS (SIPS). With no --tls-cert, CommOS issues and renews
+#                          a certificate of its own.
+#   --tls-cert <path>      Use this PEM certificate chain for SIPS and HTTPS (e.g. a Let's Encrypt
 #                          fullchain.pem). Implies --tls.
 #   --tls-key <path>       PEM private key for --tls-cert (e.g. Let's Encrypt privkey.pem). Stored
 #                          0600 and referenced from config. Implies --tls.
 #   --sip-tls-port <port>  SIPS (SIP/TLS) port (default: 5061)
+#   --https-port <port>    Port for the dashboard and API over HTTPS (default: 8443; 0 = off)
 #   --bin <path>           Path to the commosd binary (default: auto-locate on PATH / target dir)
 #   --config <path>        Where to write pbx.yaml (default: <data-dir>/pbx.yaml)
 #   --sounds               Download the Asterisk audio prompt pack without prompting (voicemail
@@ -55,6 +56,7 @@ set -euo pipefail
 HTTP_PORT=8080
 SIP_PORT=5060
 SIP_TLS_PORT=5061
+HTTPS_PORT=8443
 MEDIA_IP=""
 TIMEZONE=""
 NTP_SERVER=""
@@ -107,6 +109,7 @@ while [ $# -gt 0 ]; do
     --tls-cert) TLS_CERT="$2"; DO_TLS=1; shift 2;;
     --tls-key) TLS_KEY="$2"; DO_TLS=1; shift 2;;
     --sip-tls-port) SIP_TLS_PORT="$2"; shift 2;;
+    --https-port) HTTPS_PORT="$2"; shift 2;;
     --bin) BIN="$2"; shift 2;;
     --config) CONFIG="$2"; shift 2;;
     --sounds) DO_SOUNDS=1; shift;;
@@ -232,12 +235,8 @@ if [ -z "$BIN" ]; then
 fi
 if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
   if [ "$DO_BUILD" = "1" ] && command -v cargo >/dev/null 2>&1; then
-    # SIP-over-TLS needs the `tls` cargo feature compiled in; keep the default features too.
-    FEATURES_ARG=""
-    [ "$DO_TLS" = "1" ] && FEATURES_ARG="--features tls"
-    log "building commosd (release${FEATURES_ARG:+, $FEATURES_ARG}) — this can take a few minutes…"
-    # shellcheck disable=SC2086
-    ( cd "$REPO_DIR" && cargo build --release --bin commosd $FEATURES_ARG )
+    log "building commosd (release) — this can take a few minutes…"
+    ( cd "$REPO_DIR" && cargo build --release --bin commosd )
     BIN="$REPO_DIR/target/release/commosd"
   else
     die "commosd binary not found. Provide --bin <path>, put it on PATH, or pass --build (needs cargo)."
@@ -357,49 +356,17 @@ elif [ "$NO_ADMIN_PW" = "1" ]; then
   warn "no admin password set (--no-admin-password): the console is reachable only from the local network."
 fi
 
-# ---- SIP-over-TLS (SIPS) certificate ----------------------------------------------------
-# Encrypting the SIP signalling channel protects the SDES SRTP keys and call metadata in
-# transit. The operator can bring their own cert (e.g. Let's Encrypt) with --tls-cert/--tls-key;
-# otherwise, with --tls we generate a self-signed cert so SIPS works out of the box. The private
-# key is a file-referenced secret (never inlined — CMOS-14-DEP-083); the cert is a public path.
-SIPS_YAML=""
-if [ "$DO_TLS" = "1" ]; then
-  # Bring-your-own cert (Let's Encrypt / internal CA): use the operator's files as-is.
-  if [ -n "$TLS_CERT" ] || [ -n "$TLS_KEY" ]; then
-    [ -n "$TLS_CERT" ] && [ -n "$TLS_KEY" ] || die "TLS: --tls-cert and --tls-key must be given together"
-    [ -f "$TLS_CERT" ] || die "TLS: cert not found: $TLS_CERT"
-    [ -f "$TLS_KEY" ]  || die "TLS: key not found: $TLS_KEY"
-    CERT_PATH="$TLS_CERT"
-    KEY_PATH="$TLS_KEY"
-    ok "SIPS enabled with your certificate: $CERT_PATH"
-    warn "ensure the key ($KEY_PATH) is readable by the commosd service user and kept 0600."
-  else
-    # Self-signed fallback — needs openssl.
-    command -v openssl >/dev/null 2>&1 || die "TLS: openssl not found. Install it, or pass --tls-cert/--tls-key."
-    TLS_DIR="$DATA_DIR/tls"
-    mkdir -p "$TLS_DIR"
-    CERT_PATH="$TLS_DIR/sip-cert.pem"
-    KEY_PATH="$TLS_DIR/sip-key.pem"
-    # SAN covers the media/registrar IP phones connect to (and localhost). 825 days is the max a
-    # public CA would issue; fine for a self-signed cert phones are told to trust.
-    SAN="subjectAltName=IP:$MEDIA_IP,DNS:localhost,IP:127.0.0.1"
-    log "generating a self-signed SIPS certificate (CN=$MEDIA_IP)…"
-    if openssl req -x509 -newkey rsa:2048 -nodes \
-         -keyout "$KEY_PATH" -out "$CERT_PATH" -days 825 \
-         -subj "/CN=$MEDIA_IP" -addext "$SAN" >/dev/null 2>&1; then
-      :
-    else
-      # Older OpenSSL without -addext: fall back to a CN-only cert.
-      warn "openssl -addext unsupported; issuing a CN-only cert (no SAN). Upgrade openssl for SAN."
-      openssl req -x509 -newkey rsa:2048 -nodes \
-        -keyout "$KEY_PATH" -out "$CERT_PATH" -days 825 -subj "/CN=$MEDIA_IP" >/dev/null 2>&1 \
-        || die "TLS: self-signed certificate generation failed"
-    fi
-    chmod 600 "$KEY_PATH"
-    ok "self-signed SIPS certificate: $CERT_PATH (key $KEY_PATH, 0600)"
-    warn "self-signed cert: phones must be set to trust it (or disable cert validation on the LAN)."
-  fi
-  SIPS_YAML="sips_listen: \"0.0.0.0:$SIP_TLS_PORT\""$'\n'"sip_tls_cert: \"$CERT_PATH\""$'\n'"sip_tls_key:"$'\n'"  ref_uri: \"file://$KEY_PATH\""
+# ---- certificate ------------------------------------------------------------------------
+# The operator can bring their own (e.g. Let's Encrypt) with --tls-cert/--tls-key; otherwise CommOS
+# issues one itself. The private key is a file-referenced secret (never inlined — CMOS-14-DEP-083).
+CERT_YAML=""
+if [ -n "$TLS_CERT" ] || [ -n "$TLS_KEY" ]; then
+  [ -n "$TLS_CERT" ] && [ -n "$TLS_KEY" ] || die "TLS: --tls-cert and --tls-key must be given together"
+  [ -f "$TLS_CERT" ] || die "TLS: cert not found: $TLS_CERT"
+  [ -f "$TLS_KEY" ]  || die "TLS: key not found: $TLS_KEY"
+  CERT_YAML="sip_tls_cert: \"$TLS_CERT\""$'\n'"sip_tls_key:"$'\n'"  ref_uri: \"file://$TLS_KEY\""
+  ok "using your certificate: $TLS_CERT"
+  warn "ensure the key ($TLS_KEY) is readable by the commosd service user and kept 0600."
 fi
 
 # ---- write pbx.yaml ---------------------------------------------------------------------
@@ -422,9 +389,13 @@ fi
   # Phone clock (provisioning): timezone for local-time display, and the NTP source to sync from.
   [ -n "$TIMEZONE" ] && echo "timezone: \"$TIMEZONE\"   # phones display local time in this zone"
   [ -n "$NTP_SERVER" ] && echo "ntp_server: \"$NTP_SERVER\"   # phones sync their clock from here"
+  if [ "$HTTPS_PORT" != "0" ]; then
+    echo "https_listen: \"0.0.0.0:$HTTPS_PORT\"   # the dashboard over HTTPS; browsers need it to make calls"
+  fi
+  [ -n "$CERT_YAML" ] && echo "$CERT_YAML"
   if [ "$DO_TLS" = "1" ]; then
     echo "# SIP-over-TLS (SIPS): protects SDES SRTP keys + call metadata in transit."
-    echo "$SIPS_YAML"
+    echo "sips_listen: \"0.0.0.0:$SIP_TLS_PORT\""
     echo "require_sip_auth: true   # TLS is exposed beyond the LAN; demand per-device SIP credentials."
   fi
   [ -n "$ADMIN_YAML" ] && echo "$ADMIN_YAML"
@@ -539,5 +510,5 @@ if [ "$DO_TLS" = "1" ]; then
   ok "SIPS (SIP-over-TLS) is enabled on port $SIP_TLS_PORT."
 else
   warn "SIP/RTP signalling is unencrypted over UDP $SIP_PORT. Keep it off the public internet, or"
-  warn "re-run with --tls (self-signed) or --tls-cert/--tls-key (e.g. Let's Encrypt) to enable SIPS."
+  warn "re-run with --tls or --tls-cert/--tls-key (e.g. Let's Encrypt) to enable SIPS."
 fi

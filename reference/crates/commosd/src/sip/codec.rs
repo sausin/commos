@@ -35,13 +35,13 @@ pub struct Codec {
 }
 
 impl Codec {
-    /// The `a=rtpmap` value for this codec (`PCMU/8000`).
-    pub fn rtpmap(&self) -> String {
-        format!("{}/{}", self.name, self.clock)
+    pub fn g711(g: super::g711::G711) -> Codec {
+        Codec { pt: g.payload_type(), name: g.sdp_name().into(), clock: 8000 }
     }
 }
 
 /// The parsed audio media of an SDP body: payload types in preference order plus their rtpmap.
+#[derive(Clone)]
 pub struct AudioMedia {
     /// Audio payload types in the offer's preference order (from the `m=audio` line).
     pub pts: Vec<u8>,
@@ -50,6 +50,60 @@ pub struct AudioMedia {
 }
 
 impl AudioMedia {
+    /// An offer of exactly these codecs, in order, plus DTMF at payload type `te`.
+    pub fn of(codecs: &[Codec], te: u8) -> AudioMedia {
+        let mut pts = Vec::new();
+        let mut map = HashMap::new();
+        for c in codecs {
+            map.entry(c.pt).or_insert_with(|| {
+                pts.push(c.pt);
+                (c.name.clone(), c.clock)
+            });
+        }
+        pts.push(te);
+        map.insert(te, ("TELEPHONE-EVENT".into(), 8000));
+        AudioMedia { pts, map }
+    }
+
+    /// Whether `codec` is among those offered.
+    pub fn offers(&self, codec: &Codec) -> bool {
+        self.pts.iter().any(|&pt| {
+            self.name_clock(pt).is_some_and(|(n, c)| n == codec.name.to_ascii_uppercase() && c == codec.clock)
+        })
+    }
+
+    /// Leave only what we can decode ourselves, if there is any of it.
+    pub fn keep_g711(&mut self) {
+        let known = |m: &AudioMedia, pt: u8, te: bool| {
+            m.name_clock(pt).is_some_and(|(n, _)| n == "PCMU" || n == "PCMA" || (te && n == "TELEPHONE-EVENT"))
+        };
+        if self.pts.iter().any(|&pt| known(self, pt, false)) {
+            let keep = self.pts.iter().copied().filter(|&pt| known(self, pt, true)).collect();
+            self.pts = keep;
+        }
+    }
+
+    /// Leave out what only browsers have, and the keys that go with it: nobody they call would
+    /// understand, and it could not be turned into anything else.
+    pub fn keep_phone_codecs(&mut self) {
+        let keep = |&pt: &u8| {
+            self.name_clock(pt).is_some_and(|(n, clock)| {
+                clock == 8000 && matches!(n.as_str(), "PCMU" | "PCMA" | "G722" | "TELEPHONE-EVENT")
+            })
+        };
+        self.pts = self.pts.iter().copied().filter(keep).collect();
+    }
+
+    /// The first of these that `other` offers too, and by the same payload type: audio passes
+    /// between the two untouched.
+    pub fn in_common(&self, other: &AudioMedia) -> Option<Codec> {
+        self.pts.iter().find_map(|&pt| {
+            let (name, clock) = self.name_clock(pt)?;
+            let same = name != "TELEPHONE-EVENT" && other.pts.contains(&pt);
+            (same && other.name_clock(pt) == Some((name.clone(), clock))).then_some(Codec { pt, name, clock })
+        })
+    }
+
     /// Parse the audio codecs from an SDP body. Tolerant of missing rtpmap lines (falls back to
     /// the static payload-type table) and of CRLF/LF endings.
     pub fn parse(sdp: &str) -> AudioMedia {
@@ -124,7 +178,12 @@ impl AudioMedia {
         let mut rtpmaps = String::new();
         for &pt in &self.pts {
             if let Some((name, clock)) = self.name_clock(pt) {
+                // The one name every phone spells in lower case (RFC 4733).
+                let name = if name == "TELEPHONE-EVENT" { "telephone-event" } else { &name };
                 rtpmaps.push_str(&format!("a=rtpmap:{pt} {name}/{clock}\r\n"));
+                if name == "telephone-event" {
+                    rtpmaps.push_str(&format!("a=fmtp:{pt} 0-16\r\n"));
+                }
             }
         }
         (pt_list, rtpmaps)
@@ -189,6 +248,6 @@ mod tests {
         let (pts, rtpmaps) = AudioMedia::parse(OFFER).reoffer_lines();
         assert_eq!(pts, "9 8 0 101");
         assert!(rtpmaps.contains("a=rtpmap:9 G722/8000\r\n"));
-        assert!(rtpmaps.contains("a=rtpmap:101 TELEPHONE-EVENT/8000\r\n"));
+        assert!(rtpmaps.contains("a=rtpmap:101 telephone-event/8000\r\n"));
     }
 }

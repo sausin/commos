@@ -73,6 +73,11 @@ impl CallFlowService {
         Ok(self.store.list_call_flows(tenant, limit, cursor).await?)
     }
 
+    /// Delete a flow. Its published revisions stay, as history does.
+    pub async fn delete(&self, tenant: Uuid, id: Uuid) -> Result<(), CallFlowError> {
+        self.store.delete_call_flow(tenant, id).await?.then_some(()).ok_or(CallFlowError::NotFound)
+    }
+
     /// The append-only publish history of a CallFlow (revisions ascending by version).
     pub async fn revisions(
         &self,

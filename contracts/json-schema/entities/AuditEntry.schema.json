@@ -26,6 +26,19 @@
     },
     "at": {
       "$ref": "https://commos.dev/schemas/common.schema.json#/$defs/Timestamp"
+    },
+    "target_name": {
+      "type": "string",
+      "description": "What the target was called."
+    },
+    "previous_hash": {
+      "type": "string",
+      "description": "The hash of the entry before."
+    },
+    "hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Covers this entry and previous_hash, so that tampering shows."
     }
   },
   "required": [

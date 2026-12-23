@@ -37,7 +37,7 @@ presence, and AI agents without a redesign.
 
 | Spec requirement | Where |
 |------------------|-------|
-| Single self-contained binary, zero external deps by default (CMOS-14-DEP-001/021, ADR-0012) | `commosd` defaults to embedded SQLite (`store/sqlite.rs`) — durable with no server; PostgreSQL for multi-node |
+| Single self-contained binary, zero external deps by default (CMOS-14-DEP-001/021, ADR-0012) | `commosd` defaults to embedded SQLite (`store/sqlite.rs`) — durable with no server; PostgreSQL if you already run it |
 | System of record behind one interface (CMOS-14-DEP-020/042) | `store/{sqlite,postgres,mem}.rs` — drop-in bindings; entities stored as contract JSON with typed id/version columns |
 | Two planes over a typed interface, never shared memory (CMOS-03-ARCH-001/002) | `media.rs` — `MediaPlane` trait + `MediaCommand`/`MediaAck`; splittable to a media node unchanged |
 | Stateless control plane; all state in the store (CMOS-03-ARCH-010) | `store/` — `Store` trait; handlers hold only shared handles |
@@ -77,19 +77,16 @@ change — the architecture is not baked into the implementation.
 
 ### Set-up wizard (rapid onboarding)
 
-Open **`http://localhost:8080/onboarding`**. Answer two questions — *what kind of place* (office /
-hotel / hospital / home) and *how many phones* — and CommOS auto-detects and proposes the rest:
+Open **`http://localhost:8080/onboarding`** (part of the dashboard: People & phones, *Find phones*). Four steps:
 
-- **Extension plan** — a suggested starting series (100 / 200 / … with a dropdown) whose digit
-  length scales to the fleet, environment-aware service numbers (reception **9** in an office,
-  **0** at a hotel front desk), and default feature codes.
-- **Network** — detects the host's IP, proposes the LAN subnet and a phone DHCP pool, and warns
-  when the fleet won't fit (e.g. 300 phones → "use a /23 or a voice VLAN").
-- **Discovered phones** — reads the ARP table and flags likely IP phones by MAC vendor.
-- **Auto-provisioning** — generates the exact **DNS (BIND A + SRV)** and **DHCP (option 66/67)**
-  lines to paste, so phones provision themselves.
+- **What is it for?** The kind of place (office / hotel / hospital / home) and how many phones decide which
+  numbers are suggested.
+- **Your phones** come from the ARP table, recognised by MAC vendor. Each gets a number and a name.
+- **Look it over** says exactly what will be added. Numbers that exist are kept.
+- **Connect the phones** has the address for DHCP option 66 and, for network administrators, the exact DNS
+  (BIND A + SRV) and DHCP lines.
 
-One **"Create it"** button then applies the choice: `POST /v1/onboarding/apply` mints the people
+The third step applies the choice: `POST /v1/onboarding/apply` mints the people
 and extensions in a single transaction (and binds any discovered phones so they auto-provision).
 The created directory is browsable at `/v1/{users,extensions,devices}`, exportable as a
 Git-reviewable `pbx.yaml` (`GET /v1/config`), and re-importable (`POST /v1/config`). A phone then
@@ -120,7 +117,7 @@ curl -s localhost:8080/_introspect/events         # watch the lifecycle flow thr
 Then open **`http://localhost:8080/dashboard`** — a self-contained live view of the
 platform (workloads, calls, and the event stream).
 
-### PostgreSQL (multi-node / HA)
+### PostgreSQL (optional)
 
 ```bash
 docker compose -f deploy/docker-compose.yml up -d postgres
@@ -138,13 +135,14 @@ ephemeral in-process store (tests), set `database_url` to `memory://`.
 ### Endpoints
 
 - `GET /livez`, `GET /readyz`, `GET /info` — operational signals (unauthenticated).
-- `GET /dashboard` — live operations dashboard; `GET /onboarding` — setup wizard (both unauthenticated, self-contained HTML).
+- `GET /dashboard` — the switchboard (who is on the phone with whom; hold, park, transfer, hang up) and everything to be set up; `GET /onboarding` leads to its *Find phones*. Self-contained: no outside fonts or scripts.
+- `GET /v1/lamps` — which extensions are busy or ringing, and who is connected to whom.
 - `GET /v1/onboarding/environments`, `GET /v1/onboarding/suggest`, `POST /v1/onboarding/apply` — the wizard's detect-and-apply API.
 - `GET|POST /v1/config` — export/import the `pbx.yaml`; `GET /provision/:file` — phone auto-provisioning (unauthenticated; accepts `<mac>.cfg`, `cfg<mac>`, `cfg<mac>.xml`).
 - `GET /v1/{users,extensions,devices}[/{id}]` — the provisioning directory.
 - **Voice workload** — `GET|POST /v1/calls`, `GET|PATCH /v1/calls/{id}` (`PATCH` is an
   RFC 7386 merge-patch with `If-Match` optimistic concurrency), and actions
-  `POST /v1/calls/{id}/{hold,resume,hangup,transfer}`. A Call starts `INITIATED`; ring and
+  `POST /v1/calls/{id}/{hold,resume,hangup,transfer,add}`. A Call starts `INITIATED`; ring and
   answer arrive **asynchronously as media facts** (the media plane reports them; the control
   plane applies them), so a fresh call reaches `ANSWERED` a moment after creation.
 - **Messaging workload** — `GET|POST /v1/channels`, `/v1/threads`, `/v1/messages` and
@@ -185,7 +183,6 @@ Mid-dialog handling is transaction-aware: the outbound INVITE and the callee-leg
 lost request on UDP doesn't drop the call or leak the far leg. A **retransmitted INVITE** (a lost
 200) or a **re-INVITE** (media refresh / hold) is answered idempotently from the dialog's stored
 media, so it never spawns a duplicate `Call` — verified end-to-end (three INVITEs → one Call).
-Full re-negotiation of a hold's media direction, transcoding, and conferencing are the next steps.
 
 Media is **encrypted with SRTP** (`AES_CM_128_HMAC_SHA1_80`, RFC 3711) whenever a phone offers the
 secure `RTP/SAVP` profile with an SDES key (`a=crypto`, RFC 4568): on the endpoint paths CommOS
@@ -196,12 +193,24 @@ plain-RTP caller is answered in the clear exactly as before. The crypto is pure-
 validated against the RFC 3711 key-derivation vectors and cross-checked end-to-end (endpoint *and*
 two-phone bridge) by an independent SRTP implementation.
 
-The signalling channel itself can run over **SIP-over-TLS** (SIPS) — build with `--features tls`,
-set `sips_listen` plus `sip_tls_cert`/`sip_tls_key`, and CommOS serves the same request handlers
-over a TLS stream (rustls, ring provider), re-framing messages by `Content-Length` and replying on
-the same connection. This encrypts every header and the SDES SRTP keys against a passive observer.
-TLS stays behind a feature so the default binary is pure-Rust and cross-compiles clean, exactly
-like `s3`. Two-leg bridge/trunk SRTP, and *outbound* TLS on trunk legs, come next.
+The signalling channel itself can run over **SIP-over-TLS** (SIPS): set `sips_listen`, and CommOS
+serves the same request handlers over a TLS stream (rustls, ring provider). This encrypts every
+header and the SDES SRTP keys. `https_listen` does the same for the API and dashboard. Without
+`sip_tls_cert`/`sip_tls_key`, CommOS issues and renews a certificate of its own. Carriers are reached
+over TLS (and TCP) when their address says `;transport=tls`; webhooks may be `https://`, and email is
+encrypted. All of this is in the `tls` feature, on by default.
+
+**Settings** can be changed in the dashboard (`GET|PATCH /v1/settings`, `POST /v1/settings/{check,apply}`). They
+are kept in `{data_dir}/settings.yaml` and win over `pbx.yaml`, which is never written to; delete that file to
+go by `pbx.yaml` alone. They come into force after a restart, at once or when nobody is on the phone, and
+phones on UDP stay registered across it. Where the data and the dashboard itself are is only in `pbx.yaml`.
+If a lost dashboard password was set there, remove the `admin_password` line from `settings.yaml`.
+
+**Browsers** can call and be called too. `/phone` is a softphone in a page; it, or any other SIP client in
+a browser, speaks SIP over a WebSocket at `/sip` (RFC 7118) and always signs in with its extension's
+password. Its audio is encrypted with keys agreed on by DTLS-SRTP, and is ICE-lite: the browser has to be
+able to reach `media_ip` (or `external_ip`) on UDP, as phones do. An extension's browser and desk phone ring
+together. Browsers allow the microphone only over HTTPS, which is served on port 8443 unless `https_listen` says otherwise.
 
 All `/v1` routes are bearer-authenticated and tenant-scoped. Auth verifies **HS256 JWTs** when a
 `jwt_secret` is configured (tenant from the `tenant_id` claim); with none configured it accepts the
@@ -220,17 +229,8 @@ All `/v1` routes are bearer-authenticated and tenant-scoped. Auth verifies **HS2
   same Call without duplicating a row, and the outbox drains to empty after relay.
 - **Multi-arch:** the same source cross-compiles to a Raspberry Pi 4 `aarch64` ELF
   (verified end-to-end under emulation) and to amd64.
-- **Spec harness unaffected:** `python3 conformance/run.py` remains green (504 checks).
+- **Spec harness unaffected:** `python3 conformance/run.py` remains green (511 checks).
 
 ## What's next
 
-Extend the same shapes, not the architecture:
-1. **Onboarding depth** — reconciling import (update existing rather than create), route wiring so
-   an extension actually rings its device, and vendor-specific provisioning templates.
-2. **RTP/B2BUA depth** — full mid-dialog correctness (client transactions, re-INVITE/hold),
-   transcoding, and conferencing.
-3. **Contact-centre depth** — skills-based and least-recent distribution, wrap-up, and a real
-   rating profile (versioned tariffs) behind the CDR.
-4. **Multi-node relay** — switch the PostgreSQL relay to `SELECT … FOR UPDATE SKIP LOCKED` for
-   concurrent control-plane nodes (split-media topology).
-5. **Identity** — JWKS/OIDC verification and SIP-domain→tenant mapping (multi-tenant SIP).
+See [`TODO.md`](../TODO.md).

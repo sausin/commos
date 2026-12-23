@@ -29,6 +29,32 @@ fn main() {
     }
 
     println!("cargo:rustc-env=COMMOS_VERSION={}", resolve_version());
+    embed_schemas();
+}
+
+/// Put the contract's JSON schemas together in one file, `$OUT_DIR/schemas.json`:
+/// `{"entities/Call": {…}, "events/CallEnded": {…}, "common": {…}, …}`.
+fn embed_schemas() {
+    let root = PathBuf::from(env("CARGO_MANIFEST_DIR")).join("../../../contracts/json-schema");
+    println!("cargo:rerun-if-changed={}", root.display());
+    let mut all = Vec::new();
+    for dir in ["", "entities", "events"] {
+        let files = std::fs::read_dir(root.join(dir)).expect("the contract's schemas");
+        for path in files.map(|f| f.expect("a file").path()) {
+            let name = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".schema.json"));
+            let Some(name) = name else { continue };
+            let text = std::fs::read_to_string(&path).expect("a schema");
+            let slash = if dir.is_empty() { "" } else { "/" };
+            all.push(format!("\"{dir}{slash}{name}\": {}", text.trim()));
+        }
+    }
+    all.sort();
+    let out = PathBuf::from(env("OUT_DIR")).join("schemas.json");
+    std::fs::write(out, format!("{{{}}}", all.join(",\n"))).expect("room for the schemas");
+}
+
+fn env(name: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| panic!("cargo sets {name}"))
 }
 
 fn resolve_version() -> String {

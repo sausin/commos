@@ -21,6 +21,7 @@ permissions:
   contents: write # create the Release and upload assets
   id-token: write # OIDC for keyless (Sigstore) signing
   attestations: write # write the build-provenance attestation
+  packages: write # push the container image to ghcr.io
 
 env:
   BIN: commosd
@@ -75,6 +76,7 @@ jobs:
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
+          version="${version//\//-}" # a branch, on a dry run, can have slashes
           name="${BIN}-${version}-${{ matrix.target }}"
           out="${GITHUB_WORKSPACE}/dist"
           mkdir -p "$out"
@@ -103,6 +105,85 @@ jobs:
           path: dist/*
           if-no-files-found: error
           retention-days: 7
+
+  # The container image: the static binaries built above, on Alpine, for both architectures under one name.
+  # Pushed only for a tag. Which names a version gets (0.4.1, 0.4, latest) is decided by image_tags.sh.
+  image:
+    name: container image
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # every tag: whether this is the newest version depends on the others
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: staging
+
+      - name: Put the binaries where the Dockerfile expects them
+        run: |
+          set -euo pipefail
+          for a in amd64:x86_64 arm64:aarch64; do
+            mkdir -p "prebuilt/out/${a%%:*}"
+            tar -xzf staging/*-"${a#*:}"-unknown-linux-musl/*.tar.gz -C "prebuilt/out/${a%%:*}" \
+              --strip-components=1 --wildcards '*/commosd'
+          done
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Name the image
+        id: name
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          {
+            echo "image=$image"
+            echo "version=${GITHUB_REF_NAME#v}"
+            echo "tags<<END"
+            if [ "$GITHUB_REF_TYPE" = tag ]; then
+              git tag --list 'v*' | bash reference/scripts/image_tags.sh "$GITHUB_REF_NAME" | sed "s|^|$image:|"
+            else
+              echo "$image:dry-run"
+            fi
+            echo END
+          } | tee -a "$GITHUB_OUTPUT"
+
+      - name: Build for this machine and see it run
+        run: |
+          set -euo pipefail
+          docker buildx build --load --build-context build=prebuilt -t commos:check .
+          bash reference/scripts/image_test.sh commos:check ${{ github.ref_type == 'tag' && steps.name.outputs.version || '' }}
+
+      - uses: docker/login-action@v3
+        if: github.ref_type == 'tag'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build for every architecture (and push, for a tag)
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          build-contexts: build=prebuilt
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.ref_type == 'tag' }}
+          tags: ${{ steps.name.outputs.tags }}
+          labels: |
+            org.opencontainers.image.version=${{ steps.name.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Sign — build-provenance attestation (keyless)
+        if: github.ref_type == 'tag'
+        uses: actions/attest-build-provenance@v2
+        continue-on-error: true
+        with:
+          subject-name: ${{ steps.name.outputs.image }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
 
   publish:
     name: sign + publish release
@@ -161,6 +242,13 @@ jobs:
 
             The **`musl`** builds are fully static — no glibc dependency, so they run on
             any Linux of that architecture out of the box.
+
+            ### Container image
+            ```sh
+            docker run -d --name commos --restart unless-stopped --network host \
+              -v commos:/var/lib/commos ghcr.io/${{ github.repository }}:latest
+            docker logs commos   # where the dashboard is, and its password
+            ```
 
             ### What's in each archive
             Each `.tar.gz` extracts to a self-contained directory:

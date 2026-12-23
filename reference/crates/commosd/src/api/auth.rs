@@ -202,7 +202,7 @@ fn decode_json(segment: &str) -> Result<Value, ()> {
 #[async_trait]
 impl<S> FromRequestParts<S> for TenantContext
 where
-    S: Send + Sync + HasAuthConfig,
+    S: Send + Sync + HasAuthConfig + super::admin::HasAdminAuth,
 {
     type Rejection = Problem;
 
@@ -214,6 +214,14 @@ where
             .and_then(|v| v.to_str().ok())
             .ok_or_else(|| Problem::unauthorized("missing Authorization header"))?;
 
+        // Somebody logged in as the administrator can see everything the console shows.
+        if let Some(token) = header.strip_prefix("Bearer admin:") {
+            if !state.admin_auth().is_valid(token.trim()) {
+                return Err(Problem::unauthorized("invalid or expired admin session"));
+            }
+            let tenant_id = super::admin::acting_for(parts)?;
+            return Ok(TenantContext { tenant_id, subject: None });
+        }
         verify_bearer(header, state.auth_config(), trusted)
     }
 }

@@ -20,6 +20,9 @@
         },
         "last_seen_at": {
           "$ref": "https://commos.dev/schemas/common.schema.json#/$defs/Timestamp"
+        },
+        "extension": {
+          "type": "string"
         }
       },
       "required": [

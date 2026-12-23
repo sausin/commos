@@ -35,25 +35,7 @@ services:
       start_period: 10s
     restart: unless-stopped
 
-  # Optional: run the single binary in the same network as PostgreSQL. Uncomment and
-  # provide an image (or build:) that contains `commosd`. Schema migrations run
-  # automatically at boot, so no separate migration step is needed.
-  #
-  # commosd:
-  #   image: commos/commosd:latest        # or build: { context: .. }
-  #   command: ["commosd", "--config", "/etc/commos/pbx.yaml"]
-  #   depends_on:
-  #     postgres:
-  #       condition: service_healthy        # wait for pg_isready before booting
-  #   environment:
-  #     # The DSN is a *reference* in pbx.yaml (env://DATABASE_URL) and resolved here.
-  #     # Inside the compose network the host is the service name `postgres`, not localhost.
-  #     DATABASE_URL: "postgres://commos:${POSTGRES_PASSWORD:-commos-dev-password}@postgres:5432/commos"
-  #   volumes:
-  #     - ./pbx.example.yaml:/etc/commos/pbx.yaml:ro
-  #   ports:
-  #     - "8080:8080"
-  #   restart: on-failure
+  # To run CommOS itself in a container, see compose.yaml at the top of the repository.
 
 volumes:
   # Named volume so PostgreSQL data survives `down` (use `down -v` to wipe it).

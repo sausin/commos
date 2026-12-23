@@ -17,6 +17,22 @@
     },
     "answered_at": { "$ref": "https://commos.dev/schemas/common.schema.json#/$defs/Timestamp" },
     "ended_at": { "$ref": "https://commos.dev/schemas/common.schema.json#/$defs/Timestamp" },
+    "answered_by": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The number of the first person to pick up; absent if only the system did, such as with voicemail."
+    },
+    "quality": {
+      "type": "object",
+      "description": "How well the parties could be heard, going by the worse of the two. Set when the call ends.",
+      "properties": {
+        "mos": { "type": "number" },
+        "jitter_ms": { "type": "number" },
+        "packet_loss": { "type": "number", "description": "Percent." }
+      }
+    },
     "hangup_cause": { "type": "string" },
     "media": {
       "type": "array",

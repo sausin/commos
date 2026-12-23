@@ -1,30 +1,36 @@
-//! Non-INVITE SIP method handlers (REGISTER, INFO, BYE/CANCEL) for [`SipServer`].
+//! REGISTER, and requests within a call.
 
 use super::*;
+use crate::sip::dtmf;
 
 impl SipServer {
-    /// INFO: out-of-band DTMF (`application/dtmf-relay` / `application/dtmf`). If the datagram's
-    /// dialog is a live IVR session, inject the pressed digit into it; always `200 OK`.
+    /// INFO: a key pressed on a phone that does not send them with its audio.
     pub(super) async fn on_info(&self, resp: &Responder, msg: &SipMessage) -> std::io::Result<()> {
-        let body = String::from_utf8_lossy(msg.body());
-        if let (Some(call_id), Some(digit)) = (msg.call_id(), dtmf::parse_info_dtmf(&body)) {
-            let injected = self
-                .dialogs
-                .lock()
-                .expect("dialogs mutex")
-                .get(call_id)
-                .and_then(|d| d.info_tx.as_ref().map(|tx| tx.send(digit).is_ok()))
-                .unwrap_or(false);
-            if injected {
-                tracing::info!(%call_id, %digit, "SIP INFO DTMF injected into IVR");
-            }
+        let Some(d) = self.dialog_of(msg) else {
+            return self.reply(resp, msg, 481, "Call/Transaction Does Not Exist").await;
+        };
+        if let Some(digit) = dtmf::parse_info_dtmf(&String::from_utf8_lossy(msg.body())) {
+            d.tell(Event::Digit(d.id, digit));
+        }
+        self.reply(resp, msg, 200, "OK").await
+    }
+
+    /// BYE: a party hung up.
+    pub(super) async fn on_bye(&self, resp: &Responder, msg: &SipMessage) -> std::io::Result<()> {
+        let known = self.dialog_of(msg).filter(|d| d.sent(msg));
+        let Some(d) = known else {
+            return self.reply(resp, msg, 481, "Call/Transaction Does Not Exist").await;
+        };
+        if d.end() {
+            self.forget(&d);
+            d.tell(Event::Gone(d.id));
         }
         self.reply(resp, msg, 200, "OK").await
     }
 
     /// REGISTER: bind the AoR to its contact and confirm with a `200 OK`.
     pub(super) async fn on_register(
-        &self,
+        self: &Arc<Self>,
         resp: &Responder,
         msg: &SipMessage,
     ) -> std::io::Result<()> {
@@ -32,8 +38,8 @@ impl SipServer {
         // Digest auth gate (Volume 9): an unauthenticated REGISTER is challenged with 401 +
         // WWW-Authenticate; the phone re-sends with credentials we verify against its stored
         // per-device secret. Auth is enforced when configured, and always for a public source.
-        let authed_user = if self.auth_required_from(src) {
-            match self.digest_ok(msg, "REGISTER").await {
+        let authed_user = if self.auth_required_from(resp) {
+            match self.digest_ok(msg, "REGISTER", src.ip()).await {
                 Some(user) => Some(user),
                 None => {
                     tracing::info!(%src, "SIP REGISTER challenged (digest auth required)");
@@ -56,11 +62,7 @@ impl SipServer {
         // stops a device that holds one extension's credential from hijacking another extension's
         // registration (and thus its calls/voicemail) by putting a different AoR in To/From.
         if let Some(user) = &authed_user {
-            let aor_user = user_part(&aor);
-            if aor_user
-                .map(|u| !u.eq_ignore_ascii_case(user))
-                .unwrap_or(true)
-            {
+            if !user_part(&aor).is_some_and(|u| u.eq_ignore_ascii_case(user)) {
                 tracing::warn!(
                     %src, authed = %user, aor = %aor,
                     "SIP REGISTER rejected: authenticated user does not own the registered AoR"
@@ -70,95 +72,40 @@ impl SipServer {
         }
         let expires = msg.expires();
         let contact = msg.contact_uri().unwrap_or_else(|| format!("sip:{}", src));
-        let user_agent = msg.user_agent().map(str::to_string);
 
-        let reg = self.registrations.register(
-            self.default_tenant,
+        let before = user_part(&aor).map(|u| !self.svc.registrations.for_user(self.cfg.tenant, u).is_empty());
+        let reg = self.svc.registrations.register(
+            self.cfg.tenant,
             aor.clone(),
             contact.clone(),
-            user_agent.clone(),
+            msg.user_agent().map(str::to_string),
             expires,
+            Some(resp.clone()),
         );
-        if expires == 0 {
-            tracing::info!(method = "REGISTER", %aor, %src, "SIP de-register (expires=0)");
-        } else {
-            tracing::info!(method = "REGISTER", %aor, contact = %contact, expires,
-                registration_id = %reg.id, "SIP REGISTER");
-        }
+        tracing::info!(%aor, %contact, expires, registration_id = %reg.id, "SIP REGISTER");
 
-        let contact_header = format!("<{contact}>;expires={expires}");
         let extra = [
-            ("Contact", contact_header),
+            ("Contact", format!("<{contact}>;expires={expires}")),
             ("Expires", expires.to_string()),
         ];
-        let reply = message::response_with(msg, 200, "OK", &extra);
-        let sent = resp.send(reply.as_bytes()).await;
+        let sent = resp.send(message::response_with(msg, 200, "OK", &extra).as_bytes()).await;
 
-        // A returning phone should light its message-waiting lamp: push MWI after the 200 OK
-        // if the mailbox has unheard voicemails. Skipped on de-register (expires=0) and when
-        // voicemail is off. Fire-and-forget, so the REGISTER response is never delayed.
-        if self.voicemail_enabled && expires > 0 {
-            self.maybe_notify_mwi(aor, contact);
-        }
-        sent
-    }
-
-    /// BYE/CANCEL: hang the Call up (produces the CDR), abort its RTP, and `200 OK`.
-    pub(super) async fn on_bye(&self, resp: &Responder, msg: &SipMessage) -> std::io::Result<()> {
-        let method = msg.method().unwrap_or("BYE").to_string();
-        if let Some(incoming_call_id) = msg.call_id() {
-            // The incoming Call-ID is either a primary (caller-leg) dialog key, or — for a
-            // bridged call whose callee hung up — a callee-leg alias pointing at the primary.
-            let (primary, from_callee) = {
-                let dialogs = self.dialogs.lock().expect("dialogs mutex");
-                if dialogs.contains_key(incoming_call_id) {
-                    (Some(incoming_call_id.to_string()), false)
-                } else {
-                    let alias = self
-                        .bye_aliases
-                        .lock()
-                        .expect("aliases mutex")
-                        .get(incoming_call_id)
-                        .cloned();
-                    (alias, true)
+        // A returning phone should light its message-waiting lamp, after the 200 OK so that the
+        // response is never delayed.
+        let (was_here, is_here) = (before == Some(true), expires > 0);
+        let server = self.clone();
+        tokio::spawn(async move {
+            match (was_here, is_here) {
+                (false, true) => server.svc.phones.came(&reg, src.ip()).await,
+                (true, false) if server.svc.registrations.for_user(reg.tenant_id, reg.user()).is_empty() => {
+                    server.svc.phones.left(&reg).await
                 }
-            };
-
-            if let Some(primary) = primary {
-                let dialog = self.dialogs.lock().expect("dialogs mutex").remove(&primary);
-                if let Some(d) = dialog {
-                    if let Some(callee) = &d.callee {
-                        // Drop the callee-leg alias index.
-                        self.bye_aliases
-                            .lock()
-                            .expect("aliases mutex")
-                            .remove(&callee.call_id);
-                        if from_callee {
-                            // The CALLEE hung up: propagate the BYE to the CALLER so its phone
-                            // disconnects too (otherwise it stays "up" with dead air). The callee
-                            // is already gone, so we do not echo a BYE back to it.
-                            if let Some(caller) = &d.caller {
-                                self.send_bye_to_leg(caller).await;
-                            }
-                        } else {
-                            // The CALLER hung up: tear the callee leg down with a BYE.
-                            self.send_bye_to_leg(callee).await;
-                        }
-                    }
-                    // This also finishes the call's recording, which the media path owns.
-                    d.media.abort();
-                    if let Err(e) = self
-                        .routing
-                        .hangup(self.default_tenant, d.call_id, Some(method.clone()))
-                        .await
-                    {
-                        tracing::warn!(error = %e, call_id = %d.call_id, "SIP {method} hangup failed");
-                    } else {
-                        tracing::info!(method = %method, call_id = %d.call_id, "SIP {method} → hangup");
-                    }
-                }
+                _ => {}
             }
-        }
-        self.reply(resp, msg, 200, "OK").await
+            if server.cfg.voicemail_enabled && is_here {
+                server.show_waiting(reg.user(), true).await;
+            }
+        });
+        sent
     }
 }

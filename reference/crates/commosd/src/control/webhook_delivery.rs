@@ -6,13 +6,7 @@
 //! wire the same way [`crate::sip`] hand-rolls SIP over UDP. It reuses the `hmac`/`sha2` crates
 //! the workspace already depends on for HS256 JWT verification (see [`crate::api`]).
 //!
-//! ## Scope: `http://` only
-//!
-//! Only `http://` targets are supported. TLS termination is a **documented add** in this
-//! reference implementation — mirroring the SIP-over-UDP and database postures — expected to be
-//! handled by a reverse proxy or sidecar in front of the webhook endpoint. An `https://` URL is
-//! rejected up front with [`DeliveryError::UnsupportedScheme`] rather than silently sent in the
-//! clear.
+//! `https://` targets go through [`crate::tls`], which checks who answers.
 //!
 //! ## What "delivered" means
 //!
@@ -31,6 +25,8 @@ use sha2::Sha256;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
+
+use crate::tls::{self, Stream};
 
 /// How long a single delivery attempt (connect + write + read) may take before it is abandoned
 /// as a [`DeliveryError::Timeout`].
@@ -59,9 +55,7 @@ pub struct Delivered {
 /// it is an [`Ok(Delivered)`]; these variants are strictly transport/parse failures.
 #[derive(Debug, thiserror::Error)]
 pub enum DeliveryError {
-    /// The URL scheme is not `http://` (e.g. `https://`, which is a documented reverse-proxy /
-    /// sidecar concern, or some other scheme entirely).
-    #[error("unsupported URL scheme (only http:// is supported): {0}")]
+    #[error("unsupported URL scheme (it must begin with http:// or https://): {0}")]
     UnsupportedScheme(String),
     /// The URL could not be parsed into host / port / path.
     #[error("invalid webhook URL: {0}")]
@@ -90,8 +84,6 @@ pub enum DeliveryError {
 ///
 /// Returns [`Ok(Delivered)`] for any well-formed HTTP response regardless of status code — the
 /// caller decides success (usually `2xx`). Connect / timeout / I/O / parse problems are `Err`.
-///
-/// See the [module docs](self) for the `http://`-only scope and TLS posture.
 pub async fn deliver(
     url: &str,
     secret: Option<&str>,
@@ -109,7 +101,7 @@ async fn deliver_inner(
     body: &[u8],
     allow_local: bool,
 ) -> Result<Delivered, DeliveryError> {
-    let (host, port, path) = parse_target(url)?;
+    let Target { host, port, path, encrypt } = parse_target(url)?;
     let started = Instant::now();
 
     // SSRF guard: resolve the hostname ourselves and vet the concrete IP, then connect to *that*
@@ -123,10 +115,17 @@ async fn deliver_inner(
         .await
         .map_err(|_| DeliveryError::Timeout)?
         .map_err(|e| DeliveryError::Connect(e.to_string()))?;
+    let stream: Stream = match encrypt {
+        true => timeout(TIMEOUT, tls::client().connect(stream, &host))
+            .await
+            .map_err(|_| DeliveryError::Timeout)?
+            .map_err(|e| DeliveryError::Connect(e.to_string()))?,
+        false => Box::new(stream),
+    };
 
     // The rest of the exchange shares the remaining budget under a single timeout so a slow
     // server cannot hold the task open past TIMEOUT.
-    let status_code = timeout(TIMEOUT, exchange(stream, &host, port, &path, secret, body))
+    let status_code = timeout(TIMEOUT, exchange(stream, &host, port, &path, encrypt, secret, body))
         .await
         .map_err(|_| DeliveryError::Timeout)??;
 
@@ -138,14 +137,15 @@ async fn deliver_inner(
 
 /// Write the request and read back the status code on an already-connected `stream`.
 async fn exchange(
-    mut stream: TcpStream,
+    mut stream: Stream,
     host: &str,
     port: u16,
     path: &str,
+    encrypted: bool,
     secret: Option<&str>,
     body: &[u8],
 ) -> Result<u16, DeliveryError> {
-    let request = build_request(host, port, path, secret, body);
+    let request = build_request(host, if port == usual(encrypted) { None } else { Some(port) }, path, secret, body);
 
     // Header block then body in a single write, matching the one-shot style of the SIP codec.
     stream
@@ -183,12 +183,10 @@ async fn exchange(
 }
 
 /// Assemble the raw request bytes: request line, headers, blank line, body.
-fn build_request(host: &str, port: u16, path: &str, secret: Option<&str>, body: &[u8]) -> Vec<u8> {
-    // The Host header omits the port when it is the default (80), matching common client output.
-    let host_header = if port == 80 {
-        host.to_string()
-    } else {
-        format!("{host}:{port}")
+fn build_request(host: &str, port: Option<u16>, path: &str, secret: Option<&str>, body: &[u8]) -> Vec<u8> {
+    let host_header = match port {
+        None => host.to_string(),
+        Some(port) => format!("{host}:{port}"),
     };
 
     let mut head = String::with_capacity(256);
@@ -296,18 +294,26 @@ async fn resolve_vetted(
     }
 }
 
-/// Split an `http://` URL into `(host, port, path)`.
-///
-/// - Requires the `http://` scheme; `https://` and everything else are rejected.
-/// - `host[:port]` is split on the first `/` (or `?`/`#`) after the authority; a missing port
-///   defaults to `80`, a missing path to `/`.
-///
-/// Examples: `http://example.com/hook` → `("example.com", 80, "/hook")`;
-/// `http://10.0.0.1:9000/x` → `("10.0.0.1", 9000, "/x")`.
-pub fn parse_target(url: &str) -> Result<(String, u16, String), DeliveryError> {
-    let rest = match url.strip_prefix("http://") {
-        Some(rest) => rest,
-        None => return Err(DeliveryError::UnsupportedScheme(url.to_string())),
+/// Where a URL points.
+#[derive(Debug, PartialEq)]
+pub struct Target {
+    host: String,
+    port: u16,
+    path: String,
+    encrypt: bool,
+}
+
+/// The port that need not be mentioned.
+fn usual(encrypted: bool) -> u16 {
+    if encrypted { 443 } else { 80 }
+}
+
+/// Take an `http://` or `https://` URL apart. A missing port is the usual one, a missing path `/`.
+pub fn parse_target(url: &str) -> Result<Target, DeliveryError> {
+    let (encrypt, rest) = match (url.strip_prefix("http://"), url.strip_prefix("https://")) {
+        (Some(rest), _) => (false, rest),
+        (_, Some(rest)) => (true, rest),
+        _ => return Err(DeliveryError::UnsupportedScheme(url.to_string())),
     };
 
     // Everything up to the first path/query/fragment delimiter is the authority; the remainder
@@ -337,14 +343,14 @@ pub fn parse_target(url: &str) -> Result<(String, u16, String), DeliveryError> {
                 .map_err(|_| DeliveryError::InvalidUrl(url.to_string()))?;
             (h, port)
         }
-        None => (authority, 80),
+        None => (authority, usual(encrypt)),
     };
 
     if host.is_empty() {
         return Err(DeliveryError::InvalidUrl(url.to_string()));
     }
 
-    Ok((host.to_string(), port, path))
+    Ok(Target { host: host.to_string(), port, path, encrypt })
 }
 
 #[cfg(test)]
@@ -352,29 +358,23 @@ mod tests {
     use super::*;
     use tokio::net::TcpListener;
 
-    #[tokio::test]
-    async fn https_is_rejected_as_unsupported_scheme() {
-        let err = deliver("https://example.com/hook", None, b"{}")
-            .await
-            .expect_err("https must be rejected");
-        assert!(matches!(err, DeliveryError::UnsupportedScheme(_)));
-    }
-
     #[test]
     fn parse_target_splits_host_port_path() {
         assert_eq!(
             parse_target("http://example.com/hook").unwrap(),
-            ("example.com".to_string(), 80, "/hook".to_string())
+            Target { host: "example.com".into(), port: 80, path: "/hook".into(), encrypt: false }
         );
         assert_eq!(
             parse_target("http://10.0.0.1:9000/x").unwrap(),
-            ("10.0.0.1".to_string(), 9000, "/x".to_string())
+            Target { host: "10.0.0.1".into(), port: 9000, path: "/x".into(), encrypt: false }
         );
         // No path → default "/".
         assert_eq!(
             parse_target("http://host.example").unwrap(),
-            ("host.example".to_string(), 80, "/".to_string())
+            Target { host: "host.example".into(), port: 80, path: "/".into(), encrypt: false }
         );
+        let secure = parse_target("https://example.com/x").unwrap();
+        assert!(secure.port == 443 && secure.encrypt);
         // A non-http scheme is an UnsupportedScheme, not an InvalidUrl.
         assert!(matches!(
             parse_target("ftp://host/x"),

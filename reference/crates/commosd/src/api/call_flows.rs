@@ -75,6 +75,40 @@ pub async fn create_call_flow(
     Ok((StatusCode::CREATED, Json(cf)))
 }
 
+/// Whether a flow that starts with opening hours is open.
+#[derive(Serialize)]
+pub struct CallFlowStatus {
+    pub call_flow_id: Uuid,
+    pub open: bool,
+}
+
+/// `GET /v1/call-flow-status`: which opening hours are open right now.
+pub async fn call_flow_status(State(st): State<AppState>, t: TenantContext) -> Json<serde_json::Value> {
+    use crate::control::flow::{default_zone, Node};
+    let table = st.dial_tables.of(t.tenant_id).get().await;
+    let zone = default_zone(st.timezone.as_deref());
+    let now = jiff::Timestamp::now();
+    let items: Vec<_> = table
+        .flows
+        .iter()
+        .filter_map(|(id, flow)| match flow.nodes.get(&flow.entry)? {
+            Node::Hours { hours, .. } => Some(CallFlowStatus { call_flow_id: *id, open: hours.is_open(now, &zone) }),
+            _ => None,
+        })
+        .collect();
+    Json(serde_json::json!({ "items": items, "next_cursor": null }))
+}
+
+/// `DELETE /v1/call-flows/{id}` (admin).
+pub async fn delete_call_flow(
+    State(st): State<AppState>,
+    admin: AdminContext,
+    Path(id): Path<String>,
+) -> Result<StatusCode, Problem> {
+    st.call_flows.delete(admin.tenant_id, cid(&id)?).await.map_err(cferr)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// `GET /v1/call-flows/{id}`
 pub async fn get_call_flow(
     State(st): State<AppState>,
@@ -114,6 +148,13 @@ pub async fn publish_call_flow(
     admin: AdminContext,
     Path(id): Path<String>,
 ) -> Result<Json<CallFlow>, Problem> {
+    let draft = st.call_flows.get(admin.tenant_id, cid(&id)?).await.map_err(cferr)?;
+    // An empty flow may be published (it does nothing); one with mistakes may not.
+    if draft.graph["nodes"].as_array().is_some_and(|n| !n.is_empty()) {
+        if let Err(problems) = crate::control::flow::Flow::parse(&draft.graph) {
+            return Err(Problem::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_call_flow", problems.join("; ")));
+        }
+    }
     let cf = st.call_flows.publish(admin.tenant_id, cid(&id)?).await.map_err(cferr)?;
     Ok(Json(cf))
 }

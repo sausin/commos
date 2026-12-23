@@ -18,20 +18,27 @@ use tokio::sync::mpsc;
 
 use super::message;
 
+/// What a stream connection runs over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Wire {
+    Tcp,
+    Tls,
+    /// A browser's WebSocket (RFC 7118), and the same encrypted.
+    Ws,
+    Wss,
+}
+
 /// Where a SIP reply goes — the transport-agnostic reply handle threaded through the handlers.
 ///
 /// Cheap to clone (an `Arc`/`Sender`), so a fresh `Responder` is built per inbound message and
 /// carried into the handler that answers it.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum Responder {
     /// Connectionless: reply is `send_to(bytes, dst)` on the shared ingress UDP socket.
     Udp { socket: Arc<UdpSocket>, dst: SocketAddr },
-    /// Stream (TCP/TLS): reply is written back on *this* connection. The `mpsc` feeds a
-    /// per-connection writer task, keeping the handle `Clone`/`Send` like the UDP arm and
-    /// serialising concurrent writes (100-Trying, a bridge answer, an MWI NOTIFY) onto the one
-    /// connection through a single writer. Constructed only by a stream transport ([`super::tls`]).
-    #[cfg_attr(not(feature = "tls"), allow(dead_code))]
-    Stream { tx: mpsc::Sender<Vec<u8>>, peer: SocketAddr },
+    /// A connection: replies are written back on it. The `mpsc` feeds a per-connection writer task,
+    /// which puts concurrent writes (100 Trying, a call's answer, a NOTIFY) one after the other.
+    Stream { tx: mpsc::Sender<Vec<u8>>, peer: SocketAddr, wire: Wire },
 }
 
 impl Responder {
@@ -57,17 +64,36 @@ impl Responder {
         }
     }
 
-    /// Whether this transport is confidential. The stream transport is SIP-over-TLS (SIPS); plain
-    /// UDP is not. Used to gate SDES SRTP keying, which sends the media key inside the SDP and is
-    /// therefore only meaningful when the signalling channel itself is encrypted.
+    /// Whether messages can be lost on the way, and so must be repeated until answered.
+    pub fn is_datagram(&self) -> bool {
+        matches!(self, Responder::Udp { .. })
+    }
+
+    /// Whether nobody on the way can read it. Used to gate SDES SRTP keying, which sends the media
+    /// key inside the SDP and is therefore only meaningful when the signalling is encrypted.
     pub fn is_secure(&self) -> bool {
-        matches!(self, Responder::Stream { .. })
+        matches!(self, Responder::Stream { wire: Wire::Tls | Wire::Wss, .. })
+    }
+
+    /// Whether a browser is at the other end.
+    pub fn is_web(&self) -> bool {
+        matches!(self, Responder::Stream { wire: Wire::Ws | Wire::Wss, .. })
+    }
+
+    /// Its name in a `Via`.
+    pub fn transport(&self) -> &'static str {
+        match self {
+            Responder::Udp { .. } => "UDP",
+            Responder::Stream { wire: Wire::Tcp, .. } => "TCP",
+            Responder::Stream { wire: Wire::Tls, .. } => "TLS",
+            Responder::Stream { wire: Wire::Ws, .. } => "WS",
+            Responder::Stream { wire: Wire::Wss, .. } => "WSS",
+        }
     }
 }
 
 /// Largest single SIP message accepted on a stream transport, so a peer can't grow the reassembly
 /// buffer without bound by dribbling a huge (or bogus) `Content-Length`.
-#[cfg_attr(not(feature = "tls"), allow(dead_code))]
 const MAX_STREAM_MESSAGE: usize = 64 * 1024;
 
 /// Incremental `Content-Length` framer for stream transports (SIP over TCP/TLS, RFC 3261 §7.5).
@@ -76,15 +102,13 @@ const MAX_STREAM_MESSAGE: usize = 64 * 1024;
 /// each complete SIP message (head + body) once enough bytes are present, leaving any trailing
 /// partial message buffered for the next read.
 ///
-/// Exercised by a stream transport ([`super::tls`]); the tests below cover it regardless of build.
-#[cfg_attr(not(feature = "tls"), allow(dead_code))]
+/// Exercised by [`super::stream`].
 #[derive(Default)]
 pub struct StreamFramer {
     buf: Vec<u8>,
 }
 
 /// Outcome of pulling from the framer.
-#[cfg_attr(not(feature = "tls"), allow(dead_code))]
 pub enum Frame {
     /// A complete SIP message (its raw bytes, ready for [`message::parse`]).
     Message(Vec<u8>),
@@ -95,7 +119,6 @@ pub enum Frame {
     Overflow,
 }
 
-#[cfg_attr(not(feature = "tls"), allow(dead_code))]
 impl StreamFramer {
     /// A new, empty framer.
     pub fn new() -> Self {
@@ -139,7 +162,6 @@ impl StreamFramer {
 }
 
 /// The index of the first occurrence of `needle` in `haystack`, or `None`.
-#[cfg_attr(not(feature = "tls"), allow(dead_code))]
 fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
