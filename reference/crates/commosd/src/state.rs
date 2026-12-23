@@ -56,6 +56,8 @@ impl Restart {
 /// Cheap-to-clone application state (all fields are `Arc`/handles).
 #[derive(Clone)]
 pub struct AppState {
+    /// Where phones' messages go. `None` when telephony is off.
+    pub exchange: Option<Arc<crate::sip::Exchange>>,
     pub store: Arc<dyn Store>,
     pub routing: Routing,
     pub messaging: MessagingService,
@@ -127,6 +129,8 @@ pub struct AppState {
     /// Give phones settings that encrypt their calls, if this box takes encrypted connections.
     pub phone_encryption: bool,
     pub sips_port: Option<u16>,
+    /// Where the dashboard, the API and the web phone are served over HTTPS.
+    pub https_port: Option<u16>,
     /// What each secret in the configuration is for, and where it is kept.
     pub secret_refs: Arc<[(String, String)]>,
     pub bus: EventBus,

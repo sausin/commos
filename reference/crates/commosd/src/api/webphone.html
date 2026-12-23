@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>Phone</title>
+<style>
+  :root {
+    --accent: #4f46e5; --on-accent: #fff; --bg: #f6f7fb; --panel: #fff; --panel-2: #f1f3f9; --border: #e6e8ef;
+    --text: #1a1d29; --muted: #6b7280; --ok: #15803d; --on-ok: #fff; --err: #dc2626; --on-err: #fff; --grey: #64748b;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --accent: #818cf8; --on-accent: #10121c; --bg: #0b0d14; --panel: #151824; --panel-2: #1f2436; --border: #262b3d;
+      --text: #e7e9f0; --muted: #9aa2b4; --ok: #4ade80; --on-ok: #08130b; --err: #f87171; --on-err: #190808; --grey: #94a3b8;
+    }
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text); line-height: 1.45;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  main { max-width: 360px; margin: 0 auto; padding: 20px 16px 48px; }
+  header { display: flex; align-items: center; gap: 8px; margin-bottom: 16px; font-size: 14px; }
+  header b { font-size: 17px; }
+  header .muted { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .muted { color: var(--muted); }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--grey); flex: none; }
+  .dot.live { background: var(--ok); }
+  .dot.down { background: var(--err); }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 16px; padding: 18px; margin-bottom: 14px; }
+  .notice { font-size: 14px; border-color: var(--err); }
+  button {
+    font: inherit; font-weight: 600; cursor: pointer; border: 1px solid var(--border); border-radius: 12px;
+    background: var(--panel-2); color: var(--text); padding: 11px 12px;
+  }
+  button:hover { border-color: var(--accent); }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  button.on { background: var(--accent); color: var(--on-accent); border-color: transparent; }
+  button.go { background: var(--ok); color: var(--on-ok); border-color: transparent; }
+  button.stop { background: var(--err); color: var(--on-err); border-color: transparent; }
+  button.plain { background: none; border-color: transparent; color: var(--muted); padding: 6px 8px; font-weight: 500; font-size: 14px; }
+  :focus-visible { outline: 3px solid color-mix(in srgb, var(--accent) 45%, transparent); outline-offset: 1px; }
+  label { display: block; font-size: 14px; font-weight: 600; margin-bottom: 12px; }
+  input {
+    font: inherit; color: var(--text); background: var(--panel-2); border: 1px solid var(--border); border-radius: 12px;
+    padding: 11px 12px; width: 100%; margin-top: 4px;
+  }
+  #number { font-size: 22px; text-align: center; margin: 0 0 12px; }
+  .keys { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 12px; }
+  .keys button { font-size: 21px; padding: 9px 0; line-height: 1.2; }
+  .keys small { display: block; font-size: 10px; letter-spacing: .1em; color: var(--muted); font-weight: 500; min-height: 12px; }
+  .wide { width: 100%; }
+  .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 8px; }
+  .who { text-align: center; margin-bottom: 16px; overflow-wrap: anywhere; }
+  .who .name { font-size: 22px; font-weight: 700; }
+  .who .state { min-height: 21px; font-variant-numeric: tabular-nums; }
+  ul { list-style: none; margin: 0; padding: 0; }
+  li button { display: flex; width: 100%; gap: 10px; background: none; border: 0; border-radius: 8px; padding: 9px 6px; font-weight: 500; text-align: left; }
+  li .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  li .missed { color: var(--err); }
+  h2 { font-size: 14px; margin: 0 0 6px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <span class="dot" id="dot"></span><b id="me">Phone</b><span class="muted" id="line" role="status"></span>
+    <button class="plain" id="out" hidden>Sign out</button>
+  </header>
+  <div class="card notice" id="notice" role="alert" hidden></div>
+
+  <form class="card" id="login" hidden>
+    <label>Extension <input id="user" inputmode="tel" autocomplete="username" required></label>
+    <label>Password <input id="pass" type="password" autocomplete="current-password" required></label>
+    <button class="go wide">Sign in</button>
+    <p class="muted" style="font-size:13px;margin:12px 0 0">Your administrator has these, or can send you a link that signs you in: Extensions, then Connect a phone or browser.</p>
+  </form>
+
+  <section class="card" id="call" aria-live="polite" hidden>
+    <div class="who"><div class="name" id="who"></div><div class="muted" id="whonumber"></div><div class="state" id="state"></div></div>
+    <div id="incoming" class="pair" hidden><button class="stop" id="decline">Decline</button><button class="go" id="answer">Answer</button></div>
+    <div id="during" hidden>
+      <div class="pair"><button id="mute" aria-pressed="false">Mute</button><button id="hold" aria-pressed="false">Hold</button></div>
+      <div class="pair"><button id="keypad" aria-expanded="false">Keypad</button><button id="transfer">Transfer</button></div>
+    </div>
+    <form id="to" hidden><label>Transfer to <input id="tonumber" inputmode="tel" autocomplete="off" required></label><button class="wide" style="margin-bottom:8px">Transfer the call</button></form>
+    <button class="stop wide" id="hangup">Hang up</button>
+  </section>
+
+  <section class="card" id="dial" hidden>
+    <form id="dialform"><input id="number" type="tel" aria-label="Number to call" placeholder="Number" autocomplete="off"></form>
+    <div class="keys" id="keys"></div>
+    <button class="go wide" id="callbutton">Call</button>
+    <button class="wide" id="voicemail" style="margin-top:8px">Voicemail</button>
+  </section>
+
+  <section class="card" id="recent" hidden><h2>Recent calls</h2><ul id="log"></ul></section>
+  <audio id="audio" autoplay></audio>
+</main>
+<script>
+__JS__
+</script>
+</body>
+</html>

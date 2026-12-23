@@ -50,7 +50,7 @@ media_ip:    "127.0.0.1"        # RTP address advertised to phones. 127.0.0.1 = 
 # Without a certificate of yours, CommOS issues and renews one itself. Phones and browsers accept it
 # once they have its authority's certificate (dashboard → System → Encrypted connections).
 # sips_listen:  "0.0.0.0:5061"   # SIP over TLS.
-# https_listen: "0.0.0.0:8443"   # the API and dashboard over HTTPS.
+# https_listen: "0.0.0.0:8443"   # the API and dashboard over HTTPS. Calling from a browser (/phone) needs it.
 # sip_tls_cert: "/etc/commos/tls/fullchain.pem"                 # for both. Read again when it changes.
 # sip_tls_key:  { ref_uri: "file:///etc/commos/tls/key.pem" }   # private key by reference
 # phone_encryption: true         # set phones up to encrypt their calls (needs sips_listen).

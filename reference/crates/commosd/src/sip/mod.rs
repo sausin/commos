@@ -14,6 +14,7 @@ pub mod digest;
 pub mod door;
 pub mod dtmf;
 pub mod g711;
+pub mod g722;
 pub mod ivr;
 pub mod leg;
 pub mod message;
@@ -28,5 +29,6 @@ pub mod server;
 pub mod srtp;
 pub mod stream;
 pub mod transport;
+pub mod webrtc;
 
 pub use server::{Exchange, Services, Settings, SipServer};

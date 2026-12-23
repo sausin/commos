@@ -2,7 +2,7 @@
 
 use super::*;
 use super::party::{Party, Who};
-use super::sdp::describe;
+use super::sdp::{describe, Keying};
 use super::uac::{Failure, Invite};
 use crate::control::dest::Dest;
 use crate::control::registrations::Registration;
@@ -245,8 +245,13 @@ impl SipServer {
                 return Rung::Failed(500);
             };
             let key = secure.then(srtp::random_key_salt);
-            let ours = key.map(|key_salt| sdes::CryptoAttr { tag: 1, key_salt });
-            let sdp = describe(self.ip_towards(&leg.flow), media.port, &placing.offer, ours.as_ref());
+            let mut keying = key.map_or(Keying::Not, |key_salt| Keying::Sdes(sdes::CryptoAttr { tag: 1, key_salt }));
+            if leg.flow.is_web() {
+                let Some(rtc) = webrtc::Rtc::new(None) else { return Rung::Failed(488) };
+                keying = Keying::Dtls(rtc.terms.clone());
+                media.rtc = Some(Box::new(rtc));
+            }
+            let sdp = describe(self.ip_towards(&leg.flow), media.port, &placing.offer, &keying);
             let from = (leg.from)(&message::rand_tag());
             // Our own for every phone rung, or two of them could not be told apart.
             let sip_call_id = format!("{}@{}", message::rand_tag(), self.cfg.media_ip);
@@ -319,16 +324,18 @@ impl SipServer {
                 .telephone_event_pt()
                 .or_else(|| placing.offer.telephone_event_pt())
                 .unwrap_or(TELEPHONE_EVENT_PT);
-            media.peer = sdp::media_address(&body);
-            let theirs = sdes::CryptoAttr::from_sdp(&body);
-            let crypto = match (&key, &theirs) {
-                (Some(k), Some(t)) => {
-                    media.srtp = Some(srtp_offered(k, t));
-                    ours
+            if let Some(rtc) = &mut media.rtc {
+                if !rtc.expect(&body) {
+                    tracing::warn!(to = %leg.uri, "a browser answered without saying who it is; no audio is possible");
                 }
-                _ => None,
-            };
-            let party = Party::answered(self, dialog, media, (codec, te_pt), crypto, leg.who.clone());
+            } else {
+                media.peer = sdp::media_address(&body);
+                match key.zip(sdes::CryptoAttr::from_sdp(&body)) {
+                    Some((k, theirs)) => media.srtp = Some(srtp_offered(&k, &theirs)),
+                    None => keying = Keying::Not,
+                }
+            }
+            let party = Party::answered(self, dialog, media, (codec, te_pt), keying, leg.who.clone());
             return Rung::Answered(Box::new(party));
         }
     }

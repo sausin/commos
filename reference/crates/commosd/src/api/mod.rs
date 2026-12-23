@@ -44,6 +44,7 @@ pub mod trunking;
 pub mod video_rooms;
 pub mod voicemail;
 pub mod webhooks;
+pub mod webphone;
 
 use std::net::SocketAddr;
 
@@ -299,6 +300,9 @@ pub fn router(state: AppState) -> Router {
         // Liveness/readiness stay unauthenticated so load balancers can probe them.
         .route("/livez", get(health::livez))
         .route("/readyz", get(health::readyz))
+        // A softphone in a page, and what it speaks SIP over. Both open: a phone signs in for itself.
+        .route("/phone", get(webphone::page))
+        .route("/sip", get(webphone::connect))
         // Phone auto-provisioning (DHCP option 66 target; keeps its own trusted-peer gate).
         .route("/provision/:file", get(provision::provision))
         .route("/provision/:file/:name", get(provision::organisation_phonebook))

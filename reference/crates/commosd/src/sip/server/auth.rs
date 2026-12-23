@@ -104,9 +104,10 @@ impl SipServer {
     /// Whether digest auth must be enforced for a request from `src`. Always enforced when
     /// `require_auth` is configured; additionally enforced (regardless of the flag) for any
     /// **untrusted (public) source address**, so an internet-exposed SIP port never accepts an
-    /// unauthenticated REGISTER/INVITE even in a zero-config deployment.
-    pub(super) fn auth_required_from(&self, src: SocketAddr) -> bool {
-        self.cfg.require_auth || !crate::net::is_trusted_ip(&src.ip())
+    /// unauthenticated REGISTER/INVITE even in a zero-config deployment. And always for a browser: any
+    /// web page that somebody here has open could connect to us, without their knowing.
+    pub(super) fn auth_required_from(&self, resp: &Responder) -> bool {
+        self.cfg.require_auth || resp.is_web() || !crate::net::is_trusted_ip(&resp.peer().ip())
     }
 
     /// Send a `401 Unauthorized` with a fresh digest challenge, prompting the phone to

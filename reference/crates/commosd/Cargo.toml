@@ -41,6 +41,8 @@ md-5 = "0.10"
 aes = "0.8"
 ctr = "0.9"
 sha1 = "0.10"
+# The AES-GCM kind of SRTP, which browsers prefer. The same version as `dimpl` uses.
+aes-gcm = { version = "0.11", default-features = false, features = ["aes"] }
 getrandom = "0.2"
 base64 = "0.22"
 # Free disk space, without unsafe code. Pure Rust on Linux.
@@ -63,6 +65,9 @@ rustls-native-certs = { version = "0.8", optional = true }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"], optional = true }
 hyper = { version = "1", default-features = false, features = ["http1", "server"], optional = true }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio", "service"], optional = true }
+# DTLS, with which browsers agree on their call audio's keys. Pure Rust; without its default features,
+# which would bring in aws-lc-rs.
+dimpl = { version = "0.9", default-features = false, features = ["rust-crypto"], optional = true }
 # Backups: a .tar.gz that any computer can open. Pure Rust.
 tar = { version = "0.4", default-features = false }
 flate2 = "1"
@@ -75,7 +80,7 @@ default = ["s3", "tls"]
 s3 = ["dep:object_store"]
 tls = [
     "dep:rustls", "dep:tokio-rustls", "dep:rustls-pemfile", "dep:rustls-native-certs", "dep:rcgen",
-    "dep:hyper", "dep:hyper-util",
+    "dep:hyper", "dep:hyper-util", "dep:dimpl",
 ]
 
 [dev-dependencies]

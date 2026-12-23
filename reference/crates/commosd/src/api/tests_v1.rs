@@ -38,6 +38,7 @@ fn state() -> AppState {
     let tenant = Uuid::parse(ADMIN_DEV_TENANT).unwrap();
     let (s, g) = (|| store.clone(), || signal.clone());
     AppState {
+        exchange: None,
         messaging: messaging::MessagingService::new(s(), g()),
         realtime: realtime::RealtimeService::new(s(), g()),
         queues: queue::QueueService::new(s(), g()),
@@ -83,6 +84,7 @@ fn state() -> AppState {
         restart: Default::default(),
         phone_encryption: false,
         sips_port: None,
+        https_port: Some(8443),
         secret_refs: Arc::new([("admin password".into(), "env://NOT_THERE".into())]),
         registrations,
         routing,

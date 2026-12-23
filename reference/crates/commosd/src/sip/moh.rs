@@ -10,10 +10,14 @@
 
 use std::sync::{Arc, OnceLock};
 
+use super::codec::Codec;
 use super::g711::{self, G711};
+use super::g722;
 
 /// 20 ms of 8 kHz G.711 = 160 samples/bytes — the frame size the whole media plane uses.
 const FRAME_BYTES: usize = 160;
+/// Five minutes.
+const HD_BYTES: usize = 5 * 60 * 8000;
 
 /// A looping hold-music source. The stored `ulaw` buffer is a whole number of 20 ms frames
 /// (padded with silence if needed) and is never empty, so streaming can always cycle it.
@@ -22,6 +26,8 @@ pub struct MohSource {
     ulaw: Arc<[u8]>,
     /// The A-law transcode of `ulaw`, built the first time a PCMA leg needs it.
     alaw: OnceLock<Arc<[u8]>>,
+    /// The same for HD calls, up to [`HD_BYTES`] of it, once it is ready.
+    g722: Arc<OnceLock<Arc<[u8]>>>,
     /// Whether this source was synthesised (no operator files found) — surfaced for logging.
     pub synthesised: bool,
 }
@@ -71,7 +77,22 @@ impl MohSource {
     }
 
     fn from_ulaw(ulaw: Vec<u8>, synthesised: bool) -> Self {
-        Self { ulaw: pad_to_frame(ulaw).into(), alaw: OnceLock::new(), synthesised }
+        Self { ulaw: pad_to_frame(ulaw).into(), alaw: OnceLock::new(), g722: Arc::default(), synthesised }
+    }
+
+    /// Prepare the music for HD calls. It can take a second or so on a small computer, so it is done
+    /// apart, before anybody needs it.
+    pub fn prepare(&self) {
+        let (ulaw, to) = (self.ulaw.clone(), self.g722.clone());
+        std::thread::spawn(move || to.set(g722::from_ulaw(&ulaw[..ulaw.len().min(HD_BYTES)]).into()));
+    }
+
+    /// The loop in whatever a call is in, if we can encode that.
+    pub fn for_call(&self, codec: &Codec) -> Option<Arc<[u8]>> {
+        match codec.name.as_str() {
+            "G722" => self.g722.get().cloned(),
+            name => Some(self.for_codec(G711::from_name(name)?)),
+        }
     }
 
     /// The raw μ-law loop (whole 20 ms frames, non-empty).

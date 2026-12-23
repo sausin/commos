@@ -433,9 +433,11 @@ async fn run(cfg: Config, config_path: PathBuf, restart: state::Restart) -> i32 
     let automations = control::automations::Automations::new(store.clone(), routing.clone(), mailer.clone());
 
     // SIP signalling ingress (Volume 7): phones and carriers, of every organisation on this box.
+    let mut exchange = None;
     if sip_enabled {
         // Load the music-on-hold loop once (operator `.ulaw` files, or a synthesised tune).
         let moh = std::sync::Arc::new(sip::moh::MohSource::load(&cfg.moh_dir()));
+        moh.prepare();
         tracing::info!(
             synthesised = moh.synthesised, loop_ms = moh.loop_ms(), enabled = cfg.music_on_hold,
             "music-on-hold source loaded"
@@ -486,6 +488,7 @@ async fn run(cfg: Config, config_path: PathBuf, restart: state::Restart) -> i32 
             }
         };
         let server = sip::Exchange::new(door.clone(), open(default_tenant));
+        exchange = Some(server.clone());
         tokio::spawn(server.clone().control_loop(command_rx));
         server.warn_about_shadowed_extensions().await;
         // Take in organisations as they come and go.
@@ -588,6 +591,7 @@ async fn run(cfg: Config, config_path: PathBuf, restart: state::Restart) -> i32 
 
     let bind = cfg.listen.to_string();
     let app_state = AppState {
+        exchange,
         store: store.clone(),
         routing,
         messaging,
@@ -626,6 +630,7 @@ async fn run(cfg: Config, config_path: PathBuf, restart: state::Restart) -> i32 
         restart: restart.clone(),
         phone_encryption: cfg.phone_encryption && cfg.sips_listen.is_some() && cfg!(feature = "tls"),
         sips_port: cfg.sips_listen.map(|a| a.port()),
+        https_port: cfg.https_listen.filter(|_| cfg!(feature = "tls")).map(|a| a.port()),
         bus: bus.clone(),
         recent,
         ready: Default::default(),
@@ -724,7 +729,7 @@ async fn run(cfg: Config, config_path: PathBuf, restart: state::Restart) -> i32 
 
     #[cfg(feature = "tls")]
     if let (Some(addr), Some(encrypt)) = (cfg.https_listen, encrypt) {
-        let router = router.clone();
+        let router = router.clone().layer(axum::Extension(api::webphone::Encrypted));
         tokio::spawn(async move {
             if let Err(e) = api::https::serve(addr, encrypt, router).await {
                 tracing::error!(%addr, "cannot serve the dashboard over HTTPS: {e}");

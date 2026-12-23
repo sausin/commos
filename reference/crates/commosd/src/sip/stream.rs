@@ -93,6 +93,8 @@ pub async fn connect(client: &crate::tls::Client, addr: SocketAddr, host: &str, 
     match wire {
         Wire::Tcp => Ok(Box::new(tcp)),
         Wire::Tls => client.connect(tcp, host).await,
+        // Only browsers use these, and they call us.
+        Wire::Ws | Wire::Wss => Err(std::io::ErrorKind::Unsupported.into()),
     }
 }
 

@@ -185,7 +185,6 @@ Mid-dialog handling is transaction-aware: the outbound INVITE and the callee-leg
 lost request on UDP doesn't drop the call or leak the far leg. A **retransmitted INVITE** (a lost
 200) or a **re-INVITE** (media refresh / hold) is answered idempotently from the dialog's stored
 media, so it never spawns a duplicate `Call` — verified end-to-end (three INVITEs → one Call).
-Full re-negotiation of a hold's media direction, transcoding, and conferencing are the next steps.
 
 Media is **encrypted with SRTP** (`AES_CM_128_HMAC_SHA1_80`, RFC 3711) whenever a phone offers the
 secure `RTP/SAVP` profile with an SDES key (`a=crypto`, RFC 4568): on the endpoint paths CommOS
@@ -202,6 +201,12 @@ header and the SDES SRTP keys. `https_listen` does the same for the API and dash
 `sip_tls_cert`/`sip_tls_key`, CommOS issues and renews a certificate of its own. Carriers are reached
 over TLS (and TCP) when their address says `;transport=tls`; webhooks may be `https://`, and email is
 encrypted. All of this is in the `tls` feature, on by default.
+
+**Browsers** can call and be called too. `/phone` is a softphone in a page; it, or any other SIP client in
+a browser, speaks SIP over a WebSocket at `/sip` (RFC 7118) and always signs in with its extension's
+password. Its audio is encrypted with keys agreed on by DTLS-SRTP, and is ICE-lite: the browser has to be
+able to reach `media_ip` (or `external_ip`) on UDP, as phones do. An extension's browser and desk phone ring
+together. Browsers allow the microphone only over HTTPS, so set `https_listen`.
 
 All `/v1` routes are bearer-authenticated and tenant-scoped. Auth verifies **HS256 JWTs** when a
 `jwt_secret` is configured (tenant from the `tenant_id` claim); with none configured it accepts the
@@ -220,17 +225,8 @@ All `/v1` routes are bearer-authenticated and tenant-scoped. Auth verifies **HS2
   same Call without duplicating a row, and the outbox drains to empty after relay.
 - **Multi-arch:** the same source cross-compiles to a Raspberry Pi 4 `aarch64` ELF
   (verified end-to-end under emulation) and to amd64.
-- **Spec harness unaffected:** `python3 conformance/run.py` remains green (504 checks).
+- **Spec harness unaffected:** `python3 conformance/run.py` remains green (511 checks).
 
 ## What's next
 
-Extend the same shapes, not the architecture:
-1. **Onboarding depth** — reconciling import (update existing rather than create), route wiring so
-   an extension actually rings its device, and vendor-specific provisioning templates.
-2. **RTP/B2BUA depth** — full mid-dialog correctness (client transactions, re-INVITE/hold),
-   transcoding, and conferencing.
-3. **Contact-centre depth** — skills-based and least-recent distribution, wrap-up, and a real
-   rating profile (versioned tariffs) behind the CDR.
-4. **Multi-node relay** — switch the PostgreSQL relay to `SELECT … FOR UPDATE SKIP LOCKED` for
-   concurrent control-plane nodes (split-media topology).
-5. **Identity** — JWKS/OIDC verification and SIP-domain→tenant mapping (multi-tenant SIP).
+See [`TODO.md`](../TODO.md).

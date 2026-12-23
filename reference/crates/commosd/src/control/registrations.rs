@@ -55,14 +55,18 @@ impl Registration {
     }
 }
 
+/// Whose, at what address and, for a browser, which one.
+type Key = (Uuid, String, Option<String>);
+
 /// In-memory, tenant-scoped registration store. Cheap to clone (`Arc` handle); the whole
 /// map is guarded by a single `Mutex` since the working set (devices per hub) is small.
 ///
 /// Keyed by `(tenant_id, aor)` so a fresh REGISTER for an already-registered AOR is an
-/// upsert (refresh) rather than a duplicate — matching SIP semantics.
+/// upsert (refresh) rather than a duplicate — matching SIP semantics. A browser is there as well as
+/// the phone of the same extension, not instead of it, so it is known by its contact too.
 #[derive(Clone)]
 pub struct RegistrationRegistry {
-    inner: Arc<Mutex<HashMap<(Uuid, String), Registration>>>,
+    inner: Arc<Mutex<HashMap<Key, Registration>>>,
 }
 
 impl RegistrationRegistry {
@@ -95,7 +99,8 @@ impl RegistrationRegistry {
         );
 
         let mut map = self.inner.lock().expect("registration mutex not poisoned");
-        let key = (tenant, aor.clone());
+        let browser = flow.as_ref().is_some_and(Responder::is_web).then(|| contact.clone());
+        let key = (tenant, aor.clone(), browser);
         let reg = match map.get(&key) {
             Some(existing) => Registration {
                 // Refresh: keep identity + birth time, renew the binding.

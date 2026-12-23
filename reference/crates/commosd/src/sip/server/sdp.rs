@@ -12,12 +12,22 @@ pub(super) enum Flowing {
     Neither,
 }
 
-/// Offer (or answer with) `codecs` at `ip:port`; with `crypto`, over SRTP.
-pub(super) fn describe(ip: IpAddr, port: u16, codecs: &AudioMedia, crypto: Option<&sdes::CryptoAttr>) -> String {
+/// How a party's audio is encrypted.
+pub(super) enum Keying {
+    Not,
+    /// With the key we have told them in the description.
+    Sdes(sdes::CryptoAttr),
+    /// With keys that are agreed on along the audio's own path: a browser.
+    Dtls(webrtc::Terms),
+}
+
+/// Offer (or answer with) `codecs` at `ip:port`.
+pub(super) fn describe(ip: IpAddr, port: u16, codecs: &AudioMedia, keying: &Keying) -> String {
     let (pts, rtpmaps) = codecs.reoffer_lines();
-    let (proto, key) = match crypto {
-        Some(c) => ("RTP/SAVP", format!("{}\r\n", c.to_line())),
-        None => ("RTP/AVP", String::new()),
+    let (proto, session, key) = match keying {
+        Keying::Not => ("RTP/AVP", String::new(), String::new()),
+        Keying::Sdes(c) => ("RTP/SAVP", String::new(), format!("{}\r\n", c.to_line())),
+        Keying::Dtls(t) => ("UDP/TLS/RTP/SAVPF", t.session_lines(), t.lines(ip, port)),
     };
     format!(
         "v=0\r\n\
@@ -25,11 +35,17 @@ pub(super) fn describe(ip: IpAddr, port: u16, codecs: &AudioMedia, crypto: Optio
          s=CommOS\r\n\
          c=IN IP4 {ip}\r\n\
          t=0 0\r\n\
+         {session}\
          m=audio {port} {proto} {pts}\r\n\
          {rtpmaps}\
          {key}\
          a=sendrecv\r\n"
     )
+}
+
+/// The same description as an answer: whoever is offering connects to us.
+pub(super) fn as_answer(sdp: &str) -> String {
+    sdp.replace("a=setup:actpass", "a=setup:passive")
 }
 
 /// The same description with a different direction.
@@ -48,8 +64,9 @@ pub(super) fn requested_direction(sdp: &str) -> (Flowing, bool) {
     let has = |s: &str| sdp.lines().any(|l| l.trim() == s);
     if has("a=sendonly") {
         (Flowing::OnlyToUs, true)
-    } else if has("a=inactive") || has("c=IN IP4 0.0.0.0") {
-        // The all-zeros address is how phones asked for hold before RFC 3264.
+    } else if has("a=inactive") || (has("c=IN IP4 0.0.0.0") && !webrtc::is_browser(sdp)) {
+        // The all-zeros address is how phones asked for hold before RFC 3264. From a browser it only
+        // means that it has not worked out its own.
         (Flowing::Neither, true)
     } else {
         (Flowing::Both, false)
@@ -85,8 +102,9 @@ mod tests {
         assert_eq!(requested_direction(&sdp("a=sendrecv")), (Flowing::Both, false));
         assert_eq!(requested_direction(&sdp("")), (Flowing::Both, false)); // sendrecv is the default
         assert!(requested_direction("c=IN IP4 0.0.0.0\r\nm=audio 5004 RTP/AVP 0\r\n").1);
+        assert!(!requested_direction("m=audio 9 UDP/TLS/RTP/SAVPF 0\r\nc=IN IP4 0.0.0.0\r\n").1);
 
-        let ours = describe("10.0.0.1".parse().unwrap(), 4000, &AudioMedia::parse(&sdp("")), None);
+        let ours = describe("10.0.0.1".parse().unwrap(), 4000, &AudioMedia::parse(&sdp("")), &Keying::Not);
         assert!(with_direction(&ours, Flowing::OnlyToUs).contains("a=recvonly\r\n"));
         let back = with_direction(&with_direction(&ours, Flowing::Neither), Flowing::Both);
         assert_eq!(back, ours);

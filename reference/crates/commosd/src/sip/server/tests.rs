@@ -1724,3 +1724,106 @@ async fn two_organisations_share_a_box_without_noticing() {
     c.dial("201").await;
     d.stays_quiet().await;
 }
+
+#[cfg(feature = "tls")]
+#[tokio::test]
+async fn a_browser_calls_and_is_called() {
+    use crate::sip::webrtc::fake::Browser;
+
+    let pbx = Pbx::new(Options::default()).await;
+    pbx.extension("200", "extension:200").await;
+    pbx.extension("201", "extension:201").await;
+    pbx.store.put_sip_credential(pbx.tenant, "200", "pw").await.unwrap();
+    let desk = pbx.phone("201").await;
+
+    let (tx, mut said) = mpsc::channel(32);
+    let flow = Responder::Stream { tx, peer: "127.0.0.1:1".parse().unwrap(), wire: Wire::Ws };
+    let send = |m: String| {
+        let (exchange, flow) = (pbx.exchange.clone(), flow.clone());
+        async move { exchange.handle(&flow, m.as_bytes()).await.unwrap() }
+    };
+    let request = |method: &str, uri: &str, to: &str, call: &str, cseq: u32, auth: Option<String>, body: Option<&str>| {
+        let mut headers = vec![
+            ("Via", format!("SIP/2.0/WS x.invalid;branch={}", message::branch())),
+            ("From", "\"Ann\" <sip:200@127.0.0.1>;tag=w".to_string()),
+            ("To", to.to_string()),
+            ("Call-ID", call.to_string()),
+            ("CSeq", format!("{cseq} {method}")),
+            ("Contact", "<sip:web@x.invalid;transport=ws>".into()),
+        ];
+        headers.extend(auth.map(|a| ("Authorization", a)));
+        message::request(method, uri, &headers, body.map(|b| ("application/sdp", b)))
+    };
+    async fn next(said: &mut mpsc::Receiver<Vec<u8>>, want: impl Fn(&SipMessage) -> bool) -> SipMessage {
+        loop {
+            let m = tokio::time::timeout(PATIENCE, said.recv()).await.expect("something was said").unwrap();
+            let m = message::parse(&m).unwrap();
+            if want(&m) {
+                return m;
+            }
+        }
+    }
+    let password = |challenged: &SipMessage, method: &str, uri: &str| {
+        use md5::{Digest, Md5};
+        let md5 = |s: String| Md5::digest(s).iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let c = challenged.header("WWW-Authenticate").unwrap();
+        let get = |k: &str| c.split(&format!("{k}=\"")).nth(1).unwrap().split('"').next().unwrap().to_string();
+        let (realm, nonce) = (get("realm"), get("nonce"));
+        let response = md5(format!("{}:{nonce}:{}", md5(format!("200:{realm}:pw")), md5(format!("{method}:{uri}"))));
+        format!("Digest username=\"200\", realm=\"{realm}\", nonce=\"{nonce}\", uri=\"{uri}\", response=\"{response}\"")
+    };
+
+    // Even here, where phones need none, a browser is asked for its password.
+    let (me, home) = ("<sip:200@127.0.0.1>", "sip:127.0.0.1");
+    send(request("REGISTER", home, me, "r", 1, None, None)).await;
+    let asked = next(&mut said, |m| m.status() == Some(401)).await;
+    send(request("REGISTER", home, me, "r", 2, Some(password(&asked, "REGISTER", home)), None)).await;
+    next(&mut said, |m| m.status() == Some(200)).await;
+
+    // It calls a desk phone.
+    let mut browser = Browser::new(true).await;
+    let (uri, to) = ("sip:201@127.0.0.1", "<sip:201@127.0.0.1>");
+    send(request("INVITE", uri, to, "c", 1, None, Some(&browser.sdp()))).await;
+    let asked = next(&mut said, |m| m.status() == Some(401)).await;
+    send(request("INVITE", uri, to, "c", 2, Some(password(&asked, "INVITE", uri)), Some(&browser.sdp()))).await;
+    let invite = desk.rings().await;
+    let offered = String::from_utf8_lossy(invite.body()).into_owned();
+    assert!(offered.contains("RTP/AVP 0 8 126\r\n"), "only what a phone understands: {offered}");
+    let mut line = desk.pick_up(&invite).await;
+    let ok = next(&mut said, |m| m.status() == Some(200)).await;
+    let answer = String::from_utf8_lossy(ok.body()).into_owned();
+    assert!(answer.contains("UDP/TLS/RTP/SAVPF 0 ") && answer.contains("a=setup:passive") && answer.contains("a=mid:audio"));
+    send(request("ACK", uri, ok.header("To").unwrap(), "c", 2, None, None)).await;
+    browser.connect(&answer).await;
+    browser.say(&Phone::rtp_packet(1, 0, &[0x31; 160])).await;
+    assert!(desk.hears(|a| a == [0x31; 160]).await);
+    desk.say(&line, 0x32, 1).await;
+    assert_eq!(browser.hear().await[12..], [0x32; 160]);
+    desk.hang_up(&mut line).await;
+    next(&mut said, |m| m.method() == Some("BYE")).await;
+
+    // And the desk phone calls it. Its own desk phone rings too.
+    let other = pbx.phone("200").await;
+    let mut line = desk.dial("200").await;
+    other.rings().await;
+    let invite = next(&mut said, |m| m.method() == Some("INVITE")).await;
+    let offer = String::from_utf8_lossy(invite.body()).into_owned();
+    assert!(offer.contains("a=setup:actpass") && offer.contains("a=ice-lite"));
+    let mut browser = Browser::new(false).await;
+    let sdp = browser.sdp().replace(" 111 0 8 110 126", " 0 101").replace("actpass", "active");
+    let mut r = "SIP/2.0 200 OK\r\n".to_string();
+    for h in ["Via", "From", "Call-ID", "CSeq"] {
+        r += &format!("{h}: {}\r\n", invite.header(h).unwrap());
+    }
+    r += &format!("To: {};tag=w\r\nContact: <sip:web@x.invalid;transport=ws>\r\nContent-Length: {}\r\n\r\n{sdp}",
+        invite.header("To").unwrap(), sdp.len());
+    send(r).await;
+    next(&mut said, |m| m.method() == Some("ACK")).await;
+    other.expect("CANCEL").await;
+    desk.connected(&mut line).await;
+    browser.connect(&offer).await;
+    desk.say(&line, 0x33, 1).await;
+    assert_eq!(browser.hear().await[12..], [0x33; 160]);
+    browser.say(&Phone::rtp_packet(1, 0, &[0x34; 160])).await;
+    assert!(desk.hears(|a| a == [0x34; 160]).await);
+}

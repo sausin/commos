@@ -101,6 +101,8 @@ list:
   lifecycle (`INITIATED → RINGING → ANSWERED → …`); hold / resume / transfer / hangup; a two-leg
   RTP bridge between registered phones (symmetric-RTP latching); SDP **codec negotiation**
   (transparent pass-through of any codec for bridged/trunked calls; PCMU/PCMA for prompts).
+- **Calling from a web browser** — `/phone` is a softphone in a page, with hold, transfer, keypad and
+  voicemail. The dashboard has a link for each extension that signs its user in. It needs `https_listen`.
 - **PSTN / SIP trunking** — outbound calls to a carrier gateway (with digest auth) and inbound
   DID routing to any internal destination.
 - **Voicemail** — record-on-no-answer with a spoken "leave a message after the tone" greeting,
@@ -144,9 +146,9 @@ Shipped ✓ · Partial ◐ · Planned ○
 | Attribution chain ✓      | Recording ✓            | Billing / CDR + rating ✓    |
 | Capabilities / RBAC ◐    | Queues / ACD ✓         | Config-as-code ✓            |
 | OIDC / SSO ○             | Messaging · Presence ◐ | Metrics / observability ✓   |
-| WebAuthn / MFA ○         | Video / WebRTC ○       | Event streaming ◐           |
-| Device identity ○        | Conferences ○          | Automation ○                |
-| PIN / RFID / Bluetooth ○ | PSTN / SIP trunking ✓  | WASM plugins ○              |
+| WebAuthn / MFA ○         | Browser calling ✓      | Event streaming ◐           |
+| Device identity ○        | Conferences ✓          | Automation ✓                |
+| PIN ✓ · RFID ○           | PSTN / SIP trunking ✓  | WASM plugins ○              |
 
 ## Architecture
 
@@ -359,8 +361,8 @@ out of the box. See [`reference/README.md`](reference/README.md) for the full op
 
 An actively developed reference implementation on a frozen contract spine. The foundational
 volumes (Philosophy, Domain Model, Events, API, Architecture) are `FROZEN`; the platform surface
-above is real and growing. Production hardening — TLS/SRTP, full OIDC/RBAC, PSTN trunking,
-conferencing, WebRTC — is on the roadmap, tracked against the same contracts.
+above is real and growing. What is still open, OIDC and testing on more kinds of phones among it, is in
+[`TODO.md`](TODO.md).
 
 ```
 Phase 1 — Core Communications   ✓ Identity  ✓ SIP/RTP  ✓ Provisioning  ✓ Recording  ✓ Voicemail  ✓ IVR

@@ -39,7 +39,7 @@ use crate::store::Store;
 
 use super::message::{self, SipMessage};
 use super::transport::{Responder, Wire};
-use super::{sdes, srtp};
+use super::{sdes, srtp, webrtc};
 
 mod auth; // digest auth: nonce issue/replay-guard + challenge
 mod call; // one call, from first ring to hangup
@@ -247,6 +247,7 @@ impl SipServer {
         let host = match flow {
             Responder::Stream { wire: Wire::Tls, .. } => format!("{};transport=tls", addr.ip()),
             Responder::Stream { wire: Wire::Tcp, .. } => format!("{addr};transport=tcp"),
+            Responder::Stream { wire: Wire::Ws | Wire::Wss, .. } => format!("{addr};transport=ws"),
             Responder::Udp { .. } if addr.port() == 5060 => addr.ip().to_string(),
             Responder::Udp { .. } => addr.to_string(),
         };

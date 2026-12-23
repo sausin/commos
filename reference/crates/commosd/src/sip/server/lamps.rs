@@ -158,7 +158,7 @@ impl SipServer {
             return self.reply(resp, msg, 481, "Call/Transaction Does Not Exist").await;
         }
         let from = msg.header("From").and_then(extract_uri).and_then(|u| user_part(&u).map(str::to_string)).unwrap_or_default();
-        if self.auth_required_from(resp.peer()) {
+        if self.auth_required_from(resp) {
             let Some(user) = self.digest_ok(msg, "SUBSCRIBE", resp.peer().ip()).await else {
                 return self.send_challenge(resp, msg).await;
             };

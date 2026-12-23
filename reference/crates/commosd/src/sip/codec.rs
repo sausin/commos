@@ -83,6 +83,17 @@ impl AudioMedia {
         }
     }
 
+    /// Leave out what only browsers have, and the keys that go with it: nobody they call would
+    /// understand, and it could not be turned into anything else.
+    pub fn keep_phone_codecs(&mut self) {
+        let keep = |&pt: &u8| {
+            self.name_clock(pt).is_some_and(|(n, clock)| {
+                clock == 8000 && matches!(n.as_str(), "PCMU" | "PCMA" | "G722" | "TELEPHONE-EVENT")
+            })
+        };
+        self.pts = self.pts.iter().copied().filter(keep).collect();
+    }
+
     /// The first of these that `other` offers too, and by the same payload type: audio passes
     /// between the two untouched.
     pub fn in_common(&self, other: &AudioMedia) -> Option<Codec> {

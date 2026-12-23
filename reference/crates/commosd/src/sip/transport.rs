@@ -23,6 +23,9 @@ use super::message;
 pub enum Wire {
     Tcp,
     Tls,
+    /// A browser's WebSocket (RFC 7118), and the same encrypted.
+    Ws,
+    Wss,
 }
 
 /// Where a SIP reply goes — the transport-agnostic reply handle threaded through the handlers.
@@ -69,7 +72,12 @@ impl Responder {
     /// Whether nobody on the way can read it. Used to gate SDES SRTP keying, which sends the media
     /// key inside the SDP and is therefore only meaningful when the signalling is encrypted.
     pub fn is_secure(&self) -> bool {
-        matches!(self, Responder::Stream { wire: Wire::Tls, .. })
+        matches!(self, Responder::Stream { wire: Wire::Tls | Wire::Wss, .. })
+    }
+
+    /// Whether a browser is at the other end.
+    pub fn is_web(&self) -> bool {
+        matches!(self, Responder::Stream { wire: Wire::Ws | Wire::Wss, .. })
     }
 
     /// Its name in a `Via`.
@@ -78,6 +86,8 @@ impl Responder {
             Responder::Udp { .. } => "UDP",
             Responder::Stream { wire: Wire::Tcp, .. } => "TCP",
             Responder::Stream { wire: Wire::Tls, .. } => "TLS",
+            Responder::Stream { wire: Wire::Ws, .. } => "WS",
+            Responder::Stream { wire: Wire::Wss, .. } => "WSS",
         }
     }
 }

@@ -136,7 +136,7 @@ function form(title, hint, fields, save, saveLabel) {
     catch (e) { problem.textContent = e.message; }
     ok.disabled = false;
   } }, h("h3", null, title), hint && h("p", { cls: "hint" }, hint), fields, problem,
-    h("div", { cls: "formacts" }, h("button", { type: "button", onclick: () => dlg.close() }, "Cancel"), save && ok)));
+    h("div", { cls: "formacts" }, h("button", { type: "button", onclick: () => dlg.close() }, save ? "Cancel" : "Close"), save && ok)));
   dlg.showModal();
 }
 let fieldId = 0;
@@ -430,8 +430,21 @@ function editForwarding(e) {
 
 async function showLogin(e) {
   const c = await api("GET", `/extensions/${e.id}/sip-credential`);
-  form("Connect a phone or app as " + extName(e.number), "Enter these in the phone's SIP account settings. Keep the password private: it lets a phone make calls as this extension.",
-    [h("div", { cls: "kv" }, [["Server", c.server], ...(c.outbound_proxy ? [["Outbound proxy", c.outbound_proxy]] : []), ["Username", c.username], ["Password", c.password]].flatMap(([k, v]) => [h("span", null, k), h("code", null, v)]))]);
+  // A browser only lets a page use the microphone if it came over HTTPS.
+  const at = isSecureContext ? location.origin : c.https_port && `https://${location.hostname}:${c.https_port}`;
+  const link = at && `${at}/phone#${new URLSearchParams({ n: c.username, p: c.password, d: c.server.replace(/:\d+$/, ""), l: e.label || "" })}`;
+  form("Connect a phone or app as " + extName(e.number), null,
+    [h("h4", null, "In a web browser"),
+      link ? [h("p", { cls: "hint" }, "Calls are made and answered in the page itself, on a computer or a mobile. Send the link to whoever uses this extension: it signs them in."),
+        h("p", null, h("a", { cls: "button", href: link, target: "_blank", rel: "noopener" }, "Open the web phone"), " ",
+          h("button", { type: "button", onclick: async (ev) => {
+            const b = ev.currentTarget;
+            try { await navigator.clipboard.writeText(link); b.textContent = "Copied"; } catch { prompt("Copy this link:", link); }
+          } }, "Copy the link"))]
+        : h("p", { cls: "hint" }, "Set https_listen in the settings file first. Browsers allow calls only on a page that came over HTTPS."),
+      h("h4", null, "On a desk phone or in an app"),
+      h("p", { cls: "hint" }, "Enter these in its SIP account settings. Keep the password private: it lets anybody make calls as this extension."),
+      h("div", { cls: "kv" }, [["Server", c.server], ...(c.outbound_proxy ? [["Outbound proxy", c.outbound_proxy]] : []), ["Username", c.username], ["Password", c.password]].flatMap(([k, v]) => [h("span", null, k), h("code", null, v)]))]);
 }
 
 /** People with a PIN, who can say who they are on any phone. */
@@ -464,7 +477,7 @@ async function peopleTab() {
         badges: e.do_not_disturb ? badge("Do not disturb", "purple") : own && (online.has(e.number) ? badge("Ready", "ok") : badge("Offline", "grey")),
         acts: [
           opens("Edit", () => editExtension(e)), opens("Forward", () => editForwarding(e)),
-          own && opens("Connect a phone", () => showLogin(e)),
+          own && opens("Connect a phone or browser", () => showLogin(e)),
           online.has(e.number) && button("Restart phone", async () => {
             if (!confirm("Restart the phone at " + extName(e.number) + "? It takes a minute or two.")) return false;
             await api("POST", "/onboarding/reboot-extension", { number: e.number });

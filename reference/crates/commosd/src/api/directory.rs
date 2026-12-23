@@ -497,6 +497,9 @@ pub struct SipLogin {
     pub outbound_proxy: Option<String>,
     pub username: String,
     pub password: String,
+    /// The port to open `/phone` on over HTTPS, to call from a web browser instead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub https_port: Option<u16>,
 }
 
 /// What a check-out cleared.
@@ -560,6 +563,6 @@ pub async fn get_sip_credential(
         Some(domain) => (domain, Some(server)),
         None => (server, None),
     };
-    let login = SipLogin { server, outbound_proxy, username: ext.number, password };
+    let login = SipLogin { server, outbound_proxy, username: ext.number, password, https_port: st.https_port };
     Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], Json(login)))
 }

@@ -26,9 +26,10 @@ object store). Config-as-code via `pbx.yaml`; secrets are always *referenced*, n
 
 All commands run from `reference/`:
 
-- Build: `cargo build --release --bin commosd`  (features: `tls` for SIPS, `s3` for S3 objects)
+- Build: `cargo build --release --bin commosd`  (features `tls` and `s3`, both on by default; it must also
+  build with `--no-default-features`)
 - Test:  `cargo test --bin commosd`  ·  Lint: `cargo clippy --bin commosd`
-- Bench: `cargo run --release --example hotpath [srtp|sip|all] [n]` (finite per-packet workload;
+- Bench: `cargo run --release --example hotpath [srtp|sip|mix|all] [n]` (finite per-packet workload;
   its checksums must not change across an optimisation)
 - Run:   `./target/release/commosd --config <pbx.yaml>`  (or `scripts/install.sh --build --systemd`)
 
@@ -46,7 +47,10 @@ All runtime state hangs off **`data_dir`** (default `.`; the installer sets it, 
 - `{data_dir}/objects` — local object store (recordings, voicemail, exports)
 - `{data_dir}/objects/.partial/<node>/<run>/` — recordings in progress (or under `recordings_dir`
   when set and mounted); `{data_dir}/node_id` names `<node>`
-- `{data_dir}/secrets/jwt.key` — auto-generated JWT secret
+- `{data_dir}/secrets/jwt.key`, `pin.key` — auto-generated secrets; `secrets/certificates/` — CommOS's own
+  authority and certificate
+- `{data_dir}/backups` — backups (`Config::backup_dir`); `restore/` holds one that is put in place at the
+  next start, `before-restore/` what it replaced
 - `{data_dir}/sounds/en/*.ulaw` — audio prompts (`Config::sounds_dir`; voicemail greeting +
   `*97` menu). Downloaded from the Asterisk Project by the installer (best-effort; a 404 or dead
   mirror is non-fatal); missing files fall back to a synth beep.
@@ -61,46 +65,33 @@ Config file itself is found via `default_config_path()` in `main.rs` (`$COMMOS_C
 
 ## Key subsystems → files
 
-- **SIP / media plane** — `sip/server.rs` (the B2BUA: INVITE/BYE, bridging, voicemail deposit +
-  `*97`/`*98` retrieval, MWI). `try_bridge` returns a `BridgeOutcome` (`Answered`/`Declined`/
-  `NoAnswer`), so a callee's active reject (`486`/`600`/`603` — the Decline button) is handled
-  distinctly from a plain no-answer on **direct** calls per the `on_decline` config knob
-  (`announce` default → answer + "unavailable" announcement + press-`1`-to-leave-a-message via
-  `decline_driver`, which proactively hangs the caller up via `hangup_caller`/`bye_leg`;
-  `voicemail`; or `busy` → relay the status). Ring groups (`fork_bridge`) still fold a declined
-  member into no-answer. `sip/ivr.rs` (prompt playout + DTMF collect), `sip/g711.rs`
-  (μ-law/A-law synth + transcode), `sip/rtp.rs`, `sip/srtp.rs`/`sdes.rs` (SRTP), `sip/digest.rs`,
-  `sip/reboot.rs` (remote reboot of a *registered* extension via a `check-sync;reboot=true` NOTIFY,
-  answering a phone's digest challenge with its SIP credential — the reliable check-in/checkout
-  path at `POST /v1/onboarding/reboot-extension`; the discovery sweep in
-  `control/onboarding.rs::reboot_phones` remains for freshly-found IPs).
-  Note: the UDP receive loop only parses + dispatches — it `tokio::spawn`s each datagram's
-  `handle()` so `on_invite` blocking (up to `no_answer_timeout` while ringing the callee) no
-  longer serializes other call setup.
-  IMPORTANT (history of bugs): every outbound UAC request CommOS originates (bridge/trunk
-  INVITE+ACK, mid-dialog BYE) **must** carry a reachable `Via` via `message::via_header(sent_by)`
-  — `sent_by` = `media_ip` at the ephemeral port the request is sent from and its response awaited
-  on. Omitting it makes `message::request` fall back to an unresolvable `commos.invalid` sent-by,
-  so the callee's `180`/`200` are lost and the call wrongly diverts to voicemail. Bridged legs also
-  pass the caller's identity (`CallerId` → `caller_from_header`) so the callee sees the real
-  caller, not "commos". This depends on a correct `media_ip` (the installer picks the phone-LAN NIC
-  on multi-homed hosts).
+- **SIP signalling** — `sip/server/` is the B2BUA. `exchange.rs` receives every message (UDP, or a
+  connection from `sip/stream.rs` or `api/webphone.rs`) and passes it to the `SipServer` of the organisation
+  it is for. Each message is handled on its own task. `invite.rs` + `dialog.rs` + `uac.rs` are the protocol;
+  `call.rs` is **one task per call**, driven by an inbox of `Event`s; `party.rs` is one side of it;
+  `dial.rs` rings phones and trunks (all at once, first answer wins); `routing.rs` decides where a number
+  leads; the rest is a file per feature (`transfer`, `parking`, `lamps`, `queue`, `conference`, `features`,
+  `voicemail`, `menu`, `trunks`). A decline (`486`/`600`/`603`) is not a no-answer: see `on_decline`.
+  IMPORTANT (history of bugs): every request CommOS originates must carry a reachable `Via`, from
+  `SipServer::via(flow, branch)`: requests leave from the shared SIP socket (or the connection), and the
+  answer comes back there. This depends on a correct `media_ip` (the installer picks the phone-LAN NIC on
+  multi-homed hosts).
+- **Audio** — `sip/leg.rs` (`LegMedia`: one party's socket, SRTP and learned address; outlives whatever uses
+  it), `sip/rtp.rs` (relay between two, hold, recording `Tape`), `sip/ivr.rs` (prompts, DTMF, record),
+  `sip/mix.rs` + `sip/conference.rs`, `sip/moh.rs`, `g711.rs`/`g722.rs`, `srtp.rs`/`sdes.rs`,
+  `sip/webrtc.rs` (browsers: ICE-lite, DTLS-SRTP). The per-packet path must not allocate or block.
+- **Encryption** — `tls.rs` (client and server side, issuing certificates), `control/certificates.rs`,
+  `sip/door.rs` (keeps out addresses that guess passwords or flood). Never add
+  `target-feature=+aes` for arm64: a Pi 4 has no AES instructions.
 - **Control plane** — `control/routing.rs` (Call state machine, driven by `MediaFact`s + CDRs),
-  `control/voicemail.rs`, `control/onboarding.rs`, `control/provisioning.rs`, `control/trunking.rs`.
-- **Multi-destination routing** — `control/ringplan.rs` (pure `DialPlan` builder: ring stages +
-  treatment + final action; the tested spine for ring groups / follow-me / queue-wait),
-  `control/ringresolve.rs` (resolves live `RingGroup`/`Forwarding` config + registration state into
-  a plan), `control/ringing.rs` (CRUD service). The SIP B2BUA executes a plan via
-  `SipServer::execute_ring_plan`; `RING_ALL` rings all registered members **simultaneously**
-  (`SipServer::fork_bridge`: parallel INVITEs raced on one task via `poll_fn`, first 2xx wins,
-  losers `CANCEL`led — `try_bridge` takes an optional cancel `watch` receiver). MoH engine is
-  `sip/moh.rs` (load/synth/stream). A `queue:<uuid>` caller is answered early and handed to
-  `SipServer::queue_wait_driver` (greeting + MoH + announcements, rings registered queue members
-  via `ivr_transfer`, overflows after `max_wait_ms`); wait policy is the pure `sip/queuewait.rs`.
-  Live hold-bridge MoH injection is wired for caller-side hold: a hold/resume re-INVITE
-  (`hold_direction`) drives `rtp::Bridge::set_hold` (`HoldState`/`Leg`), which suspends the relay
-  and streams MoH to the held leg (callee-initiated hold — a leg-B re-INVITE — is the remaining
-  wiring; the media path already supports `Held(Leg::B)`).
+  `control/dialtable.rs` (cached lookup of what a number means, per tenant; invalidated by every `/v1`
+  change), `control/dest.rs` (`extension:`, `ringgroup:`, `callflow:`… references), `control/flow.rs` (runs
+  call flows), `control/ringplan.rs` (pure `DialPlan` builder), `control/rules.rs` (who may call whom),
+  `control/housekeeping.rs` (hourly rounds), `control/backup.rs` (backup, restore in `main.rs` at start).
+- **API** — `api/guard.rs` holds the table of capabilities each route needs, and audits changes. Simple
+  entities are declared with `documents!` (`commos-core/src/entities/document.rs`) and served by
+  `api/documents.rs`; their events with `events!`. `api/dashboard.{html,js}` is the dashboard and
+  `api/webphone.{html,js}` the browser phone: self-contained, no build step.
 - **Voicemail-to-email** — `control/smtp.rs` (hand-rolled pure-Rust SMTP submission client, like
   `webhook_delivery.rs`) + `control/voicemail_email.rs` (a `VoicemailReceived` bus subscriber that
   resolves the mailbox → `smtp.mailboxes` recipient and emails a WAV). Config: `smtp:` section.
@@ -110,18 +101,19 @@ Config file itself is found via `default_config_path()` in `main.rs` (`$COMMOS_C
   deletes old ones only if `recordings_keep_days` is set). `audio.rs` names the stored codec and adds
   the WAV header on download.
 - **Provisioning** — `api/provision.rs` (per-vendor phone configs: Yealink/Grandstream/generic,
-  incl. NTP + timezone, voicemail Message-key code `*97`, Grandstream TR-069 off (`P1409=0`, kills
+  incl. TLS, phonebook, NTP + timezone, voicemail Message-key code `*97`, Grandstream TR-069 off (`P1409=0`, kills
   the "CPE connection failed" warning), and optional web-UI lockdown via `phone_admin_password`
-  SecretRef — Yealink `static.security.user_password`, Grandstream `P2`).
-- **State / wiring** — `state.rs` (`AppState`), `main.rs` (`run()` wires everything;
-  `SipServer::new` and `AppState::new` are the big constructors).
+  SecretRef — Yealink `static.security.user_password`, Grandstream `P2`). `sip/reboot.rs` restarts a
+  *registered* phone (`check-sync` NOTIFY, `POST /v1/onboarding/reboot-extension`);
+  `control/onboarding.rs::reboot_phones` is for freshly-found IPs.
+- **State / wiring** — `state.rs` (`AppState`), `main.rs` (`run()` wires everything).
 
 ## Conventions
 
 - Secrets referenced, never inline (`SecretRef`, CMOS-14-DEP-083).
 - Media stored as-is (no transcoding on the storage path); G.711 μ-law is the storage codec.
-- Prompt-bearing media (IVR, voicemail greeting/retrieval) is plaintext G.711 (SRTP for it is
-  future work); two-leg bridge/echo/trunk media honours SRTP when the caller offers it.
+- Encryption belongs to the leg (`LegMedia`), so everything a party hears or says is encrypted alike.
+  SDES keys are accepted and offered only over encrypted signalling.
 - Voicemail time is measured in **rings** (`no_answer_rings`, ~6 s each) for operators.
 
 ## Maintenance (do this at the end of each session)

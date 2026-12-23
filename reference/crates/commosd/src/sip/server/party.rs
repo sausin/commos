@@ -2,7 +2,7 @@
 
 use super::*;
 use super::call::Event;
-use super::sdp::describe;
+use super::sdp::{describe, Keying};
 use crate::sip::codec::{AudioMedia, Codec};
 use crate::sip::dtmf::TELEPHONE_EVENT_PT;
 use crate::sip::g711::G711;
@@ -30,8 +30,7 @@ pub(super) struct Party {
     pub offer: AudioMedia,
     pub codec: Codec,
     pub te_pt: u8,
-    /// The SRTP key we have told them, when their audio is encrypted.
-    crypto: Option<sdes::CryptoAttr>,
+    keying: Keying,
     pub who: Who,
     /// Counted in [`SipServer::lines`].
     line: Option<String>,
@@ -56,27 +55,38 @@ impl Party {
         let body = String::from_utf8_lossy(msg.body()).into_owned();
         let mut media = LegMedia::bind().await?;
         media.peer = sdp::media_address(&body);
+        let browser = webrtc::is_browser(&body) || (body.trim().is_empty() && resp.is_web());
         // SDES puts the media key in the SDP, so accept it only over encrypted signalling;
         // otherwise anyone who could overhear the call could read the key too.
         let theirs = (server.cfg.srtp && sdes::offers_savp(&body))
             .then(|| sdes::CryptoAttr::from_sdp(&body))
             .flatten();
-        let crypto = match theirs {
+        let keying = match theirs {
+            _ if browser => {
+                let rtc = webrtc::Rtc::new((!body.trim().is_empty()).then_some(&body)).ok_or(std::io::ErrorKind::Unsupported)?;
+                let terms = rtc.terms.clone();
+                media.rtc = Some(Box::new(rtc));
+                media.peer = None; // until it has shown where it is
+                Keying::Dtls(terms)
+            }
             Some(k) if resp.is_secure() => {
                 let (ours, session) = srtp_answer(&k);
                 media.srtp = Some(session);
-                Some(ours)
+                Keying::Sdes(ours)
             }
             Some(_) => {
                 tracing::warn!(peer = %resp.peer(), "caller offered SRTP over unencrypted signalling, \
                     which would expose the key; answering without. Use SIPS to encrypt calls.");
-                None
+                Keying::Not
             }
-            None => None,
+            None => Keying::Not,
         };
         let offer = AudioMedia::parse(&body);
         // A delayed offer (no SDP) is answered with an offer of our own.
         let mut offer = if offer.pts.is_empty() { common_offer() } else { offer };
+        if browser {
+            offer.keep_phone_codecs();
+        }
         if server.cfg.record_calls {
             offer.keep_g711(); // or only one side could be recorded
         }
@@ -89,7 +99,7 @@ impl Party {
             ringing_us: Some((msg, resp.clone())),
             media,
             offer,
-            crypto,
+            keying,
             who,
             line: None,
             seen_off: false,
@@ -104,7 +114,7 @@ impl Party {
         dialog: Arc<Dialog>,
         media: LegMedia,
         (codec, te_pt): (Codec, u8),
-        crypto: Option<sdes::CryptoAttr>,
+        keying: Keying,
         who: Who,
     ) -> Party {
         let mut p = Party {
@@ -116,7 +126,7 @@ impl Party {
             offer: AudioMedia::of(std::slice::from_ref(&codec), te_pt),
             codec,
             te_pt,
-            crypto,
+            keying,
             who,
             line: None,
             seen_off: false,
@@ -184,7 +194,7 @@ impl Party {
         if let Some((msg, resp)) = &self.ringing_us {
             let only = AudioMedia::of(std::slice::from_ref(codec), self.te_pt);
             let ip = self.server.ip_towards(&self.dialog.flow());
-            let sdp = self.dialog.sending_sdp(&describe(ip, self.media.port, &only, self.crypto.as_ref()));
+            let sdp = self.dialog.sending_sdp(&describe(ip, self.media.port, &only, &self.keying));
             let r = self.server.response(msg, &self.dialog, 183, "Session Progress", Some(&sdp), resp);
             let _ = resp.send(r.as_bytes()).await;
             self.dialog.responded(&r);
@@ -197,7 +207,7 @@ impl Party {
         self.codec = codec;
         self.te_pt = te_pt;
         self.offer = AudioMedia::of(std::slice::from_ref(&self.codec), te_pt);
-        let sdp = describe(self.server.ip_towards(&self.dialog.flow()), self.media.port, &self.offer, self.crypto.as_ref());
+        let sdp = describe(self.server.ip_towards(&self.dialog.flow()), self.media.port, &self.offer, &self.keying);
         let sdp = self.dialog.sending_sdp(&sdp);
         let ok = self.server.response(&msg, &self.dialog, 200, "OK", Some(&sdp), &resp);
         self.server.respond_until_acked(&self.dialog, resp, ok);
@@ -220,7 +230,7 @@ impl Party {
     /// Agree on a different codec with somebody already on a call.
     pub async fn change_codec(&mut self, to: &[Codec]) -> bool {
         let offer = AudioMedia::of(to, self.te_pt);
-        let sdp = describe(self.server.ip_towards(&self.dialog.flow()), self.media.port, &offer, self.crypto.as_ref());
+        let sdp = describe(self.server.ip_towards(&self.dialog.flow()), self.media.port, &offer, &self.keying);
         let sdp = self.dialog.sending_sdp(&sdp);
         let Some(body) = self.server.reinvite(&self.dialog, &sdp).await else { return false };
         let theirs = AudioMedia::parse(&body);

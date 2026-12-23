@@ -23,6 +23,7 @@ use crate::recorder::Recorder;
 use crate::sip::codec::{AudioMedia, Codec};
 use crate::sip::g711::{self, G711};
 use crate::sip::ivr;
+use crate::sip::g722;
 use crate::sip::rtp::{self, HoldState, Leg, MohLoop, Relay};
 use commos_core::common::Timestamp;
 use commos_core::entities::call::{Direction, Quality};
@@ -490,9 +491,11 @@ impl Call {
     /// Ring some targets while the caller hears ringing.
     pub async fn ring(&mut self, targets: Vec<Target>, ring: Duration) -> Result<Rung, Next> {
         self.caller.ring().await;
-        let tone = match self.caller.is_up().then(|| self.caller.g711()).flatten() {
+        let tone = match self.caller.g711() {
+            _ if !self.caller.is_up() => (0, Vec::new()), // their own phone plays it
             Some(g) => (g.payload_type(), g711::ringback(g)),
-            None => (0, Vec::new()), // their own phone plays it, or we cannot
+            None if self.caller.codec.name == "G722" => (self.caller.codec.pt, g722::from_ulaw(&g711::ringback(G711::Ulaw))),
+            None => (0, Vec::new()), // we cannot
         };
         self.ring_while(targets, ring, tone, &mut 0).await
     }
@@ -530,16 +533,25 @@ impl Call {
                         std::future::pending::<()>().await
                     } => unreachable!("never finishes"),
                 };
-                                if !caller.is_up() {
+                if !caller.is_up() {
                     caller.hear_early(&codec).await;
                 }
                 if !caller.is_up() || caller.codec.name == codec.name {
                     let pt = if caller.is_up() { caller.codec.pt } else { codec.pt };
                     let mut first = true;
+                    let mut buf = [0u8; crate::sip::leg::MAX_RTP];
                     loop {
                         caller.media.send_audio(pt, &audio, first).await;
                         first = false;
-                        match said.recv().await {
+                        let next = loop {
+                            tokio::select! {
+                                biased;
+                                s = said.recv() => break s,
+                                // Nobody to pass it on to yet, but a browser has things to ask.
+                                r = caller.media.recv(&mut buf) => if r.is_err() { break None },
+                            }
+                        };
+                        match next {
                             Some((_, next)) => audio = next,
                             None => break,
                         }
@@ -758,8 +770,8 @@ impl Call {
     }
 
     fn hold_music(&self, codec: &Codec) -> Option<MohLoop> {
-        let g = G711::from_name(&codec.name).filter(|_| self.server.cfg.music_on_hold)?;
-        Some(MohLoop { audio: self.server.svc.moh.for_codec(g), payload_type: codec.pt })
+        let audio = self.server.cfg.music_on_hold.then(|| self.server.svc.moh.for_call(codec))??;
+        Some(MohLoop { audio, payload_type: codec.pt })
     }
 
     // --- things we say ourselves -------------------------------------------------------------

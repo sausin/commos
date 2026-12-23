@@ -8,7 +8,7 @@ members = ["crates/commos-core", "crates/commosd"]
 # contract-complete while the shipped binary is released independently.
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.82"
+rust-version = "1.89"
 # Source-available under the O'Saasy License (see /LICENSE): self-host and modify freely, but
 # don't repackage it as a competing hosted/SaaS product. Not an SPDX id, so referenced by file.
 license-file = "../LICENSE"
@@ -49,4 +49,7 @@ panic = "abort"
 # instructions to fall back on. Optimising just these two for speed costs no measurable size.
 [profile.release.package]
 aes = { opt-level = 3 }
+aes-gcm = { opt-level = 3 }
+ghash = { opt-level = 3 }
+polyval = { opt-level = 3 }
 sha1 = { opt-level = 3 }

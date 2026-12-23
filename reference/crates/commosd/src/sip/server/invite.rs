@@ -3,7 +3,7 @@
 use super::*;
 use super::call::{Call, Event};
 use super::party::{Party, Who};
-use super::sdp::{requested_direction, with_direction};
+use super::sdp::{as_answer, requested_direction, with_direction};
 use super::uac::Invite;
 use crate::sip::codec::AudioMedia;
 
@@ -29,7 +29,7 @@ impl SipServer {
         // with credentials. (REGISTER auth already limits who is reachable; challenging INVITE too
         // stops direct unauthenticated dialling.)
         let carrier = self.is_carrier(&msg, src).await;
-        if !carrier && self.auth_required_from(src) {
+        if !carrier && self.auth_required_from(resp) {
             let Some(user) = self.digest_ok(&msg, "INVITE", src.ip()).await else {
                 tracing::info!(%src, "SIP INVITE challenged (digest auth required)");
                 return self.send_challenge(resp, &msg).await;
@@ -56,13 +56,17 @@ impl SipServer {
             name: msg.header("From").and_then(header_display_name),
             number,
         };
-        let refusal = message::response(&msg, 500, "Server Internal Error");
+        let refused = msg.clone();
         let party = match Party::calling(self, msg, resp, who).await {
             Ok(p) => p,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                tracing::warn!(%from, "a browser called in a way we cannot encrypt");
+                return resp.send(message::response(&refused, 488, "Not Acceptable Here").as_bytes()).await;
+            }
             Err(e) => {
                 tracing::error!(error = %e, "cannot open a socket for a call's audio");
-                return resp.send(refusal.as_bytes()).await;
+                return resp.send(message::response(&refused, 500, "Server Internal Error").as_bytes()).await;
             }
         };
         tracing::info!(%from, %to, %src, "incoming call");
@@ -85,7 +89,7 @@ impl SipServer {
                 return resp.send(r.as_bytes()).await;
             }
             let (flowing, held) = requested_direction(&body);
-            sdp = with_direction(&ours, flowing);
+            sdp = as_answer(&with_direction(&ours, flowing));
             if ours.contains("a=crypto") {
                 if let Some(k) = sdes::CryptoAttr::from_sdp(&body) {
                     d.tell(Event::Rekey(d.id, k.key_salt));
