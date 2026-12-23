@@ -18,6 +18,7 @@ mod media;
 mod metrics;
 mod net;
 mod objectstore;
+mod recorder;
 mod relay;
 mod sip;
 mod state;
@@ -202,11 +203,40 @@ async fn run(cfg: Config) -> i32 {
         Ok(s) => s,
         Err(code) => return code,
     };
+    // Recordings may live in a directory of their own (e.g. a NAS mount) beside that store.
+    let (blob_store, recording_store) = match cfg.recordings_dir() {
+        Some(dir) => {
+            let recordings: Arc<dyn objectstore::ObjectStore> =
+                Arc::new(objectstore::LocalObjectStore::recordings(dir));
+            let both: Arc<dyn objectstore::ObjectStore> = Arc::new(objectstore::WithRecordingsDir {
+                default: blob_store,
+                recordings: recordings.clone(),
+            });
+            (both, recordings)
+        }
+        None => (blob_store.clone(), blob_store),
+    };
     let objects = control::objects::ObjectService::new(blob_store, store.clone(), signal.clone());
-    // Call recording (Volume 7): captured RTP audio is stored as-is on the object store and
+    // Call recording (Volume 7): RTP audio is streamed to storage as-is during the call and
     // indexed by a Recording. Off by default; enabled per-deployment via `record_calls`.
-    let recordings =
-        control::recordings::RecordingService::new(objects.clone(), store.clone(), signal.clone());
+    let mut recordings = control::recordings::RecordingService::new(
+        objects.clone(),
+        recording_store,
+        store.clone(),
+        signal.clone(),
+    );
+    if cfg.record_calls {
+        let mut spool: Vec<recorder::SpoolRoot> = Vec::new();
+        if let Some(dir) = cfg.recordings_dir() {
+            spool.push(recorder::SpoolRoot { path: dir.into(), must_exist: true });
+        }
+        spool.push(recorder::SpoolRoot { path: cfg.objects_dir().into(), must_exist: false });
+        let started = recorder::node_id(&cfg.data_dir).and_then(|node| recordings.start(spool, node));
+        if let Err(e) = started {
+            tracing::error!("cannot start call recording: {e}");
+            return exit::UNAVAILABLE;
+        }
+    }
     // Voicemail (Volume 7): a caller's audio captured when a callee does not answer, stored
     // as-is on the object store and indexed by a Voicemail. Reuses the recording capture path.
     let voicemails =
@@ -317,7 +347,10 @@ async fn run(cfg: Config) -> i32 {
             tracing::warn!("SIP digest auth: DISABLED (REGISTER accepted unauthenticated) — enable require_sip_auth before exposing SIP");
         }
         if cfg.record_calls {
-            tracing::info!("call recording: ENABLED (caller audio stored as-is on hangup)");
+            tracing::info!(
+                dir = cfg.recordings_dir().unwrap_or("(object storage)"),
+                "call recording: ENABLED (caller audio streamed to storage as-is)"
+            );
         }
         if cfg.voicemail_enabled {
             let sounds_dir = cfg.sounds_dir();
@@ -774,7 +807,7 @@ fn select_object_store(cfg: &Config) -> Result<Arc<dyn objectstore::ObjectStore>
             }
         }
         _ => {
-            let root = format!("{}/objects", cfg.data_dir.trim_end_matches('/'));
+            let root = cfg.objects_dir();
             tracing::info!(path = %root, "object storage: local filesystem");
             Ok(Arc::new(objectstore::LocalObjectStore::new(root)))
         }

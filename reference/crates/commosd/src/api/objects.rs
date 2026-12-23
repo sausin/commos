@@ -5,12 +5,13 @@
 //! diagnostic bundles are all Objects; this generic surface is their common substrate.
 //! Tenant-scoped throughout.
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt;
 
 use commos_core::common::Uuid;
 use commos_core::entities::object::{Object, ObjectKind};
@@ -18,7 +19,7 @@ use commos_core::entities::object::{Object, ObjectKind};
 use super::auth::TenantContext;
 use super::calls::ListParams;
 use super::problem::Problem;
-use crate::control::objects::ObjectError;
+use crate::control::objects::{Blob, ObjectError};
 use crate::state::AppState;
 
 fn oid(s: &str) -> Result<Uuid, Problem> {
@@ -116,16 +117,39 @@ pub async fn get_object_content(
     t: TenantContext,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, Problem> {
-    let (obj, bytes) = st.objects.get_bytes(t.tenant_id, oid(&id)?).await.map_err(oerr)?;
+    let (obj, blob) = st.objects.open(t.tenant_id, oid(&id)?).await.map_err(oerr)?;
     let ct = sanitized_content_type(obj.content_type.as_deref());
     Ok((
         [
             (header::CONTENT_TYPE, ct),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
             (header::CONTENT_DISPOSITION, "attachment".to_string()),
+            (header::CONTENT_LENGTH, obj.bytes.to_string()),
         ],
-        bytes,
+        blob_body(blob),
     ))
+}
+
+/// A response body for `blob`; a file is read as the client consumes it, not loaded whole (a long
+/// recording can run to hundreds of megabytes).
+pub(super) fn blob_body(blob: Blob) -> Body {
+    let mut file = match blob {
+        Blob::Bytes(b) => return Body::from(b),
+        Blob::File(f) => f,
+    };
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Vec<u8>>>(2);
+    tokio::spawn(async move {
+        loop {
+            let mut buf = Vec::with_capacity(64 * 1024);
+            let read = file.read_buf(&mut buf).await;
+            let last = !matches!(read, Ok(n) if n > 0);
+            // Stop at end of file, on error (which aborts the response), or if the client left.
+            if matches!(read, Ok(0)) || tx.send(read.map(|_| buf)).await.is_err() || last {
+                return;
+            }
+        }
+    });
+    Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx))
 }
 
 /// Coerce a stored MIME type to something safe to serve. Anything that a browser could execute in

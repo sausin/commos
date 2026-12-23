@@ -52,7 +52,10 @@ media_ip:    "127.0.0.1"        # RTP address advertised to phones. 127.0.0.1 = 
 # ── Media / security ─────────────────────────────────────────────────────────
 srtp:              true    # encrypt RTP (SRTP/SDES) when a phone offers RTP/SAVP. Plain callers unaffected.
 trunk_srtp:        false   # also offer SRTP to a carrier trunk. Off keeps the carrier leg plaintext so trunk calls never break.
-record_calls:      false   # capture call audio as stored objects on hangup.
+record_calls:      false   # stream call audio to storage; listed under /v1/recordings after hangup.
+# recordings_dir: "/mnt/nas/commos"   # keep recordings here (e.g. a folder on a mounted NAS share). Must exist;
+#                          # if it is offline, recordings wait in {data_dir}/objects and move over later.
+#                          # Under systemd, also add ReadWritePaths=-/mnt/nas/commos to the unit.
 voicemail_enabled: true    # record-on-no-answer for internal extensions, plus MWI.
 no_answer_rings:   5       # rings before an unanswered call diverts to voicemail (~6s each, so 5 ≈ 30s).
 on_decline:        announce # a caller whose call is *actively declined* (Decline/Reject button):

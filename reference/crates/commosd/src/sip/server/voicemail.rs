@@ -110,8 +110,6 @@ impl SipServer {
                     },
                     callee: None,
                     caller: None,
-                    capture: None,
-                    voicemail: None,
                     info_tx: None,
                     answer_sdp: sdp.clone(),
                 },
@@ -151,7 +149,7 @@ impl SipServer {
             _ = stop_rx.changed() => return, // hung up during the greeting
         }
         // Record only what comes after the tone, until hangup or the cap.
-        let capture: rtp::Capture = Arc::new(Mutex::new(Vec::new()));
+        let capture: ivr::Capture = Arc::new(Mutex::new(Vec::new()));
         ivr::record_until_stop(&sock, te_pt, &capture, &mut stop_rx, IVR_VOICEMAIL_MAX).await;
         let audio = std::mem::take(&mut *capture.lock().expect("capture mutex"));
         if audio.is_empty() {
@@ -281,36 +279,6 @@ impl SipServer {
             }
         }
         tracing::info!(mailbox = %mailbox, "voicemail retrieval finished");
-    }
-
-    /// Persist captured caller audio as a [`Voicemail`] for `vmbox`, then push a message-waiting
-    /// indication to the mailbox's phone if it is registered — fire-and-forget off the BYE path.
-    pub(super) fn spawn_save_voicemail(&self, call_id: Uuid, vmbox: VoicemailBox, bytes: Vec<u8>) {
-        let voicemails = self.voicemails.clone();
-        let tenant = self.default_tenant;
-        let media_ip = self.media_ip;
-        let n = bytes.len();
-        tokio::spawn(async move {
-            let vm = match voicemails.save(tenant, call_id, None, &bytes).await {
-                Ok(vm) => vm,
-                Err(e) => {
-                    tracing::warn!(error = %e, %call_id, "saving voicemail failed");
-                    return;
-                }
-            };
-            tracing::info!(%call_id, voicemail_id = %vm.base.id, bytes = n, mailbox = %vmbox.aor,
-                "voicemail saved");
-            // Push MWI to the mailbox's registered contact, if any (an offline mailbox gets its
-            // MWI on the phone's next REGISTER instead).
-            if let Some((addr, contact_uri)) = &vmbox.notify {
-                let number = user_part(&vmbox.aor).unwrap_or("");
-                let (new, old) = voicemails
-                    .mailbox_summary(tenant, number)
-                    .await
-                    .unwrap_or((1, 0));
-                send_mwi_notify(*addr, contact_uri, &vmbox.aor, media_ip, new, old).await;
-            }
-        });
     }
 
     /// After a device (re-)registers, light its message-waiting lamp: if the mailbox for `aor`

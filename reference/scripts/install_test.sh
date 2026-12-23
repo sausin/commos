@@ -166,6 +166,18 @@ assert_eq "$rc" "0" "overwrites with --force"
 assert_grep 'media_ip: "10.0.0.99"' "$D/pbx.yaml" "config overwritten with new value"
 echo
 
+# -- 8. --recordings-dir: enables recording there; a missing directory is refused -------------
+D="$WORK/case8"; LOG="$WORK/case8.log"; mkdir -p "$WORK/nas/commos"
+run_install "$LOG" --media-ip 10.0.0.8 --data-dir "$D" --bin "$FAKE_BIN" --no-sounds --no-admin-password --recordings-dir "$WORK/nas/commos/"
+rc=$?
+echo "case 8: --recordings-dir"
+assert_eq "$rc" "0" "installs with a recordings directory"
+grep -q '^record_calls: true' "$D/pbx.yaml"; check "$?" "recording is turned on"
+grep -q "^recordings_dir: \"$WORK/nas/commos\"" "$D/pbx.yaml"; check "$?" "recordings_dir is written"
+run_install "$LOG" --media-ip 10.0.0.8 --data-dir "$WORK/case8b" --bin "$FAKE_BIN" --no-sounds --no-admin-password --recordings-dir "$WORK/not-mounted"
+rc=$?
+check "$([ "$rc" != "0" ] && echo 0 || echo 1)" "refuses a recordings directory that does not exist"
+
 # summary ---------------------------------------------------------------------------------
 echo "----------------------------------------"
 if [ "$FAIL" -eq 0 ]; then

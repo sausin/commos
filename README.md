@@ -196,7 +196,8 @@ sip_listen: "0.0.0.0:5060"                        # SIP/UDP ingress (null disabl
 sips_listen: "0.0.0.0:5061"                       # SIP-over-TLS ingress (needs a --features tls build)
 sip_tls_cert: "/etc/commos/tls/sip-fullchain.pem" # PEM cert chain for SIPS
 sip_tls_key: { ref_uri: "file:///etc/commos/tls/sip-key.pem" }  # key by reference, never inline
-record_calls: true                                # capture call audio as objects
+record_calls: true                                # stream call audio to storage
+recordings_dir: "/mnt/nas/commos"                 # e.g. a mounted NAS share; object storage if unset
 voicemail_enabled: true                           # record-on-no-answer + MWI
 srtp: true                                        # encrypt RTP (SRTP/SDES) on endpoint + bridge/trunk legs when offered
 trunk_srtp: false                                 # also offer SRTP to a carrier trunk (off: carrier leg stays plaintext)

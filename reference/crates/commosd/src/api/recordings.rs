@@ -67,6 +67,6 @@ pub async fn get_recording_content(
     t: TenantContext,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, Problem> {
-    let (_rec, bytes) = st.recordings.get_audio(t.tenant_id, rid(&id)?).await.map_err(rerr)?;
-    Ok(([(header::CONTENT_TYPE, "audio/basic")], bytes))
+    let (_rec, blob) = st.recordings.open_audio(t.tenant_id, rid(&id)?).await.map_err(rerr)?;
+    Ok(([(header::CONTENT_TYPE, "audio/basic")], super::objects::blob_body(blob)))
 }

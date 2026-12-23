@@ -8,7 +8,7 @@
 
 use std::borrow::Cow;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::UdpSocket;
@@ -16,6 +16,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use super::srtp::SrtpSession;
+use crate::recorder::Recorder;
 
 /// One side of a [`Bridge`]. Leg A faces the caller (the original INVITE sender), leg B the
 /// callee.
@@ -41,26 +42,14 @@ pub enum HoldState {
     Held(Leg),
 }
 
-/// A shared capture buffer for call recording. The RTP task appends the **payload** of each
-/// received packet (RTP header stripped) so the buffer is the raw audio bytes as-negotiated —
-/// no transcoding (Volume 7: store audio as-is; the consumer decodes). For G.711 (PCMU/PCMA)
-/// that is an 8 kHz mono stream a browser can decode client-side.
-pub type Capture = Arc<Mutex<Vec<u8>>>;
-
 /// Fixed RTP header length (no CSRC/extension — the common case for G.711 desk phones).
 const RTP_HEADER_LEN: usize = 12;
-/// Cap a single recording so a long/abandoned call can't exhaust memory (~35 min of G.711).
-const MAX_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
 
-/// Append one RTP packet's payload to the capture buffer, bounded by [`MAX_CAPTURE_BYTES`].
-fn capture_payload(cap: &Capture, packet: &[u8]) {
-    if packet.len() <= RTP_HEADER_LEN {
-        return;
-    }
-    let payload = &packet[RTP_HEADER_LEN..];
-    let mut buf = cap.lock().expect("capture mutex not poisoned");
-    if buf.len() + payload.len() <= MAX_CAPTURE_BYTES {
-        buf.extend_from_slice(payload);
+/// Record one RTP packet's **payload** (header stripped), as-negotiated — no transcoding (Volume 7:
+/// store audio as-is; the consumer decodes).
+fn record_payload(rec: &Recorder, packet: &[u8]) {
+    if packet.len() > RTP_HEADER_LEN {
+        rec.write(&packet[RTP_HEADER_LEN..]);
     }
 }
 
@@ -139,7 +128,7 @@ impl PendingBridge {
     /// plaintext.
     pub fn start(
         self,
-        capture: Option<Capture>,
+        recorder: Option<Recorder>,
         srtp_a: Option<SrtpSession>,
         srtp_b: Option<SrtpSession>,
         moh: Option<MohLoop>,
@@ -195,8 +184,8 @@ impl PendingBridge {
                             };
                             // Record the caller's plaintext leg (mono G.711 as-is; full
                             // dual-channel/mixed recording is future media-plane work).
-                            if let Some(cap) = &capture {
-                                capture_payload(cap, &plain);
+                            if let Some(rec) = &recorder {
+                                record_payload(rec, &plain);
                             }
                             // While held, do not relay between the legs (the held party hears MoH).
                             if matches!(hold, HoldState::Active) {
@@ -288,7 +277,7 @@ async fn forward(sock: &UdpSocket, dst: SocketAddr, plain: &[u8], srtp: Option<&
 /// re-encrypted with CommOS's key. Capture therefore always stores plaintext G.711 (as before);
 /// only the wire is protected. A packet that fails authentication is dropped.
 pub async fn bind_echo(
-    capture: Option<Capture>,
+    recorder: Option<Recorder>,
     srtp: Option<super::srtp::SrtpSession>,
 ) -> std::io::Result<(u16, JoinHandle<()>)> {
     // Bind all interfaces on an OS-assigned port; SDP advertises the configured media IP.
@@ -304,16 +293,16 @@ pub async fn bind_echo(
                 Some(s) => {
                     // Drop packets that don't authenticate (forged/corrupt).
                     let Some(plain) = s.inbound.unprotect(&buf[..n]) else { continue };
-                    if let Some(cap) = &capture {
-                        capture_payload(cap, &plain);
+                    if let Some(rec) = &recorder {
+                        record_payload(rec, &plain);
                     }
                     if let Some(enc) = s.outbound.protect(&plain) {
                         let _ = sock.send_to(&enc, peer).await;
                     }
                 }
                 None => {
-                    if let Some(cap) = &capture {
-                        capture_payload(cap, &buf[..n]);
+                    if let Some(rec) = &recorder {
+                        record_payload(rec, &buf[..n]);
                     }
                     let _ = sock.send_to(&buf[..n], peer).await;
                 }
@@ -527,37 +516,33 @@ mod tests {
         assert!(released.is_ok(), "relay socket still bound after the bridge was dropped");
     }
 
-    #[test]
-    fn capture_strips_rtp_header_and_caps() {
-        let cap: Capture = Arc::new(Mutex::new(Vec::new()));
-        // 12-byte header + 3-byte payload → only the payload is captured.
-        let mut pkt = vec![0u8; RTP_HEADER_LEN];
-        pkt.extend_from_slice(b"\x01\x02\x03");
-        capture_payload(&cap, &pkt);
-        assert_eq!(cap.lock().unwrap().as_slice(), b"\x01\x02\x03");
-        // A runt packet (header only, no payload) adds nothing.
-        capture_payload(&cap, &[0u8; RTP_HEADER_LEN]);
-        assert_eq!(cap.lock().unwrap().len(), 3);
-    }
-
+    /// The echo path records the caller's payload (RTP header stripped, runts ignored), and tearing
+    /// the media down is what finishes the recording.
     #[tokio::test]
-    async fn echo_captures_caller_payload() {
-        let cap: Capture = Arc::new(Mutex::new(Vec::new()));
-        let (port, task) = bind_echo(Some(cap.clone()), None).await.unwrap();
+    async fn echo_records_caller_payload_until_torn_down() {
+        use crate::recorder::{tests::{root, tmp}, RecordingWriter};
+        use commos_core::common::Uuid;
+        let dir = tmp("echo");
+        let (tx, mut done) = tokio::sync::mpsc::unbounded_channel();
+        let writer = RecordingWriter::start(vec![root(&dir, false)], "n".into(), tx).unwrap();
+        let rec = writer.recorder(Uuid::now_v7(), Uuid::now_v7());
+        let (port, task) = bind_echo(Some(rec), None).await.unwrap();
         let phone = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let echo: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-        // Send an RTP-shaped packet (12B header + payload); expect it echoed + captured.
-        let mut pkt = vec![0u8; RTP_HEADER_LEN];
-        pkt.extend_from_slice(b"AUDIO");
-        phone.send_to(&pkt, echo).await.unwrap();
         let mut buf = [0u8; 2048];
-        let (n, _) = timeout(Duration::from_secs(1), phone.recv_from(&mut buf))
-            .await
-            .expect("echo timed out")
-            .expect("recv echo");
-        assert_eq!(&buf[..n], &pkt[..]);
-        // The captured buffer holds only the payload, header stripped.
-        assert_eq!(cap.lock().unwrap().as_slice(), b"AUDIO");
+        for payload in [&b""[..], b"AUDIO"] {
+            let mut pkt = vec![0u8; RTP_HEADER_LEN];
+            pkt.extend_from_slice(payload);
+            phone.send_to(&pkt, echo).await.unwrap();
+            let (n, _) = timeout(Duration::from_secs(1), phone.recv_from(&mut buf))
+                .await
+                .expect("echo timed out")
+                .expect("recv echo");
+            assert_eq!(&buf[..n], &pkt[..]);
+        }
         task.abort();
+        let f = timeout(Duration::from_secs(5), done.recv()).await.expect("not finished").unwrap();
+        assert_eq!(std::fs::read(&f.path).unwrap(), b"AUDIO");
+        std::fs::remove_dir_all(dir).ok();
     }
 }

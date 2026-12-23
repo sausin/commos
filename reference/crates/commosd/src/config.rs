@@ -40,9 +40,19 @@ pub struct Config {
     pub sip_realm: String,
 
     /// Record calls (Volume 7). When `true`, the caller's audio is captured as-is (no
-    /// transcoding) and stored as an `audio/basic` recording on hangup. Default `false`.
+    /// transcoding), streamed to storage during the call, and indexed as an `audio/basic`
+    /// recording on hangup. Default `false`.
     #[serde(default)]
     pub record_calls: bool,
+
+    /// Directory to store call recordings in, e.g. a mounted NAS share. `None` (the default) puts
+    /// them in object storage with everything else. It must already exist: CommOS never creates
+    /// it, so that when a share is not mounted recordings are kept under `{data_dir}/objects`, and
+    /// moved over once it is back, instead of filling the empty mount point. Point it at a
+    /// subdirectory *inside* the share for that to work. Keep it set for as long as recordings
+    /// made there should stay playable.
+    #[serde(default)]
+    pub recordings_dir: Option<String>,
 
     /// Take a voicemail when an internal callee does not answer (Volume 7). When `true`
     /// (the default — voicemail is a core PBX feature), a call to a registered extension that
@@ -263,6 +273,16 @@ impl Config {
         }
     }
 
+    /// The configured recordings directory, if any (blank counts as unset).
+    pub fn recordings_dir(&self) -> Option<&str> {
+        self.recordings_dir.as_deref().map(str::trim).filter(|d| !d.is_empty())
+    }
+
+    /// Root of the local object store, `{data_dir}/objects`.
+    pub fn objects_dir(&self) -> String {
+        format!("{}/objects", self.data_dir.trim_end_matches('/'))
+    }
+
     /// Directory holding music-on-hold audio. Explicit `moh_dir` wins; otherwise it is
     /// `{data_dir}/moh` — the same `data_dir`-relative convention as the sounds/objects dirs.
     pub fn moh_dir(&self) -> String {
@@ -403,6 +423,7 @@ impl Default for Config {
             require_sip_auth: false,
             sip_realm: default_sip_realm(),
             record_calls: false,
+            recordings_dir: None,
             voicemail_enabled: true,
             on_decline: OnDecline::default(),
             no_answer_rings: default_no_answer_rings(),

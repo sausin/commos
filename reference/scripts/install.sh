@@ -24,6 +24,8 @@
 #   --sip-port <port>      SIP UDP port (default: 5060)
 #   --data-dir <path>      State dir for the SQLite DB, objects, config (default: /var/lib/commos
 #                          as root, else ./commos-data)
+#   --recordings-dir <dir> Turn on call recording and store recordings here, e.g. a folder on a
+#                          mounted NAS share. Must already exist.
 #   --admin-password <pw>  Set the admin password explicitly; stored as a 0600 file secret,
 #                          referenced from config. Omit to auto-generate a strong random one.
 #   --no-admin-password    Do NOT set an admin password. The operator console (dashboard,
@@ -62,6 +64,7 @@ NO_ADMIN_PW=0
 BIN=""
 CONFIG=""
 DATA_DIR=""
+RECORDINGS_DIR=""
 DO_BUILD=0
 DO_SYSTEMD=0
 DO_TLS=0
@@ -86,7 +89,7 @@ ok()   { printf '\033[1;32m✓\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m!\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31m✗\033[0m %s\n' "$*" >&2; exit 1; }
 
-usage() { sed -n '2,44p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0; }
+usage() { sed -n '2,50p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0; }
 
 # ---- args -------------------------------------------------------------------------------
 while [ $# -gt 0 ]; do
@@ -97,6 +100,7 @@ while [ $# -gt 0 ]; do
     --http-port) HTTP_PORT="$2"; shift 2;;
     --sip-port) SIP_PORT="$2"; shift 2;;
     --data-dir) DATA_DIR="$2"; shift 2;;
+    --recordings-dir) RECORDINGS_DIR="${2%/}"; shift 2;;
     --admin-password) ADMIN_PASSWORD="$2"; shift 2;;
     --no-admin-password) NO_ADMIN_PW=1; shift;;
     --tls) DO_TLS=1; shift;;
@@ -122,6 +126,10 @@ if [ -z "$DATA_DIR" ]; then
   if is_root; then DATA_DIR="/var/lib/commos"; else DATA_DIR="$PWD/commos-data"; fi
 fi
 [ -z "$CONFIG" ] && CONFIG="$DATA_DIR/pbx.yaml"
+if [ -n "$RECORDINGS_DIR" ]; then
+  case "$RECORDINGS_DIR" in /*) ;; *) die "--recordings-dir must be an absolute path: $RECORDINGS_DIR";; esac
+  [ -d "$RECORDINGS_DIR" ] || die "recordings directory not found (is the share mounted?): $RECORDINGS_DIR"
+fi
 
 # ---- detect LAN IP ----------------------------------------------------------------------
 # `media_ip` is the address phones send RTP to and reach the registrar on. Getting it wrong is the
@@ -407,6 +415,10 @@ fi
   echo "# media_ip is the address phones send RTP audio to — MUST be reachable from the phones."
   echo "media_ip: \"$MEDIA_IP\""
   echo "data_dir: \"$DATA_DIR\""
+  if [ -n "$RECORDINGS_DIR" ]; then
+    echo "record_calls: true"
+    echo "recordings_dir: \"$RECORDINGS_DIR\"   # if this share is offline, recordings wait under data_dir"
+  fi
   # Phone clock (provisioning): timezone for local-time display, and the NTP source to sync from.
   [ -n "$TIMEZONE" ] && echo "timezone: \"$TIMEZONE\"   # phones display local time in this zone"
   [ -n "$NTP_SERVER" ] && echo "ntp_server: \"$NTP_SERVER\"   # phones sync their clock from here"
@@ -454,6 +466,8 @@ ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 ReadWritePaths=$DATA_DIR
+${RECORDINGS_DIR:+# Call recordings; the leading dash lets the service start even when the share is not mounted.
+ReadWritePaths=\"-$RECORDINGS_DIR\"}
 
 [Install]
 WantedBy=multi-user.target

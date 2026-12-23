@@ -103,8 +103,6 @@ impl SipServer {
                     },
                     callee: None,
                     caller: None,
-                    capture: None,
-                    voicemail: None,
                     info_tx: None,
                     answer_sdp: sdp.clone(),
                 },
@@ -162,7 +160,7 @@ impl SipServer {
             if let Some(dst) = peer {
                 ivr::play(&sock, dst, pt, &record_cue).await;
             }
-            let capture: rtp::Capture = Arc::new(Mutex::new(Vec::new()));
+            let capture: ivr::Capture = Arc::new(Mutex::new(Vec::new()));
             ivr::record_until_stop(&sock, te_pt, &capture, &mut stop_rx, IVR_VOICEMAIL_MAX).await;
             let audio = std::mem::take(&mut *capture.lock().expect("capture mutex"));
             if !audio.is_empty() {

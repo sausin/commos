@@ -18,7 +18,6 @@ use tokio::sync::watch;
 use tokio::time::{Duration, Instant};
 
 use super::dtmf::{decode_telephone_event, DtmfCollector};
-use super::rtp::Capture;
 
 /// One PCMU RTP frame is 20 ms == 160 μ-law bytes at 8 kHz.
 const FRAME_BYTES: usize = 160;
@@ -220,6 +219,9 @@ pub async fn play(sock: &UdpSocket, peer: SocketAddr, pt: u8, audio: &[u8]) {
         first = false;
     }
 }
+
+/// A shared in-memory buffer for a voicemail message; bounded by the deposit time limit.
+pub type Capture = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
 
 /// Capture the caller's inbound PCMU audio (payload, RTP header stripped) into `capture` until
 /// `stop` is signalled or `max` elapses — the voicemail recording phase after an IVR menu.
