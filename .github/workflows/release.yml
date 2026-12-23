@@ -76,6 +76,7 @@ jobs:
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
+          version="${version//\//-}" # a branch, on a dry run, can have slashes
           name="${BIN}-${version}-${{ matrix.target }}"
           out="${GITHUB_WORKSPACE}/dist"
           mkdir -p "$out"
