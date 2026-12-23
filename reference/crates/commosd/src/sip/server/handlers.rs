@@ -17,11 +17,7 @@ impl SipServer {
 
     /// BYE: a party hung up.
     pub(super) async fn on_bye(&self, resp: &Responder, msg: &SipMessage) -> std::io::Result<()> {
-        let known = self.dialog_of(msg).filter(|d| {
-            // Knowing a Call-ID is not enough to end somebody's call.
-            let (ours, theirs) = d.tags();
-            msg.to_tag().unwrap_or_default() == ours && msg.from_tag().unwrap_or_default() == theirs
-        });
+        let known = self.dialog_of(msg).filter(|d| d.sent(msg));
         let Some(d) = known else {
             return self.reply(resp, msg, 481, "Call/Transaction Does Not Exist").await;
         };

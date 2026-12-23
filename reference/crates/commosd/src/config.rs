@@ -102,6 +102,12 @@ pub struct Config {
     #[serde(default = "default_media_ip")]
     pub media_ip: IpAddr,
 
+    /// This box's address as seen from the internet, when it is behind a router. Given to carriers
+    /// (never to phones on the local network) so they know where to send calls and audio. Only
+    /// needed with a carrier that does not work that out by itself.
+    #[serde(default)]
+    pub external_ip: Option<IpAddr>,
+
     /// NTP time server written into provisioned phone configs, so handsets on an isolated
     /// network (no Internet) sync their clock from an internal source. `None` (the default)
     /// points phones at the CommOS host itself (`media_ip`) — run an NTP service there (e.g.
@@ -452,6 +458,7 @@ impl Default for Config {
             on_decline: OnDecline::default(),
             no_answer_rings: default_no_answer_rings(),
             media_ip: default_media_ip(),
+            external_ip: None,
             ntp_server: None,
             timezone: None,
             phone_admin_password: None,

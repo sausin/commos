@@ -335,6 +335,7 @@ async fn run(cfg: Config) -> i32 {
         let server = Arc::new(sip::SipServer::new(
             sip::Settings {
                 media_ip: cfg.media_ip,
+                external_ip: cfg.external_ip,
                 tenant: default_tenant,
                 require_auth: cfg.require_sip_auth,
                 realm: cfg.sip_realm.clone(),
@@ -360,9 +361,11 @@ async fn run(cfg: Config) -> i32 {
                 ivrs: ivrs.clone(),
                 objects: objects.clone(),
                 moh,
+                trunking: trunking.clone(),
             },
         ));
         tokio::spawn(server.clone().control_loop(command_rx));
+        tokio::spawn(server.clone().watch_trunks());
         server.warn_about_shadowed_extensions().await;
         if cfg.require_sip_auth {
             tracing::info!(realm = %cfg.sip_realm, "SIP digest auth: REQUIRED");

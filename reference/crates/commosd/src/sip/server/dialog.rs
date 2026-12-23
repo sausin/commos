@@ -13,6 +13,8 @@ pub(super) struct Dialog {
     st: Mutex<State>,
     /// Signalled when the party confirms our answer with an ACK.
     pub confirmed: Notify,
+    /// One of our own phones, which may transfer its calls.
+    pub internal: std::sync::atomic::AtomicBool,
 }
 
 struct State {
@@ -39,6 +41,13 @@ struct State {
     sdp_version: u32,
 }
 
+/// For logs.
+impl std::fmt::Debug for Dialog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Dialog({})", self.call_id)
+    }
+}
+
 impl Dialog {
     pub fn new(call_id: String, flow: Responder, local: String, remote: String, target: String) -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -61,6 +70,7 @@ impl Dialog {
                 sdp_version: 0,
             }),
             confirmed: Notify::new(),
+            internal: Default::default(),
         }
     }
 
@@ -193,6 +203,18 @@ impl Dialog {
         let st = self.st();
         let tag = |h: &str| message::find_param(h, "tag").unwrap_or_default();
         (tag(&st.local), tag(&st.remote))
+    }
+
+    /// Whether `msg` really comes from this party: knowing a Call-ID is not enough to end or move
+    /// somebody's call.
+    pub fn sent(&self, msg: &SipMessage) -> bool {
+        let (ours, theirs) = self.tags();
+        msg.to_tag().unwrap_or_default() == ours && msg.from_tag().unwrap_or_default() == theirs
+    }
+
+    /// The number at the far end of the call, as this party knows it.
+    pub fn peer_number(&self) -> String {
+        extract_uri(&self.st().local).as_deref().and_then(user_part).unwrap_or_default().to_string()
     }
 
     pub fn set_ack(&self, ack: String) {

@@ -45,6 +45,32 @@ impl Trunk {
         let pass = auth.get("password")?.as_str()?.to_string();
         Some((user, pass))
     }
+
+    fn setting(&self, name: &str) -> Option<&str> {
+        self.auth.as_ref()?.get(name)?.as_str().map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    /// The number to show for calls that have none of their own on this trunk (`auth.caller_id`).
+    pub fn caller_id(&self) -> Option<&str> {
+        self.setting("caller_id")
+    }
+
+    /// Whether the carrier wants the account name in `From`, and the number elsewhere
+    /// (`auth.from` = `account`).
+    pub fn from_account(&self) -> bool {
+        self.setting("from") == Some("account")
+    }
+
+    /// Whether to log in, so that the carrier knows where to send calls: whenever there is a login,
+    /// unless `auth.register` is `false`.
+    pub fn registers(&self) -> bool {
+        self.credentials().is_some() && self.auth.as_ref().and_then(|a| a.get("register")) != Some(&false.into())
+    }
+
+    /// Other addresses the carrier calls from (`auth.accept_from`): IPs or CIDR ranges.
+    pub fn accept_from(&self) -> impl Iterator<Item = &str> {
+        self.setting("accept_from").unwrap_or("").split([',', ' ']).filter(|s| !s.is_empty())
+    }
 }
 
 #[cfg(test)]

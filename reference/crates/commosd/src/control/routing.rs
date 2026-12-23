@@ -528,11 +528,25 @@ impl Routing {
         transfer_type: TransferType,
         from_ref: Option<String>,
     ) -> Result<Call, RoutingError> {
+        let by = from_ref.clone();
+        let call = self.transferred(tenant, call_id, to_ref.clone(), transfer_type, from_ref).await?;
+        self.media.dispatch(MediaCommand::Transfer { call_id: call.base.id, to_ref, by });
+        Ok(call)
+    }
+
+    /// Record a transfer that somebody made from their phone.
+    pub async fn transferred(
+        &self,
+        tenant: Uuid,
+        call_id: Uuid,
+        to_ref: String,
+        transfer_type: TransferType,
+        from_ref: Option<String>,
+    ) -> Result<Call, RoutingError> {
         let call = self.load(tenant, call_id).await?;
         if call.state.is_terminal() {
             return Err(RoutingError::IllegalState("the call is over".into()));
         }
-        let call_by = from_ref.clone();
         self.commit_event(
             tenant,
             &call,
@@ -541,12 +555,10 @@ impl Routing {
                 call_id: call.base.id,
                 transfer_type,
                 from_ref,
-                to_ref: to_ref.clone(),
+                to_ref,
             },
         )
         .await?;
-        self.media
-            .dispatch(MediaCommand::Transfer { call_id: call.base.id, to_ref, by: call_by });
         Ok(call)
     }
 }

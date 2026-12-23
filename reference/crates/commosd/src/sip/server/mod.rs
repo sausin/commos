@@ -31,6 +31,7 @@ use crate::control::objects::ObjectService;
 use crate::control::recordings::RecordingService;
 use crate::control::registrations::RegistrationRegistry;
 use crate::control::routing::Routing;
+use crate::control::trunking::TrunkingService;
 use crate::control::voicemail::VoicemailService;
 use crate::store::Store;
 
@@ -52,6 +53,8 @@ mod routing; // what a dialled number means; which trunk to use
 mod sdp; // session descriptions
 #[cfg(test)]
 mod tests;
+mod transfer; // a phone handing its call to somebody else
+mod trunks; // staying in touch with carriers, and recognising their calls
 mod uac; // requests CommOS sends, and waiting for the answers
 mod voicemail; // leaving and listening to messages, message-waiting lamps
 
@@ -90,6 +93,8 @@ struct NonceState {
 pub struct Settings {
     /// IP phones reach us at: advertised in SDP, `Via` and `Contact`.
     pub media_ip: IpAddr,
+    /// Our address as seen from the internet, for carriers, when a router stands in between.
+    pub external_ip: Option<IpAddr>,
     /// The tenant every request on this ingress is attributed to.
     pub tenant: Uuid,
     /// Require SIP digest auth on REGISTER/INVITE (Volume 9). Auth is *additionally* required
@@ -128,6 +133,7 @@ pub struct Services {
     pub ivrs: IvrService,
     pub objects: ObjectService,
     pub moh: Arc<super::moh::MohSource>,
+    pub trunking: TrunkingService,
 }
 
 pub struct SipServer {
@@ -143,6 +149,8 @@ pub struct SipServer {
     calls: Mutex<HashMap<Uuid, mpsc::UnboundedSender<Event>>>,
     /// Extensions that are on a call right now, and on how many.
     lines: Mutex<HashMap<String, u32>>,
+    /// The gateways we are in touch with.
+    trunks: Mutex<HashMap<Uuid, trunks::Watched>>,
     /// Nonces we have issued → their replay-protection state. In-memory; a restart re-challenges.
     nonces: Mutex<HashMap<String, NonceState>>,
     /// Per-call counter that spreads calls over a hunt group's members.
@@ -159,6 +167,7 @@ impl SipServer {
             dialogs: Mutex::default(),
             calls: Mutex::default(),
             lines: Mutex::default(),
+            trunks: Mutex::default(),
             nonces: Mutex::default(),
             rotation: Default::default(),
         }
@@ -228,6 +237,7 @@ impl SipServer {
             "BYE" => self.on_bye(resp, &msg).await,
             "CANCEL" => self.on_cancel(resp, &msg).await,
             "INFO" => self.on_info(resp, &msg).await,
+            "REFER" => self.on_refer(resp, &msg).await,
             other => {
                 tracing::info!(method = %other, %src, "SIP method not implemented");
                 self.reply(resp, &msg, 501, "Not Implemented").await
@@ -250,15 +260,15 @@ impl SipServer {
         self.dialogs.lock().expect("dialogs").get(msg.call_id()?).cloned()
     }
 
-    /// `ip:port` phones and carriers reach this server's SIP port at.
-    fn sip_addr(&self) -> SocketAddr {
+    /// `ip:port` that whoever is reached over `flow` reaches this server's SIP port at.
+    fn sip_addr(&self, flow: &Responder) -> SocketAddr {
         let port = self.udp.get().and_then(|s| s.local_addr().ok()).map_or(5060, |a| a.port());
-        SocketAddr::new(self.cfg.media_ip, port)
+        SocketAddr::new(self.ip_towards(flow), port)
     }
 
     /// Our `Contact`, for `user`, on the connection it will be used from.
     fn contact(&self, user: &str, flow: &Responder) -> String {
-        let addr = self.sip_addr();
+        let addr = self.sip_addr(flow);
         let host = match flow {
             Responder::Stream { .. } => format!("{};transport=tls", addr.ip()),
             Responder::Udp { .. } if addr.port() == 5060 => addr.ip().to_string(),
@@ -430,7 +440,9 @@ pub(crate) async fn resolve_contact_addr(contact_uri: &str) -> Option<SocketAddr
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Some(SocketAddr::new(ip, port));
     }
-    tokio::net::lookup_host((host, port)).await.ok()?.next()
+    // The SIP socket is IPv4.
+    let mut found = tokio::net::lookup_host((host, port)).await.ok()?;
+    found.find(SocketAddr::is_ipv4)
 }
 
 /// Extract the first `sip:`/`sips:`/`tel:` URI from a header value (prefer the

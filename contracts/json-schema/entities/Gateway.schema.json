@@ -29,6 +29,9 @@
         "ONLINE",
         "OFFLINE"
       ]
+    },
+    "enabled": {
+      "type": "boolean"
     }
   },
   "required": [

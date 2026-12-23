@@ -45,6 +45,8 @@ pub(super) struct Placing {
     /// The outside number of ours that this call came in on, if it did.
     pub via_did: Option<String>,
     pub offer: AudioMedia,
+    /// Where audio that a carrier sends before the call is answered goes, frame by frame (G.711 only).
+    pub early: Option<mpsc::UnboundedSender<(Codec, Vec<u8>)>>,
 }
 
 impl SipServer {
@@ -173,26 +175,36 @@ impl SipServer {
                 tracing::warn!(gateway = %address, "trunk address does not resolve; trying the next");
                 continue;
             };
-            let creds = table.trunks.iter().filter(|t| t.carrier_id == gw.carrier_id).find_map(|t| t.credentials());
+            let trunk = table.trunk_of(&gw);
+            let creds = trunk.and_then(|t| t.credentials());
             // Carriers reject (or bill to nobody) a caller they do not know, so show a number of
-            // ours: the caller's own, the one this call came in on, or the account.
-            let from_number = match placing.from.internal {
-                true => table.did_for(&placing.from.number).map(str::to_string),
-                false => None,
-            }
-            .or_else(|| placing.via_did.clone())
-            .or_else(|| creds.as_ref().map(|(u, _)| u.clone()))
-            .unwrap_or_else(|| "commos".into());
-            let host = address.split([';', '?']).next().unwrap_or(&address).to_string();
-            let from = |tag: &str| format!("<sip:{from_number}@{}>;tag={tag}", self.cfg.media_ip);
+            // ours: the caller's own, the one this call came in on, the line's, or the account.
+            let own = placing.from.internal.then(|| table.did_for(&placing.from.number, gw.carrier_id)).flatten();
+            let from_number = own
+                .or(placing.via_did.as_deref().filter(|n| table.is_with(n, gw.carrier_id)))
+                .or(trunk.and_then(|t| t.caller_id()))
+                .or(creds.as_ref().map(|(u, _)| u.as_str()))
+                .unwrap_or("commos");
+            let host = trunks::host_of(&address);
+            let ours = self.ip_towards(&flow).to_string();
+            let (from_user, from_host) = match &creds {
+                Some((user, _)) if trunk.is_some_and(|t| t.from_account()) => (user.as_str(), host),
+                Some(_) => (from_number, host),
+                None => (from_number, ours.as_str()),
+            };
+            let extra = match from_user == from_number {
+                true => vec![],
+                false => vec![("P-Asserted-Identity", format!("<sip:{from_number}@{from_host}>"))],
+            };
+            let from = |tag: &str| format!("<sip:{from_user}@{from_host}>;tag={tag}");
             let uri = format!("sip:{number}@{host}");
             let leg = Leg {
                 flow,
                 to: format!("<{uri}>"),
                 uri,
                 from: &from,
-                extra: vec![],
-                creds,
+                extra,
+                creds: creds.clone(),
                 secure: self.cfg.trunk_srtp,
                 silent: TRUNK_SILENT,
                 who: Who { number: number.clone(), name: None, internal: false },
@@ -221,7 +233,7 @@ impl SipServer {
             };
             let key = secure.then(srtp::random_key_salt);
             let ours = key.map(|key_salt| sdes::CryptoAttr { tag: 1, key_salt });
-            let sdp = describe(self.cfg.media_ip, media.port, &placing.offer, ours.as_ref());
+            let sdp = describe(self.ip_towards(&leg.flow), media.port, &placing.offer, ours.as_ref());
             let from = (leg.from)(&message::rand_tag());
             // Our own for every phone rung, or two of them could not be told apart.
             let sip_call_id = format!("{}@{}", message::rand_tag(), self.cfg.media_ip);
@@ -234,8 +246,8 @@ impl SipServer {
             headers.extend(leg.extra.iter().cloned());
             let dialog = Arc::new(Dialog::new(sip_call_id, leg.flow.clone(), from, leg.to.clone(), leg.uri.clone()));
             let sdp = dialog.sending_sdp(&sdp);
-            let result = self
-                .invite(
+            let (progress, mut sdps) = mpsc::unbounded_channel();
+            let inviting = self.invite(
                     Invite {
                         flow: leg.flow.clone(),
                         uri: leg.uri.clone(),
@@ -246,9 +258,22 @@ impl SipServer {
                         ring: until.saturating_duration_since(tokio::time::Instant::now()),
                         no_reply: leg.silent,
                     },
-                    |_| {},
-                )
-                .await;
+                    |m| {
+                        if !m.body().is_empty() {
+                            let _ = progress.send(String::from_utf8_lossy(m.body()).into_owned());
+                        }
+                    },
+                );
+            let early = placing.early.as_ref().filter(|_| key.is_none() && !leg.who.internal);
+            let result = tokio::select! {
+                r = inviting => r,
+                _ = async {
+                    if let Some((to, sdp)) = early.zip(sdps.recv().await) {
+                        pass_on_early(&mut media, &sdp, to).await;
+                    }
+                    std::future::pending::<()>().await
+                } => unreachable!("never finishes"),
+            };
             let (resp, cseq) = match result {
                 Ok(ok) => ok,
                 // It cannot do encryption, and we would rather have the call.
@@ -303,6 +328,22 @@ impl SipServer {
         let pick: usize = call_id.to_string().bytes().map(usize::from).sum();
         let name = sip_display_name(lines.get(pick % lines.len().max(1))?);
         (!name.is_empty()).then_some(name)
+    }
+}
+
+/// Pass on what a carrier says before the call is answered, as described by the `sdp` of its
+/// provisional response. Never returns unless there is nothing more to pass on.
+async fn pass_on_early(media: &mut LegMedia, sdp: &str, to: &mpsc::UnboundedSender<(Codec, Vec<u8>)>) {
+    let Some(codec) = AudioMedia::parse(sdp).preferred_audio().filter(|c| G711::from_name(&c.name).is_some()) else {
+        return;
+    };
+    media.peer = sdp::media_address(sdp);
+    let mut buf = [0u8; crate::sip::leg::MAX_RTP];
+    while let Ok(n) = media.recv(&mut buf).await {
+        let Some(packet) = n.map(|n| &buf[..n]) else { continue };
+        if packet.len() > 12 && packet[1] & 0x7f == codec.pt && to.send((codec.clone(), packet[12..].to_vec())).is_err() {
+            return;
+        }
     }
 }
 

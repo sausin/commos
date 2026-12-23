@@ -179,13 +179,14 @@ pub fn router(state: AppState) -> Router {
         .route("/ivrs/:id", get(ivrs::get_ivr).patch(ivrs::patch_ivr).delete(ivrs::delete_ivr))
         // PSTN / SIP trunking — carriers, gateways, trunks (outbound), and inbound DIDs.
         .route("/carriers", get(trunking::list_carriers).post(trunking::create_carrier))
-        .route("/carriers/:id", get(trunking::get_carrier).delete(trunking::delete_carrier))
+        .route("/carriers/:id", get(trunking::get_carrier).patch(trunking::patch_carrier).delete(trunking::delete_carrier))
         .route("/gateways", get(trunking::list_gateways).post(trunking::create_gateway))
+        .route("/gateway-status", get(trunking::gateway_status))
         .route("/gateways/:id", get(trunking::get_gateway).patch(trunking::patch_gateway).delete(trunking::delete_gateway))
         .route("/trunks", get(trunking::list_trunks).post(trunking::create_trunk))
-        .route("/trunks/:id", get(trunking::get_trunk).delete(trunking::delete_trunk))
+        .route("/trunks/:id", get(trunking::get_trunk).patch(trunking::patch_trunk).delete(trunking::delete_trunk))
         .route("/dids", get(trunking::list_dids).post(trunking::create_did))
-        .route("/dids/:id", get(trunking::get_did).delete(trunking::delete_did))
+        .route("/dids/:id", get(trunking::get_did).patch(trunking::patch_did).delete(trunking::delete_did))
         .route("/agents", get(agents::list_agents).post(agents::set_agent_state))
         .route("/agents/:id", get(agents::get_agent))
         // Admin onboarding wizard — auto-detected suggestions + one-click apply.

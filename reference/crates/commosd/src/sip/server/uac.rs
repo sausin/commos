@@ -43,7 +43,7 @@ pub(super) enum Failure {
 
 impl SipServer {
     pub(super) fn via(&self, flow: &Responder, branch: &str) -> String {
-        message::via(if flow.is_secure() { "TLS" } else { "UDP" }, self.sip_addr(), branch)
+        message::via(if flow.is_secure() { "TLS" } else { "UDP" }, self.sip_addr(flow), branch)
     }
 
     pub(super) fn expect(self: &Arc<Self>, branch: &str) -> Txn {
@@ -168,18 +168,13 @@ impl SipServer {
             }
             let _ = inv.flow.send(ack_refusal(&resp, &inv.uri).as_bytes()).await;
 
-            let (challenge, answer) = match status {
-                401 => ("WWW-Authenticate", "Authorization"),
-                407 => ("Proxy-Authenticate", "Proxy-Authorization"),
-                _ => return Err(Failure::Refused(status)),
+            auth = match &inv.creds {
+                Some((user, pass)) if auth.is_none() => answer_challenge(&resp, "INVITE", &inv.uri, user, pass),
+                _ => None,
             };
-            let (Some(c), Some((user, pass)), true) =
-                (resp.header(challenge).and_then(digest::parse_challenge), &inv.creds, auth.is_none())
-            else {
+            if auth.is_none() {
                 return Err(Failure::Refused(status));
-            };
-            let cnonce = message::rand_tag();
-            auth = Some((answer, digest::authorization_value(user, pass, "INVITE", &inv.uri, &c, &cnonce)));
+            }
             inv.cseq += 1;
         }
     }
@@ -303,6 +298,23 @@ impl SipServer {
     pub(super) fn udp_to(&self, dst: SocketAddr) -> Option<Responder> {
         Some(Responder::Udp { socket: self.udp.get()?.clone(), dst })
     }
+}
+
+/// The header that answers a digest challenge, if `resp` is one.
+pub(super) fn answer_challenge(
+    resp: &SipMessage,
+    method: &str,
+    uri: &str,
+    user: &str,
+    pass: &str,
+) -> Option<(&'static str, String)> {
+    let (challenge, answer) = match resp.status()? {
+        401 => ("WWW-Authenticate", "Authorization"),
+        407 => ("Proxy-Authenticate", "Proxy-Authorization"),
+        _ => return None,
+    };
+    let c = resp.header_all(challenge).into_iter().find_map(digest::parse_challenge)?;
+    Some((answer, digest::authorization_value(user, pass, method, uri, &c, &message::rand_tag())))
 }
 
 /// The ACK for a refused INVITE, which belongs to the INVITE's own transaction (RFC 3261

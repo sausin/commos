@@ -35,6 +35,8 @@ pub(super) struct Party {
     pub who: Who,
     /// Counted in [`SipServer::lines`].
     line: Option<String>,
+    /// Being seen off by somebody else, who will hang up.
+    pub seen_off: bool,
 }
 
 impl Party {
@@ -87,7 +89,9 @@ impl Party {
             crypto,
             who,
             line: None,
+            seen_off: false,
         };
+        party.dialog.internal.store(party.who.internal, Ordering::Relaxed);
         Ok(party)
     }
 
@@ -112,7 +116,9 @@ impl Party {
             crypto,
             who,
             line: None,
+            seen_off: false,
         };
+        p.dialog.internal.store(p.who.internal, Ordering::Relaxed);
         p.up();
         p
     }
@@ -169,13 +175,25 @@ impl Party {
         }
     }
 
+    /// Let a caller who is not answered yet hear something: audio in `codec` follows.
+    pub async fn hear_early(&mut self, codec: &Codec) {
+        if let Some((msg, resp)) = &self.ringing_us {
+            let only = AudioMedia::of(std::slice::from_ref(codec), self.te_pt);
+            let ip = self.server.ip_towards(&self.dialog.flow());
+            let sdp = self.dialog.sending_sdp(&describe(ip, self.media.port, &only, self.crypto.as_ref()));
+            let r = self.server.response(msg, &self.dialog, 183, "Session Progress", Some(&sdp), resp);
+            let _ = resp.send(r.as_bytes()).await;
+            self.dialog.responded(&r);
+        }
+    }
+
     /// Answer a caller, agreeing on `codec`. Does nothing if they are already answered.
     pub async fn answer(&mut self, codec: Codec, te_pt: u8) {
         let Some((msg, resp)) = self.ringing_us.take() else { return };
         self.codec = codec;
         self.te_pt = te_pt;
         self.offer = AudioMedia::of(std::slice::from_ref(&self.codec), te_pt);
-        let sdp = describe(self.server.cfg.media_ip, self.media.port, &self.offer, self.crypto.as_ref());
+        let sdp = describe(self.server.ip_towards(&self.dialog.flow()), self.media.port, &self.offer, self.crypto.as_ref());
         let sdp = self.dialog.sending_sdp(&sdp);
         let ok = self.server.response(&msg, &self.dialog, 200, "OK", Some(&sdp), &resp);
         self.server.respond_until_acked(&self.dialog, resp, ok);
@@ -198,7 +216,7 @@ impl Party {
     /// Agree on a different codec with somebody already on a call.
     pub async fn change_codec(&mut self, to: &[Codec]) -> bool {
         let offer = AudioMedia::of(to, self.te_pt);
-        let sdp = describe(self.server.cfg.media_ip, self.media.port, &offer, self.crypto.as_ref());
+        let sdp = describe(self.server.ip_towards(&self.dialog.flow()), self.media.port, &offer, self.crypto.as_ref());
         let sdp = self.dialog.sending_sdp(&sdp);
         let Some(body) = self.server.reinvite(&self.dialog, &sdp).await else { return false };
         let theirs = AudioMedia::parse(&body);
@@ -240,7 +258,7 @@ impl Drop for Party {
         }
         if self.ringing_us.is_some() {
             self.refuse(480, "Temporarily Unavailable");
-        } else {
+        } else if !self.seen_off {
             self.server.bye(&self.dialog);
         }
     }

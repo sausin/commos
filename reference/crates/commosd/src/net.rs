@@ -42,6 +42,24 @@ pub fn is_trusted_ip(ip: &IpAddr) -> bool {
     }
 }
 
+/// Whether `ip` is in `range`: an address, or a CIDR block such as `203.0.113.0/24`.
+pub fn in_range(ip: &IpAddr, range: &str) -> bool {
+    let (net, bits) = match range.split_once('/') {
+        Some((n, b)) => (n, b.parse::<u32>().ok()),
+        None => (range, Some(128)),
+    };
+    let (Ok(net), Some(bits)) = (net.parse::<IpAddr>(), bits) else { return false };
+    let same = |a: u128, b: u128, width: u32| {
+        let drop = width.saturating_sub(bits);
+        drop >= width || a >> drop == b >> drop
+    };
+    match (ip.to_canonical(), net) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => same(u32::from(a).into(), u32::from(b).into(), 32),
+        (IpAddr::V6(a), IpAddr::V6(b)) => same(a.into(), b.into(), 128),
+        _ => false,
+    }
+}
+
 fn is_trusted_v4(v4: &Ipv4Addr) -> bool {
     v4.is_loopback() || v4.is_private() || v4.is_link_local()
 }
@@ -128,6 +146,17 @@ mod tests {
         // space and is intentionally blocked, so it is not used here).
         for ip in ["8.8.8.8", "1.1.1.1", "93.184.216.34", "2001:4860:4860::8888"] {
             assert!(!is_disallowed_egress(&ip.parse().unwrap()), "{ip} should be allowed");
+        }
+    }
+
+    #[test]
+    fn ranges() {
+        let ip: IpAddr = "203.0.113.9".parse().unwrap();
+        for yes in ["203.0.113.9", "203.0.113.0/24", "203.0.113.8/30", "0.0.0.0/0"] {
+            assert!(in_range(&ip, yes), "{yes}");
+        }
+        for no in ["203.0.113.8", "203.0.114.0/24", "203.0.113.0/x", "junk", "::/0"] {
+            assert!(!in_range(&ip, no), "{no}");
         }
     }
 }

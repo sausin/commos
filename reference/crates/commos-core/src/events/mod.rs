@@ -35,3 +35,4 @@ pub mod video_room_started;
 pub mod voicemail_received;
 pub mod webhook_delivered;
 pub mod webhook_delivery_failed;
+pub mod platform;

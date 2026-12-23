@@ -104,14 +104,14 @@ impl SipServer {
             .gateways
             .iter()
             .filter(|g| g.kind == GatewayKind::Sip && g.address.as_deref().is_some_and(|a| !a.is_empty()))
-            // In an emergency, try even one believed to be down.
-            .filter(|g| g.health == GatewayHealth::Online || emergency.is_some())
+            .filter(|g| g.is_enabled() || emergency.is_some())
             .cloned()
             .collect();
-        gateways.sort_by_key(|g| g.health != GatewayHealth::Online);
+        // One that seems to be down comes last, but is still tried: it may only be ignoring our checks.
+        gateways.sort_by_key(|g| (!g.is_enabled(), g.health != GatewayHealth::Online));
         if gateways.is_empty() {
             tracing::error!(number = %to, emergency = emergency.is_some(),
-                "OUTSIDE CALL FAILED: no trunk is set up (or none is online). Add one in the dashboard under Trunks.");
+                "OUTSIDE CALL FAILED: no trunk is set up (or all are turned off). Add one in the dashboard under Outside lines.");
             return Err(NoWayOut::NoTrunk);
         }
         Ok((gateways, to))

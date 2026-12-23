@@ -18,6 +18,8 @@ media_ip:    "127.0.0.1"        # RTP address advertised to phones. 127.0.0.1 = 
                                 # real phones will connect with NO AUDIO. Set it to THIS host's
                                 # LAN IP. It is also written into provisioned phone configs as the
                                 # SIP registrar, so phones both send RTP and REGISTER here.
+# external_ip: 203.0.113.5    # this box's address on the internet, given to phone companies only. Needed only if
+#                             # calls through one connect without sound, or never arrive, from behind a router.
 #
 # Multi-homed host? Pin SIP + media to the phone-facing interface, and leave the HTTP API on all
 # interfaces so you can still administer it from a management network:

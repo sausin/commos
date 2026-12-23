@@ -49,7 +49,7 @@ async function all(path) {
 const D = {};
 const SOURCES = {
   extensions: "/extensions", routes: "/routes", devices: "/devices", groups: "/ring-groups", queues: "/queues",
-  menus: "/ivrs", forwardings: "/forwardings", carriers: "/carriers", gateways: "/gateways", trunks: "/trunks",
+  menus: "/ivrs", forwardings: "/forwardings", carriers: "/carriers", gateways: "/gateways", lineStatus: "/gateway-status", trunks: "/trunks",
   dids: "/dids", registrations: "/registrations",
 };
 async function need(...names) {
@@ -237,13 +237,15 @@ function transferCall(c) {
 const callTitle = (c) => where(c.from_ref) + " → " + where(c.to_ref);
 
 async function nowTab() {
-  await need(...PLACES, "calls", "registrations", "gateways");
+  await need(...PLACES, "calls", "registrations", "carriers", "gateways", "lineStatus");
   const live = D.calls.filter((c) => LIVE[c.state]);
   const past = D.calls.filter((c) => DONE[c.state]);
   const online = new Set(D.registrations.map((r) => user(r.aor)));
   const missing = D.extensions.filter((e) => !online.has(e.number) && user(routeOf(e)) === e.number);
   return [
     !D.extensions.length && h("div", { cls: "notice" }, "No phones are set up yet. ", h("a", { href: "/onboarding" }, "Run the setup wizard"), " to find the phones on your network."),
+    D.carriers.map((c) => [c, lineState(c)]).filter(([, st]) => st[2]).map(([c, st]) =>
+      h("div", { cls: "notice" }, "The outside line “" + c.name + "” is not working: " + st[2] + ". ", h("a", { href: "#lines" }, "See outside lines"))),
     card("Calls now", null, [D.extensions.length > 0 && opens("Place a call", () => placeCall(), "primary")],
       list(live, (c) => row({
         title: callTitle(c), sub: c.answered_at ? duration(Date.now() - new Date(c.answered_at)) : "since " + time(c.created_at),
@@ -468,19 +470,37 @@ async function answeringTab() {
 
 // ---- Outside lines ---------------------------------------------------------------------------
 
-function addLine() {
-  const name = text("", { required: true, placeholder: "My phone company" }), server = text("", { required: true, placeholder: "sip.example.com" });
-  const userName = text("", { autocomplete: "off" }), pass = text("", { type: "password", autocomplete: "new-password" });
-  form("Add an outside line", "Your phone company (SIP provider) gives you these.", [
+function editLine(c) {
+  const gw = c && D.gateways.find((g) => g.carrier_id === c.id), trunk = c && D.trunks.find((t) => t.carrier_id === c.id);
+  const a = (trunk && trunk.auth) || {};
+  const name = text(c && c.name, { required: true, placeholder: "My phone company" }), server = text(gw && gw.address, { required: true, placeholder: "sip.example.com" });
+  const userName = text(a.username, { autocomplete: "off" }), pass = text("", { type: "password", autocomplete: "new-password", placeholder: a.username ? "unchanged" : "" });
+  const callerId = text(a.caller_id, { type: "tel", placeholder: "+14155550100" }), from = text(a.accept_from, { placeholder: "203.0.113.0/24, 198.51.100.7" });
+  const account = tick("Always send our username as the caller", a.from === "account");
+  form(c ? "Edit outside line" : "Add an outside line", "Your phone company (SIP provider) gives you these.", [
     field("Name", name), field("Server", server, "Add :port if it is not 5060."), field("Username", userName, "Leave empty if they know you by your address."), field("Password", pass),
+    h("details", { open: !!(a.caller_id || a.accept_from || a.from) }, h("summary", null, "More options"),
+      field("Number to show when calling out", callerId, "For people who have no outside number of their own."),
+      field("They also call from", from, "Other addresses of theirs, if calls to your numbers do not arrive."),
+      h("div", { cls: "field" }, account, h("div", { cls: "help" }, "Some companies refuse calls without it."))),
   ], async () => {
-    if (!!userName.value !== !!pass.value) throw new Error("Give both a username and a password, or neither.");
-    const c = await api("POST", "/carriers", { name: name.value, kind: "SIP_TRUNK" });
+    const u = userName.value.trim();
+    if (u && !pass.value && !a.username) throw new Error("Give the password too.");
+    if (!u && pass.value) throw new Error("Give the username too.");
+    const auth = { username: u || null, caller_id: callerId.value.replace(/[^\d+]/g, "") || null, accept_from: from.value.trim() || null, from: account.box.checked ? "account" : null };
+    if (pass.value || !u) auth.password = pass.value || null;
+    const address = server.value.trim();
+    if (c) {
+      await api("PATCH", "/carriers/" + c.id, { name: name.value });
+      await (trunk ? api("PATCH", "/trunks/" + trunk.id, { auth }) : api("POST", "/trunks", { carrier_id: c.id, auth }));
+      await (gw ? api("PATCH", "/gateways/" + gw.id, { address }) : api("POST", "/gateways", { carrier_id: c.id, kind: "SIP", address }));
+      return;
+    }
+    const made = await api("POST", "/carriers", { name: name.value, kind: "SIP_TRUNK" });
     try {
-      const auth = userName.value ? { username: userName.value.trim(), password: pass.value } : undefined;
-      await api("POST", "/trunks", { carrier_id: c.id, auth });
-      await api("POST", "/gateways", { carrier_id: c.id, kind: "SIP", address: server.value.trim() });
-    } catch (e) { await removeLine(c.id); throw e; }
+      await api("POST", "/trunks", { carrier_id: made.id, auth: Object.fromEntries(Object.entries(auth).filter(([, v]) => v)) });
+      await api("POST", "/gateways", { carrier_id: made.id, kind: "SIP", address });
+    } catch (e) { await removeLine(made.id); throw e; }
   });
 }
 async function removeLine(id) {
@@ -496,21 +516,35 @@ function editNumber(d) {
     const e164 = n.value.replace(/[^\d+]/g, "");
     if (!/^\+\d{6,15}$/.test(e164)) throw new Error("Write the number with its country code, like +14155550100.");
     const body = { e164, carrier_id: line.value, destination_ref: chosen(dest, "where calls go") };
-    if (d) await api("DELETE", "/dids/" + d.id);
+    if (d && d.e164 === e164) return void (await api("PATCH", "/dids/" + d.id, body));
     await api("POST", "/dids", body);
+    if (d) await api("DELETE", "/dids/" + d.id);
   });
 }
 
+/** How an outside line is doing: [word, colour, what is wrong]. */
+function lineState(c) {
+  const gws = D.gateways.filter((g) => g.carrier_id === c.id);
+  if (!gws.length) return ["No server", "err", "Edit it to say where the phone company's server is"];
+  if (gws.every((g) => g.enabled === false)) return ["Off", "grey"];
+  const seen = D.lineStatus.filter((s) => gws.some((g) => g.id === s.gateway_id));
+  if (!seen.length) return ["Checking…", "grey"];
+  const good = seen.find((s) => s.answering && (s.login === "OK" || s.login === "NONE"));
+  if (good) return ["Working", "ok"];
+  return ["Not working", "err", (seen.find((s) => s.problem) || {}).problem || "it is not answering"];
+}
+
 async function linesTab() {
-  await need(...PLACES, "carriers", "gateways", "trunks", "dids");
+  await need(...PLACES, "carriers", "gateways", "trunks", "dids", "lineStatus");
   return [
-    card("Outside lines", "Connections to the phone companies that carry your calls. If one is down, the next is tried.", [opens("Add outside line", addLine, "primary")], list(D.carriers, (c) => {
-      const gws = D.gateways.filter((g) => g.carrier_id === c.id), up = gws.some((g) => g.health === "ONLINE");
-      const auth = D.trunks.some((t) => t.carrier_id === c.id && t.auth);
+    card("Outside lines", "Connections to the phone companies that carry your calls. If one is down, the next is tried.", [opens("Add outside line", () => editLine(), "primary")], list(D.carriers, (c) => {
+      const gws = D.gateways.filter((g) => g.carrier_id === c.id), on = gws.some((g) => g.enabled !== false);
+      const [state, colour, problem] = lineState(c);
       return row({
-        title: c.name, sub: (gws.map((g) => g.address).join(", ") || "no server") + (auth ? " · logs in" : ""), badges: gws.length ? badge(up ? "In use" : "Off", up ? "ok" : "grey") : null,
+        title: c.name, sub: problem ? "Problem: " + problem : gws.map((g) => g.address).join(", "), badges: badge(state, colour),
         acts: [
-          gws.length > 0 && button(up ? "Turn off" : "Turn on", async () => { for (const g of gws) await api("PATCH", "/gateways/" + g.id, { health: up ? "OFFLINE" : "ONLINE" }); return up ? "Turned off" : "Turned on"; }),
+          opens("Edit", () => editLine(c)),
+          gws.length > 0 && button(on ? "Turn off" : "Turn on", async () => { for (const g of gws) await api("PATCH", "/gateways/" + g.id, { enabled: !on }); return on ? "Turned off" : "Turned on"; }),
           removes("“" + c.name + "” and its phone numbers", () => removeLine(c.id)),
         ],
       });
@@ -567,7 +601,7 @@ const TABS = [
   ["now", "Now", nowTab, 2],
   ["people", "People & phones", peopleTab, 15],
   ["answering", "Answering", answeringTab, 0],
-  ["lines", "Outside lines", linesTab, 15],
+  ["lines", "Outside lines", linesTab, 5],
   ["messages", "Messages", messagesTab, 0],
   ["system", "System", systemTab, 5],
 ];
@@ -582,7 +616,7 @@ async function show() {
     const page = await draw();
     if (mine !== drawn) return; // somewhere else by now
     const keep = [...document.querySelectorAll(".scroll")].map((s) => s.scrollTop);
-    $("main").replaceChildren(...[page].flat().filter(Boolean));
+    $("main").replaceChildren(...[page].flat(9).filter(Boolean));
     document.querySelectorAll(".scroll").forEach((s, i) => (s.scrollTop = keep[i] || 0));
     $("dot").className = "dot live"; $("conn").textContent = "Connected";
   } catch (e) {

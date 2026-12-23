@@ -59,6 +59,7 @@ impl Pbx {
         let server = Arc::new(SipServer::new(
             Settings {
                 media_ip: "127.0.0.1".parse().unwrap(),
+                external_ip: None,
                 tenant,
                 require_auth: false,
                 realm: "test".into(),
@@ -81,7 +82,8 @@ impl Pbx {
                 table: Arc::new(DialTable::new(store.clone(), tenant)),
                 recordings: RecordingService::new(objects.clone(), blob, store.clone(), signal.clone()),
                 voicemails: VoicemailService::new(objects.clone(), store.clone(), signal.clone()),
-                ivrs: IvrService::new(store.clone(), signal),
+                ivrs: IvrService::new(store.clone(), signal.clone()),
+                trunking: TrunkingService::new(store.clone(), signal),
                 objects,
                 moh: Arc::new(MohSource::load("/nonexistent")),
             },
@@ -105,7 +107,9 @@ impl Pbx {
     }
 
     async fn did(&self, number: &str, dest: &str) {
-        let did = Did::new(self.tenant, number, Uuid::now_v7(), dest);
+        let trunks = self.store.list_trunks(self.tenant, 1, None).await.unwrap().items;
+        let carrier = trunks.first().map_or_else(Uuid::now_v7, |t| t.carrier_id);
+        let did = Did::new(self.tenant, number, carrier, dest);
         self.commit(Tx { dids: vec![did], ..Default::default() }).await;
     }
 
@@ -772,6 +776,190 @@ async fn a_trunk_that_is_down_is_skipped_and_none_at_all_is_an_error() {
     let invite = first.1.rings().await;
     first.1.pick_up(&invite).await;
     a.connected(&mut la).await;
+}
+
+#[tokio::test]
+async fn the_callers_hear_what_a_carrier_says_before_answering() {
+    let pbx = Pbx::new(Options::default()).await;
+    let (a, carrier) = (pbx.phone("200").await, Phone::new("carrier", pbx.addr).await);
+    pbx.trunk(&carrier, false).await;
+    let mut la = a.dial("+14155551234").await;
+    let invite = carrier.expect("INVITE").await;
+    carrier.respond(&invite, 183, &carrier.sdp("")).await;
+    let to_us = sdp::media_address(std::str::from_utf8(invite.body()).unwrap()).unwrap();
+    for seq in 0..10 {
+        carrier.rtp.send_to(&Phone::rtp_packet(seq + 1, 0, &[0x33; 160]), to_us).await.unwrap();
+    }
+    let progress = a.expect_status(183).await;
+    assert!(sdp::media_address(std::str::from_utf8(progress.body()).unwrap()).is_some());
+    assert!(a.hears(|p| p == [0x33; 160]).await, "the announcement");
+    let lc = carrier.pick_up(&invite).await;
+    a.connected(&mut la).await;
+    can_talk(&a, &la, &carrier, &lc).await;
+}
+
+/// Answer a request with a digest challenge.
+async fn challenge(p: &Phone, req: &SipMessage) {
+    let mut r = "SIP/2.0 401 X\r\nWWW-Authenticate: Digest realm=\"c\", nonce=\"n\"\r\n".to_string();
+    for h in ["Via", "From", "To", "Call-ID", "CSeq"] {
+        r += &format!("{h}: {}\r\n", req.header(h).unwrap());
+    }
+    p.send(&(r + "Content-Length: 0\r\n\r\n")).await;
+}
+
+#[tokio::test]
+async fn we_log_in_to_a_carrier_and_take_its_calls() {
+    let pbx = Pbx::new(Options::default()).await;
+    let (a, carrier) = (pbx.phone("200").await, Phone::new("carrier", pbx.addr).await);
+    pbx.trunk(&carrier, true).await;
+    pbx.did("+14155550100", "sip:200@pbx").await;
+    tokio::spawn(pbx.server.clone().watch_trunks());
+
+    let first = carrier.expect("REGISTER").await;
+    challenge(&carrier, &first).await;
+    let second = carrier.expect("REGISTER").await;
+    assert!(second.header("Authorization").unwrap().contains("username=\"acct\""));
+    assert_eq!(second.call_id(), first.call_id());
+    let contact = second.contact_uri().unwrap();
+    carrier.respond(&second, 200, "").await;
+
+    // The call comes from another of their machines, to the address we registered; our number is
+    // only in To.
+    let elsewhere = Phone::new("4155559999", pbx.addr).await;
+    let mut call = Line {
+        call_id: message::rand_tag(),
+        local: "<sip:4155559999@carrier>;tag=x".into(),
+        remote: "<sip:4155550100@carrier>".into(),
+        target: contact,
+        cseq: 0,
+        audio: pbx.addr,
+        said: String::new(),
+        branch: String::new(),
+    };
+    elsewhere.request(&mut call, "INVITE", Some(("application/sdp", &elsewhere.sdp("")))).await;
+    let invite = a.rings().await;
+    assert!(invite.header("From").unwrap().contains("4155559999"));
+    let la = a.pick_up(&invite).await;
+    elsewhere.connected(&mut call).await;
+    can_talk(&a, &la, &elsewhere, &call).await;
+    assert_eq!(pbx.call_becomes(CallState::Answered).await.direction, Direction::Inbound);
+}
+
+#[tokio::test]
+async fn a_carrier_cannot_call_out_through_us() {
+    let pbx = Pbx::new(Options::default()).await;
+    let (a, carrier) = (pbx.phone("200").await, Phone::new("200", pbx.addr).await);
+    pbx.trunk(&carrier, false).await;
+    pbx.did("+14155550100", "sip:200@pbx").await;
+    tokio::spawn(pbx.server.clone().watch_trunks());
+    let ping = carrier.expect("OPTIONS").await;
+    carrier.respond(&ping, 200, "").await;
+    for number in ["+14155551234", "200", "*98"] {
+        let mut l = carrier.dial(number).await;
+        carrier.refused(&mut l, 404).await;
+    }
+    // Nor, once connected, have us transfer it somewhere.
+    let mut l = carrier.dial("+14155550100").await;
+    let invite = a.rings().await;
+    a.pick_up(&invite).await;
+    carrier.connected(&mut l).await;
+    refer(&carrier, &mut l, "+14155551234").await;
+    carrier.expect_status(603).await;
+}
+
+#[tokio::test]
+async fn a_carrier_that_stops_answering_is_noticed_and_comes_back() {
+    let pbx = Pbx::new(Options::default()).await;
+    let carrier = Phone::new("carrier", pbx.addr).await;
+    pbx.trunk(&carrier, true).await;
+    let gw = pbx.store.list_gateways(pbx.tenant, 1, None).await.unwrap().items.remove(0);
+    let trunking = &pbx.server.svc.trunking;
+    tokio::spawn(pbx.server.clone().watch_trunks());
+    let r = carrier.expect("REGISTER").await;
+    carrier.respond(&r, 403, "").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let s = trunking.status.get(gw.base.id).unwrap();
+    assert!(s.answering && s.login == crate::control::trunking::Login::Refused(403));
+}
+
+// --- transfer ------------------------------------------------------------------------------------
+
+async fn refer(p: &Phone, line: &mut Line, to: &str) {
+    line.cseq += 1;
+    p.send(&message::request(
+        "REFER",
+        &line.target,
+        &[
+            ("Via", message::via("UDP", p.sip.local_addr().unwrap(), &message::branch())),
+            ("From", line.local.clone()),
+            ("To", line.remote.clone()),
+            ("Call-ID", line.call_id.clone()),
+            ("CSeq", format!("{} REFER", line.cseq)),
+            ("Refer-To", format!("<sip:{to}>")),
+        ],
+        None,
+    ))
+    .await;
+}
+
+/// The one who transferred is told it worked, then hung up on.
+async fn is_released(p: &Phone) {
+    p.expect_status(202).await;
+    let n = p.expect("NOTIFY").await;
+    assert!(String::from_utf8_lossy(n.body()).contains("200 OK"));
+    p.respond(&n, 200, "").await;
+    p.is_hung_up_on().await;
+}
+
+#[tokio::test]
+async fn either_party_can_hand_the_other_to_a_third() {
+    for caller_transfers in [true, false] {
+        let pbx = Pbx::new(Options::default()).await;
+        let (a, b, c) = (pbx.phone("200").await, pbx.phone("201").await, pbx.phone("202").await);
+        let (mut la, mut lb) = on_a_call(&a, &b).await;
+        let (gone, stays, l, ls) = match caller_transfers {
+            true => (&a, &b, &mut la, &lb),
+            false => (&b, &a, &mut lb, &la),
+        };
+        refer(gone, l, "202@pbx").await;
+        is_released(gone).await;
+        let invite = c.rings().await;
+        assert!(invite.header("From").unwrap().contains(&format!("sip:{}@", stays.user)), "who it is now from");
+        let lc = c.pick_up(&invite).await;
+        can_talk(stays, ls, &c, &lc).await;
+        assert_eq!(pbx.calls().await.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn asking_first_then_joining_the_two() {
+    let pbx = Pbx::new(Options::default()).await;
+    let (a, b, c) = (pbx.phone("200").await, pbx.phone("201").await, pbx.phone("202").await);
+    let (mut la, lb) = on_a_call(&a, &b).await;
+    let (l2, lc) = on_a_call(&a, &c).await;
+    // Nobody may join a call they are not in.
+    let stranger = Phone::new("201", pbx.addr).await;
+    let mut forged = la.clone();
+    forged.local = "<sip:200@pbx>;tag=wrong".into();
+    refer(&stranger, &mut forged, "202@pbx").await;
+    stranger.expect_status(481).await;
+
+    refer(&a, &mut la, &format!("202@pbx?Replaces={}%3Bto-tag%3Dx%3Bfrom-tag%3Dy", l2.call_id)).await;
+    // Both of its calls end.
+    let (mut byes, mut notified) = (0, false);
+    while byes < 2 || !notified {
+        let m = a.recv().await;
+        match m.method() {
+            Some("BYE") => byes += 1,
+            Some("NOTIFY") => notified = true,
+            _ => continue,
+        }
+        a.respond(&m, 200, "").await;
+    }
+    can_talk(&b, &lb, &c, &lc).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let states: Vec<_> = pbx.calls().await.iter().map(|c| c.state).collect();
+    assert_eq!(states, [CallState::Ended, CallState::Answered]);
 }
 
 // --- calls controlled through the API -------------------------------------------------------------

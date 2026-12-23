@@ -41,6 +41,9 @@ pub struct Gateway {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
     pub health: GatewayHealth,
+    /// Set to `false` to stop using the gateway without deleting it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
 }
 
 impl Gateway {
@@ -52,7 +55,12 @@ impl Gateway {
             kind: GatewayKind::Sip,
             address: Some(address.into()),
             health: GatewayHealth::Online,
+            enabled: None,
         }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled != Some(false)
     }
 }
 

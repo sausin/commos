@@ -45,6 +45,19 @@ pub(super) enum Event {
     SetHold(bool),
     /// Take one party somewhere else and let the other go. `by` is the one letting go, if known.
     Transfer { to: Dest, by: Option<String> },
+    /// A party asked, from their phone, for the other to be connected to `to` instead of them.
+    Refer { by: PartyId, to: Handover },
+    /// Another call's party takes the place of `replacing` in this one.
+    Join { replacing: PartyId, party: Box<Party> },
+}
+
+/// Who a party hands their call to.
+#[derive(Debug)]
+pub(super) enum Handover {
+    /// A number they dialled.
+    To(String),
+    /// Whoever they are talking to in another call, in which they are this dialog.
+    Into(Arc<Dialog>),
 }
 
 /// Where a call goes from here.
@@ -54,6 +67,10 @@ pub(super) enum Next {
     End(Outcome),
     /// End it, telling a caller who has not been answered yet why.
     Refuse(u16, &'static str, Outcome),
+    /// Somebody else has taken the caller's place, and wants what they wanted.
+    Swap(Box<Party>),
+    /// The caller joins another call, in the place of this party of it, and this one is over.
+    Merge(Arc<Dialog>),
 }
 
 /// More destinations than any sensible configuration passes through; reached only by one that
@@ -90,6 +107,9 @@ impl Inbox {
                         return Err(Next::Refuse(480, "Temporarily Unavailable", Outcome::Ended("API")));
                     }
                     Some(Event::Transfer { to, .. }) => return Err(Next::Go(to)),
+                    Some(Event::Join { replacing, party: other }) if replacing == party => {
+                        return Err(Next::Swap(other));
+                    }
                     Some(_) => {}
                     None => return Err(Next::End(Outcome::Failed("INTERNAL"))),
                 },
@@ -108,7 +128,7 @@ pub(super) struct Call {
     pub keys: mpsc::UnboundedReceiver<char>,
     /// The extension dialled last, whose mailbox takes a message.
     pub dialled: String,
-    via_did: Option<String>,
+    pub via_did: Option<String>,
     recorder: Option<Recorder>,
     connected: bool,
 }
@@ -122,13 +142,20 @@ pub(super) fn open(server: &SipServer, id: Uuid) -> (Inbox, mpsc::UnboundedRecei
 }
 
 impl Call {
-    /// Start a call for somebody whose INVITE has just arrived.
-    pub async fn incoming(server: Arc<SipServer>, mut caller: Party, from: String, to: String) {
-        let number = user_part(&to).unwrap_or(to.trim_start_matches("sip:")).to_string();
-        let dest = server.dialled(&number, &caller.who.number).await;
-        let is_did = !caller.who.internal && !server.is_ours(&number).await;
+    /// Start a call for somebody whose INVITE has just arrived. `inbound` is the number of ours that a
+    /// carrier is delivering it to, and where that number's calls go.
+    pub async fn incoming(server: Arc<SipServer>, mut caller: Party, from: String, to: String, inbound: Option<(String, String)>) {
+        let dialled = user_part(&to).unwrap_or(to.trim_start_matches("sip:")).to_string();
+        let (number, dest, is_did) = match inbound {
+            Some((ours, dest)) => (ours, Dest::parse(&dest), true),
+            None => {
+                let dest = server.dialled(&dialled, &caller.who.number).await;
+                let is_did = !caller.who.internal && !server.is_ours(&dialled).await;
+                (dialled, dest, is_did)
+            }
+        };
         let direction = match &dest {
-            Dest::External(_) => Direction::Outbound,
+            Dest::External(_) if !is_did => Direction::Outbound,
             _ if is_did => Direction::Inbound,
             _ => Direction::Internal,
         };
@@ -173,6 +200,7 @@ impl Call {
     /// See the call through, starting with `dest`.
     pub async fn run(mut self, mut dest: Dest) {
         let mut hops = 0;
+        let mut joins = None;
         let outcome = loop {
             tracing::info!(call_id = %self.id, ?dest, "call goes to");
             hops += 1;
@@ -181,9 +209,18 @@ impl Call {
                 self.caller.refuse(482, "Loop Detected");
                 break Outcome::Failed("LOOP");
             }
-            match self.visit(dest).await {
+            match self.visit(dest.clone()).await {
                 Next::Go(next) => dest = next,
+                Next::Swap(party) => {
+                    // The one replaced is hung up on as they are dropped.
+                    self.caller = *party;
+                    self.caller.dialog.attach(&self.inbox.tx);
+                }
                 Next::End(outcome) => break outcome,
+                Next::Merge(other) => {
+                    joins = Some(other);
+                    break Outcome::Ended("TRANSFER");
+                }
                 Next::Refuse(status, reason, outcome) => {
                     self.caller.refuse(status, reason);
                     break outcome;
@@ -192,7 +229,10 @@ impl Call {
         };
         let Call { server, id, caller, recorder, .. } = self;
         server.calls.lock().expect("calls").remove(&id);
-        drop(caller); // hangs up on whoever is left
+        match joins {
+            Some(other) => other.tell(Event::Join { replacing: other.id, party: Box::new(caller) }),
+            None => drop(caller), // hangs up on whoever is left
+        }
         drop(recorder); // finishes the recording
         tracing::info!(call_id = %id, ?outcome, "call over");
         if let Err(e) = server.svc.routing.finish(server.cfg.tenant, id, outcome).await {
@@ -359,18 +399,44 @@ impl Call {
         (pt, sound): (u8, impl AsRef<[u8]>),
         pos: &mut usize,
     ) -> Result<Rung, Next> {
+        // A carrier may have something to say before the call is answered: its own ringing, or that
+        // the number does not exist.
+        let (early, mut said) = mpsc::unbounded_channel();
+        let alone = matches!(targets[..], [Target::Trunk { .. }]);
         let placing = Placing {
             call_id: self.id,
             from: self.caller.who.clone(),
             via_did: self.via_did.clone(),
             offer: self.what_caller_hears(),
+            early: alone.then_some(early),
         };
-        let up = self.caller.is_up();
-        let media = &mut self.caller.media;
+        let me = self.caller.dialog.id;
+        let caller = &mut self.caller;
         let ringing = async {
             let entertain = async {
-                if up {
-                    ivr::play_loop(media, pt, sound.as_ref(), pos).await;
+                let (codec, mut audio) = tokio::select! {
+                    Some(s) = said.recv() => s,
+                    _ = async {
+                        if caller.is_up() {
+                            ivr::play_loop(&mut caller.media, pt, sound.as_ref(), pos).await;
+                        }
+                        std::future::pending::<()>().await
+                    } => unreachable!("never finishes"),
+                };
+                                if !caller.is_up() {
+                    caller.hear_early(&codec).await;
+                }
+                if !caller.is_up() || caller.codec.name == codec.name {
+                    let pt = if caller.is_up() { caller.codec.pt } else { codec.pt };
+                    let mut first = true;
+                    loop {
+                        caller.media.send_audio(pt, &audio, first).await;
+                        first = false;
+                        match said.recv().await {
+                            Some((_, next)) => audio = next,
+                            None => break,
+                        }
+                    }
                 }
                 std::future::pending::<()>().await
             };
@@ -379,7 +445,7 @@ impl Call {
                 _ = entertain => unreachable!("never finishes"),
             }
         };
-        self.inbox.during(self.caller.dialog.id, ringing).await
+        self.inbox.during(me, ringing).await
     }
 
     /// The codecs to offer whoever we call. Audio passes through untouched, so they have to be ones
@@ -410,6 +476,19 @@ impl Call {
 
     /// Connect the caller to `callee` until one of them hangs up or is taken elsewhere.
     pub async fn talk(&mut self, mut callee: Party) -> Next {
+        loop {
+            match self.talk_with(&mut callee).await {
+                Ok(next) => return next,
+                // Somebody has taken the callee's place, or the caller's.
+                Err((true, party)) => self.caller = *party,
+                Err((false, party)) => callee = *party,
+            }
+        }
+    }
+
+    /// Returns what to do next, or a party to continue with in place of the caller (`true`) or
+    /// callee.
+    async fn talk_with(&mut self, callee: &mut Party) -> Result<Next, (bool, Box<Party>)> {
         if self.caller.is_up() {
             if self.caller.codec.name != callee.codec.name
                 && !self.caller.change_codec(std::slice::from_ref(&callee.codec)).await
@@ -417,11 +496,12 @@ impl Call {
             {
                 tracing::warn!(call_id = %self.id, a = %self.caller.codec.name, b = %callee.codec.name,
                     "the parties have no codec in common");
-                return self.unobtainable(488, "Not Acceptable Here", Outcome::Failed("NO_COMMON_CODEC")).await;
+                return Ok(self.unobtainable(488, "Not Acceptable Here", Outcome::Failed("NO_COMMON_CODEC")).await);
             }
         } else {
             self.caller.answer(callee.codec.clone(), callee.te_pt).await;
         }
+        self.caller.dialog.attach(&self.inbox.tx);
         callee.dialog.attach(&self.inbox.tx);
         self.connected().await;
         tracing::info!(call_id = %self.id, codec = %callee.codec.name, with = %callee.who.number, "connected");
@@ -442,9 +522,9 @@ impl Call {
             };
             match ev {
                 Some(Event::Gone(p) | Event::Cancelled(p)) if p == a || p == b => {
-                    return Next::End(Outcome::Ended("BYE"));
+                    return Ok(Next::End(Outcome::Ended("BYE")));
                 }
-                None | Some(Event::Hangup) => return Next::End(Outcome::Ended("API")),
+                None | Some(Event::Hangup) => return Ok(Next::End(Outcome::Ended("API"))),
                 Some(Event::Digit(p, key)) => {
                     let other = if p == a { &callee.dialog } else { &self.caller.dialog };
                     self.server.pass_on_key(other, key);
@@ -471,13 +551,31 @@ impl Call {
                         _ => self.caller.who.internal && !callee.who.internal,
                     };
                     if keep_callee {
-                        std::mem::swap(&mut self.caller, &mut callee);
+                        self.keep_callee(callee);
                     }
-                    drop(callee); // hangs up on them
                     if by_caller || by_callee || by_api {
                         self.note_hold(false).await;
                     }
-                    return Next::Go(to);
+                    // Returning drops the one letting go, which hangs up on them.
+                    return Ok(Next::Go(to));
+                }
+                Some(Event::Refer { by, to }) if by == a || by == b => {
+                    if matches!(&to, Handover::Into(d) if d.id == a || d.id == b || d.is_gone()) {
+                        continue;
+                    }
+                    if by == a {
+                        self.keep_callee(callee);
+                    }
+                    if by_caller || by_callee || by_api {
+                        self.note_hold(false).await;
+                    }
+                    return Ok(self.hand_over(callee, to).await);
+                }
+                Some(Event::Join { replacing, party }) if replacing == a || replacing == b => {
+                    if by_caller || by_callee || by_api {
+                        self.note_hold(false).await;
+                    }
+                    return Err((replacing == a, party));
                 }
                 Some(_) => {}
             }
@@ -488,6 +586,12 @@ impl Call {
                 _ => HoldState::Both,
             };
         }
+    }
+
+    /// The callee stays on the call, as the caller now; `callee` becomes whoever leaves.
+    fn keep_callee(&mut self, callee: &mut Party) {
+        std::mem::swap(&mut self.caller, callee);
+        self.via_did = None;
     }
 
     async fn note_hold(&self, held: bool) {

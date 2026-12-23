@@ -32,6 +32,8 @@ pub struct Table {
     pub extensions: HashMap<String, String>,
     /// E.164 number → `destination_ref`.
     pub dids: HashMap<String, String>,
+    /// E.164 number → the carrier it is with.
+    pub did_carriers: HashMap<String, Uuid>,
     /// Extension number → its active forwarding rule (the first, if there are several).
     pub forwardings: HashMap<String, Forwarding>,
     pub gateways: Vec<Gateway>,
@@ -39,12 +41,23 @@ pub struct Table {
 }
 
 impl Table {
-    /// The outside number that rings `ext`, to show as caller ID when it calls out.
-    pub fn did_for(&self, ext: &str) -> Option<&str> {
+    /// The settings of a gateway's trunk.
+    pub fn trunk_of(&self, gw: &Gateway) -> Option<&Trunk> {
+        self.trunks.iter().find(|t| t.carrier_id == gw.carrier_id)
+    }
+
+    /// Whether a number is with a carrier, which will refuse to show any that is not.
+    pub fn is_with(&self, number: &str, carrier: Uuid) -> bool {
+        self.did_carriers.get(number) == Some(&carrier)
+    }
+
+    /// The outside number that rings `ext`, to show as caller ID when it calls out through
+    /// `carrier`.
+    pub fn did_for(&self, ext: &str, carrier: Uuid) -> Option<&str> {
         use super::dest::Dest;
         self.dids
             .iter()
-            .filter(|(_, dest)| Dest::parse(dest) == Dest::Extension(ext.to_string()))
+            .filter(|(n, dest)| self.is_with(n, carrier) && Dest::parse(dest) == Dest::Extension(ext.to_string()))
             .map(|(n, _)| n.as_str())
             .min()
     }
@@ -135,6 +148,7 @@ impl DialTable {
                 .into_iter()
                 .filter_map(|e| Some((e.number, routes.get(&e.route_id)?.clone())))
                 .collect(),
+            did_carriers: dids.iter().map(|d| (d.e164.clone(), d.carrier_id)).collect(),
             dids: dids.into_iter().map(|d| (d.e164, d.destination_ref)).collect(),
             forwardings,
             gateways: all!(list_gateways),
@@ -158,7 +172,8 @@ mod tests {
 
         let route = Route::new(t, "sip:200@pbx");
         let ext = Extension::new(t, "200", route.base.id);
-        let did = Did::new(t, "+14155550100", Uuid::now_v7(), "sip:200@pbx");
+        let carrier = Uuid::now_v7();
+        let did = Did::new(t, "+14155550100", carrier, "sip:200@pbx");
         store
             .commit(Tx { routes: vec![route], extensions: vec![ext], dids: vec![did], ..Default::default() })
             .await
@@ -167,7 +182,8 @@ mod tests {
         table.invalidate();
         let now = table.get().await;
         assert_eq!(now.extensions["200"], "sip:200@pbx");
-        assert_eq!(now.did_for("200"), Some("+14155550100"));
-        assert_eq!(now.did_for("201"), None);
+        assert_eq!(now.did_for("200", carrier), Some("+14155550100"));
+        assert_eq!(now.did_for("200", t), None, "not that carrier's number");
+        assert_eq!(now.did_for("201", carrier), None);
     }
 }

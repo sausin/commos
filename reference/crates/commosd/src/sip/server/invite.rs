@@ -28,7 +28,8 @@ impl SipServer {
         // An unauthenticated INVITE is challenged before any Call is created; the phone re-sends
         // with credentials. (REGISTER auth already limits who is reachable; challenging INVITE too
         // stops direct unauthenticated dialling.)
-        if self.auth_required_from(src) {
+        let carrier = self.is_carrier(&msg, src).await;
+        if !carrier && self.auth_required_from(src) {
             let Some(user) = self.digest_ok(&msg, "INVITE").await else {
                 tracing::info!(%src, "SIP INVITE challenged (digest auth required)");
                 return self.send_challenge(resp, &msg).await;
@@ -39,11 +40,19 @@ impl SipServer {
                 return self.reply(resp, &msg, 403, "Forbidden").await;
             }
         }
+        // A carrier's calls may reach our numbers and nothing else, or a stranger could call out
+        // through us at our expense.
+        let inbound = if carrier { self.number_called(&msg).await } else { None };
+        if carrier && inbound.is_none() {
+            tracing::warn!(%src, %to, "a carrier sent a call for a number that is not set up. Add it in the \
+                dashboard under Outside lines.");
+            return self.reply(resp, &msg, 404, "Not Found").await;
+        }
         self.reply(resp, &msg, 100, "Trying").await?;
 
         let number = user_part(&from).unwrap_or_default().to_string();
         let who = Who {
-            internal: self.is_ours(&number).await,
+            internal: !carrier && self.is_ours(&number).await,
             name: msg.header("From").and_then(header_display_name),
             number,
         };
@@ -57,7 +66,7 @@ impl SipServer {
             }
         };
         tracing::info!(%from, %to, %src, "incoming call");
-        Call::incoming(self.clone(), party, from, to).await;
+        Call::incoming(self.clone(), party, from, to, inbound).await;
         Ok(())
     }
 
@@ -141,7 +150,7 @@ impl SipServer {
         out.push_str(&format!("Call-ID: {}\r\n", d.call_id));
         out.push_str(&format!("CSeq: {}\r\n", msg.header("CSeq").unwrap_or_default()));
         out.push_str(&format!("Contact: {}\r\n", self.contact("commos", resp)));
-        out.push_str("Allow: INVITE, ACK, BYE, CANCEL, OPTIONS, INFO, NOTIFY, REFER\r\nServer: commosd\r\n");
+        out.push_str("Allow: INVITE, ACK, BYE, CANCEL, OPTIONS, INFO, REFER\r\nSupported: replaces\r\nServer: commosd\r\n");
         match sdp {
             Some(sdp) => {
                 out.push_str(&format!("Content-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{sdp}", sdp.len()))
