@@ -89,8 +89,10 @@ impl SipServer {
         let mut status = LineStatus::default();
         loop {
             let flow = self.flow_to(&address).await;
+            let mut addrs = self.machines_of(&address).await; // any of them may call us
             if let (Some(flow), Some(w)) = (&flow, self.trunks.lock().expect("trunks").get_mut(&id)) {
-                w.addrs = vec![flow.peer()];
+                addrs.push(flow.peer());
+                w.addrs = addrs;
             }
             let mut answered = false;
             if let Some(flow) = &flow {
@@ -108,6 +110,10 @@ impl SipServer {
                 login_due = tokio::time::Instant::now(); // it may have forgotten us
             }
             missed = if answered { 0 } else { missed + 1 };
+            if missed > 1 {
+                self.try_another_machine(&address);
+                login_due = tokio::time::Instant::now(); // it does not know us yet
+            }
             status.answering = match missed {
                 0 => true,
                 // One lost packet is not an outage.

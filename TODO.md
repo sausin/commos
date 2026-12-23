@@ -19,7 +19,7 @@ top ten below has landed. The FreePBX **module / AGI / dialplan ecosystem is a d
 | 6 | ~~**Voicemail-to-email**~~ ✅ | S | **Done (2026-07).** Pure-Rust SMTP client (`control/smtp.rs`) + `VoicemailReceived` dispatcher + `smtp:` config (mailbox→email map, μ-law→WAV attachment). |
 | 7 | ~~**Call forwarding / Follow-me**~~ ✅ | M | **Done (2026-07).** `Forwarding` entity (ALWAYS/BUSY/NO_ANSWER/UNAVAILABLE + ordered follow-me targets) + `/v1/forwardings` API + SIP execution via the ring planner. |
 | 8 | ~~**More feature codes**~~ ✅ | M | **Done.** `*72/*73`, `*90/*91`, `*92/*93` forwarding, `*78/*79` do not disturb, `*69` call back (`sip/server/features.rs`). |
-| 9 | ~~**Queue caller experience**~~ ✅ | M | **Done.** Greeting, music, announcements and overflow (`sip/queuewait.rs` policy, `sip/server/queue.rs`). Position announcements and call-back remain as polish. |
+| 9 | ~~**Queue caller experience**~~ ✅ | M | **Done.** Greeting, music, announcements and overflow (`sip/queuewait.rs` policy, `sip/server/queue.rs`). Callers are served in order, told their place, and can ask to be called back. |
 | 10 | ~~**WebRTC softphone endpoint**~~ ✅ | L | **Done.** `/phone`, a softphone in a page, over SIP on a WebSocket (`/sip`); ICE-lite and DTLS-SRTP in `sip/webrtc.rs`. |
 
 ### Still open
@@ -33,11 +33,14 @@ top ten below has landed. The FreePBX **module / AGI / dialplan ecosystem is a d
   Client certificates and revocation lists are not checked.
 - **Backups** hold the SQLite database, settings, secrets and local files, not PostgreSQL, S3 or a separate
   `recordings_dir`.
-- **DNS SRV** for carriers, **early media in G.722**, **queue position announcements** and **call-back**.
+- **Early media in G.722**. **Queue call-backs** are forgotten if the box restarts before they are made.
 - **Trickle ICE, video and Opus** for browsers. Calls use G.722 (HD) or G.711, which desk phones have too.
 - **OIDC / SSO, WebAuthn**: only passwords, tokens and PINs. **Plugins** can be registered but not run.
 - **Reports**: call records can be listed and downloaded as CSV; there is no charting.
 - **Check-out** keeps the room's call records, which billing needs.
+
+- **Docker**: calls need the host's network (audio uses a port per party, chosen as calls come), so phones do
+  not work with Docker Desktop on a Mac or Windows. No 32-bit ARM image.
 
 ## PHONE_OPERATIONS — desk-phone operations
 
@@ -48,8 +51,8 @@ phonebook served to Yealink and Grandstream phones, forwarding, do-not-disturb a
 
 Not yet:
 - **Shared line appearance (SCA)**.
-- **Turning a two-party call into a conference** from the dashboard: today people dial the room, are
-  transferred to it or are called by it (phones can also mix three-way calls themselves).
+- **Hold, park and transfer once a third person has been added** to a call from the dashboard: they can only
+  add more people or leave. (Phones can also mix three-way calls themselves.)
 - **Line keys on Grandstream phones** are not provisioned (only Yealink's are): the setting numbers
   differ by model and have not been confirmed. Set a BLF key on the phone, or in the vendor overlay.
 - **Grandstream voicemail key** is provisioned as `P33`, the phonebook as `P330`–`P332`. Not yet

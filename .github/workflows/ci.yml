@@ -35,6 +35,8 @@ jobs:
       # the fresh-install path (config + admin password written even when a sounds mirror 404s).
       - name: Installer script test
         run: bash scripts/install_test.sh
+      - name: Image naming test
+        run: bash scripts/image_tags_test.sh
       - name: Install Rust (stable + clippy)
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -86,6 +88,23 @@ jobs:
           key: ${{ matrix.target }}
       - name: Compile-check
         run: cargo build --locked --target ${{ matrix.target }} --bin commosd
+
+  image:
+    name: container image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: commos:check
+          build-args: COMMOS_VERSION=v0.0.0-check
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Start it the way people do
+        run: bash reference/scripts/image_test.sh commos:check 0.0.0-check
 
   parity-arm64:
     name: behaviour parity (arm64 under qemu)

@@ -294,11 +294,30 @@ impl SipServer {
         }
     }
 
+    /// The machines that take a carrier's calls, if DNS lists them; the one to use comes first.
+    pub(super) async fn machines_of(&self, address: &str) -> Vec<SocketAddr> {
+        match service_of(address) {
+            Some(name) => self.srv.find(&name).await,
+            None => Vec::new(),
+        }
+    }
+
+    /// The machine in use does not answer: use the next, if there is one.
+    pub(super) fn try_another_machine(&self, address: &str) {
+        if let Some(name) = service_of(address) {
+            self.srv.failed(&name);
+        }
+    }
+
     /// How to reach a carrier: over UDP, unless its address says `;transport=tcp` or `tls`, or starts
     /// with `sips:`. A connection is kept, and made again when it has been lost.
     pub(super) async fn flow_to(self: &Arc<Self>, address: &str) -> Option<Responder> {
         let Some(wire) = wire_of(address) else {
-            return self.udp_to(resolve_contact_addr(address).await?);
+            let addr = match self.machines_of(address).await.first() {
+                Some(a) => *a,
+                None => resolve_contact_addr(address).await?,
+            };
+            return self.udp_to(addr);
         };
         let open = self.links.lock().expect("links").get(address).map(|l| l.flow.clone());
         if let Some(flow @ Responder::Stream { tx, .. }) = &open {
@@ -311,16 +330,23 @@ impl SipServer {
             Wire::Tls if !has_port(host) => format!("{host}:5061"),
             _ => host.to_string(),
         };
-        let addr = resolve_contact_addr(&with_port).await?;
+        let addr = match self.machines_of(address).await.first() {
+            Some(a) => *a,
+            None => resolve_contact_addr(&with_port).await?,
+        };
         let name = host.rsplit_once(':').filter(|_| has_port(host)).map_or(host, |(h, _)| h);
         let connecting = crate::sip::stream::connect(&self.svc.tls, addr, name, wire);
         let stream = match tokio::time::timeout(NON_INVITE_TIMEOUT, connecting).await {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
                 tracing::warn!(gateway = %address, error = %e, "cannot connect to a trunk");
+                self.try_another_machine(address);
                 return None;
             }
-            Err(_) => return None,
+            Err(_) => {
+                self.try_another_machine(address);
+                return None;
+            }
         };
         let (tx, rx) = crate::sip::stream::queue();
         let flow = Responder::Stream { tx, peer: addr, wire };
@@ -375,6 +401,21 @@ fn wire_of(address: &str) -> Option<Wire> {
         Some("udp") => None,
         _ => a.starts_with("sips:").then_some(Wire::Tls),
     }
+}
+
+/// The DNS name that lists the machines behind a carrier's address, unless the address says exactly where
+/// it is.
+fn service_of(address: &str) -> Option<String> {
+    let host = trunks::host_of(address).trim();
+    if host.is_empty() || has_port(host) || host.starts_with('[') || host.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    let service = match wire_of(address) {
+        None => "_sip._udp",
+        Some(Wire::Tls) => "_sips._tcp",
+        Some(_) => "_sip._tcp",
+    };
+    Some(format!("{service}.{}", host.to_ascii_lowercase()))
 }
 
 fn has_port(host: &str) -> bool {

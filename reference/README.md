@@ -142,7 +142,7 @@ ephemeral in-process store (tests), set `database_url` to `memory://`.
 - `GET /v1/{users,extensions,devices}[/{id}]` — the provisioning directory.
 - **Voice workload** — `GET|POST /v1/calls`, `GET|PATCH /v1/calls/{id}` (`PATCH` is an
   RFC 7386 merge-patch with `If-Match` optimistic concurrency), and actions
-  `POST /v1/calls/{id}/{hold,resume,hangup,transfer}`. A Call starts `INITIATED`; ring and
+  `POST /v1/calls/{id}/{hold,resume,hangup,transfer,add}`. A Call starts `INITIATED`; ring and
   answer arrive **asynchronously as media facts** (the media plane reports them; the control
   plane applies them), so a fresh call reaches `ANSWERED` a moment after creation.
 - **Messaging workload** — `GET|POST /v1/channels`, `/v1/threads`, `/v1/messages` and

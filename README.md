@@ -33,6 +33,19 @@ sudo scripts/install.sh --build --systemd     # detects your LAN IP, writes pbx.
 scripts/install.sh --build --data-dir ./data  # prints the exact command to run it
 ```
 
+Or with **Docker**, on Linux (amd64 or arm64):
+
+```bash
+docker run -d --name commos --restart unless-stopped --network host \
+  -v commos:/var/lib/commos ghcr.io/sausin/commos
+docker logs commos                            # says where the dashboard is, and its password
+```
+
+It is a small Alpine image, runs without privileges, and keeps everything in the `commos` volume. It needs the
+host's network because phones send sound to a port chosen for each call. Use `ghcr.io/sausin/commos:0.4` to get
+only fixes to 0.4, or `:0.4.0` for exactly that version; `latest` is the newest release. There is a
+[`compose.yaml`](compose.yaml) too.
+
 The binary boots on an **embedded SQLite** database — durable, with **no server to install**.
 Then:
 
@@ -302,7 +315,7 @@ commos/
 ├─ conformance/     executable conformance harness (run.py + scenarios)
 └─ reference/       the commosd reference implementation
    ├─ ARCHITECTURE.md   contributor onboarding: layers, request lifecycles, feature map
-   ├─ deploy/           pbx.example.yaml · commosd.service (systemd) · docker-compose.yml
+   ├─ deploy/           pbx.example.yaml · commosd.service (systemd) · docker-compose.yml (PostgreSQL)
    ├─ scripts/          install.sh (installer) · smoke.sh (call-path smoke test)
    └─ crates/
       ├─ commos-core/   the domain model — pure data types, no I/O, no daemon deps
@@ -341,7 +354,9 @@ cargo build --release --target aarch64-unknown-linux-gnu --bin commosd # Raspber
 ```
 
 Releases are cut by pushing a `v*` tag; every architecture is built, checksummed, and signed with
-a keyless build-provenance attestation, then attached to a GitHub Release:
+a keyless build-provenance attestation, then attached to a GitHub Release. The same tag publishes the
+container image `ghcr.io/sausin/commos` for amd64 and arm64: `v0.4.1` becomes `0.4.1`, and also `0.4` and
+`latest` unless a newer version has them; a trial version such as `v0.5.0-rc.1` gets only its own name.
 
 | Architecture | libc | Target triple | Typical hardware |
 |---|---|---|---|

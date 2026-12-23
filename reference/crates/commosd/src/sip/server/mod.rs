@@ -60,6 +60,7 @@ mod routing; // what a dialled number means; which trunk to use
 mod sdp; // session descriptions
 #[cfg(test)]
 mod tests;
+mod together; // more than two people on one call
 mod transfer; // a phone handing its call to somebody else
 mod trunks; // staying in touch with carriers, and recognising their calls
 mod uac; // requests CommOS sends, and waiting for the answers
@@ -170,6 +171,10 @@ pub struct SipServer {
     rotation: std::sync::atomic::AtomicUsize,
     zone: jiff::tz::TimeZone,
     lamps: lamps::Lamps,
+    /// Where carriers known by name alone are.
+    srv: super::srv::Srv,
+    /// Who is waiting in each queue, first come first.
+    waiting_lines: Mutex<HashMap<Uuid, Vec<u64>>>,
 }
 
 impl SipServer {
@@ -188,6 +193,8 @@ impl SipServer {
             nonces: Default::default(),
             rotation: Default::default(),
             lamps: Default::default(),
+            srv: Default::default(),
+            waiting_lines: Mutex::default(),
         }
     }
 

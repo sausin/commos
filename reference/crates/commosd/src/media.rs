@@ -35,6 +35,8 @@ pub enum MediaCommand {
     /// Connect one party of the Call to a new target instead of the other party. `by` is who is
     /// transferring (and so drops out), when known.
     Transfer { call_id: Uuid, to_ref: String, by: Option<String> },
+    /// Call somebody else, who joins those on the Call.
+    Add { call_id: Uuid, to_ref: String },
     /// Tear the Call down (BYE / hangup).
     Hangup { call_id: Uuid },
 }
@@ -84,6 +86,7 @@ impl MediaPlane for SipMedia {
             | MediaCommand::Hold { call_id }
             | MediaCommand::Resume { call_id }
             | MediaCommand::Transfer { call_id, .. }
+            | MediaCommand::Add { call_id, .. }
             | MediaCommand::Hangup { call_id } => *call_id,
         };
         match self.0.send(cmd) {
@@ -127,7 +130,7 @@ impl MediaPlane for LoopbackMedia {
                 tracing::info!(%call_id, to = %to_ref, "media: transfer");
                 MediaAck::Accepted { call_id }
             }
-            MediaCommand::Hangup { call_id } => MediaAck::Accepted { call_id },
+            MediaCommand::Add { call_id, .. } | MediaCommand::Hangup { call_id } => MediaAck::Accepted { call_id },
         }
     }
 }

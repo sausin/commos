@@ -724,6 +724,73 @@ async fn a_queue_plays_music_until_a_member_answers() {
     can_talk(&a, &la, &b, &lb).await;
 }
 
+/// A queue at 700 that these phones answer.
+async fn queue_at_700(pbx: &Pbx, members: &[&str], callback: Option<Uuid>) {
+    let mut queue = commos_core::entities::queue::Queue::create(
+        pbx.tenant,
+        commos_core::entities::queue::QueueStrategy::Ringall,
+    );
+    queue.members = members.iter().map(|m| format!("sip:{m}@pbx")).collect();
+    queue.callback_object_id = callback;
+    pbx.extension("700", &format!("queue:{}", queue.base.id)).await;
+    pbx.commit(Tx { queues: vec![queue], ..Default::default() }).await;
+}
+
+#[tokio::test]
+async fn a_queue_serves_whoever_came_first() {
+    let pbx = Pbx::new(Options { no_answer: PATIENCE * 3, ..Default::default() }).await;
+    queue_at_700(&pbx, &["201"], None).await;
+    let (a, b, late) = (pbx.phone("200").await, pbx.phone("201").await, pbx.phone("202").await);
+    let mut la = a.dial("700").await;
+    a.connected(&mut la).await;
+    let invite = b.rings().await;
+    let mut ll = late.dial("700").await;
+    late.connected(&mut ll).await;
+    b.stays_quiet().await;
+    let mut lb = b.pick_up(&invite).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    b.hang_up(&mut lb).await;
+    a.is_hung_up_on().await;
+    let next = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let Some(m) = b.try_recv(PATIENCE).await.filter(|m| m.method() == Some("INVITE")) {
+                break m;
+            }
+        }
+    });
+    assert!(next.await.expect("their turn").header("From").unwrap().contains("202"));
+}
+
+#[tokio::test]
+async fn a_caller_can_be_called_back_instead_of_waiting() {
+    let pbx = Pbx::new(Options { no_answer: PATIENCE, ..Default::default() }).await;
+    let offer = pbx.server.svc.objects.put(pbx.tenant, commos_core::entities::object::ObjectKind::Other, None, &[0x44; 1600]).await.unwrap();
+    queue_at_700(&pbx, &["201"], Some(offer.base.id)).await;
+    let (a, b, c) = (pbx.phone("200").await, pbx.phone("201").await, pbx.phone("203").await);
+    // Whoever could answer is on the phone.
+    let (mut lb, _lc) = on_a_call(&b, &c).await;
+    let mut la = a.dial("700").await;
+    a.connected(&mut la).await;
+    assert!(a.hears(|p| p == [0x44; 160]).await, "the offer");
+    a.press(&la, 1).await;
+    a.is_hung_up_on().await;
+    b.stays_quiet().await;
+    b.hang_up(&mut lb).await;
+    c.is_hung_up_on().await;
+    let invite = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let Some(m) = b.try_recv(PATIENCE).await.filter(|m| m.method() == Some("INVITE")) {
+                break m;
+            }
+        }
+    });
+    let invite = invite.await.expect("rings whoever answers first");
+    let lb = b.pick_up(&invite).await;
+    let la = a.pick_up(&a.rings().await).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    can_talk(&a, &la, &b, &lb).await;
+}
+
 // --- outside calls --------------------------------------------------------------------------------
 
 #[tokio::test]
@@ -917,6 +984,89 @@ async fn a_carrier_that_stops_answering_is_noticed_and_comes_back() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     let s = trunking.status.get(gw.base.id).unwrap();
     assert!(s.answering && s.login == crate::control::trunking::Login::Refused(403));
+}
+
+#[tokio::test]
+async fn a_carrier_known_by_name_is_found_and_so_is_its_second_machine() {
+    let pbx = Pbx::new(Options::default()).await;
+    let (dead, alive) = (UdpSocket::bind("127.0.0.1:0").await.unwrap(), Phone::new("carrier", pbx.addr).await);
+    let port = |s: &UdpSocket| s.local_addr().unwrap().port();
+    let records = vec![(1, port(&dead), "127.0.0.1"), (2, port(&alive.sip), "127.0.0.1")];
+    *pbx.server.srv.ask.lock().unwrap() = vec![crate::sip::srv::tests::name_server(records).await];
+    let name = "sip.carrier.example";
+    assert_eq!(pbx.server.flow_to(name).await.unwrap().peer(), dead.local_addr().unwrap());
+    pbx.server.try_another_machine(name);
+    pbx.trunk_at(name.into(), false).await;
+    let a = pbx.phone("200").await;
+    let mut la = a.dial("+14155550123").await;
+    let invite = alive.rings().await;
+    assert!(invite.request_uri().unwrap().starts_with("sip:+14155550123@sip.carrier.example"));
+    let lc = alive.pick_up(&invite).await;
+    a.connected(&mut la).await;
+    can_talk(&a, &la, &alive, &lc).await;
+    // An address that says exactly where it is needs no asking.
+    assert!(pbx.server.machines_of("127.0.0.1").await.is_empty());
+    assert!(pbx.server.machines_of("sip.carrier.example:5060").await.is_empty());
+}
+
+#[tokio::test]
+async fn somebody_can_be_added_to_a_call_and_anybody_can_leave_it() {
+    let pbx = Pbx::new(Options::default()).await;
+    let (a, b, c) = (pbx.phone("200").await, pbx.phone("201").await, pbx.phone("202").await);
+    let (mut la, lb) = on_a_call(&a, &b).await;
+    let routing = &pbx.server.svc.routing;
+    let id = pbx.call_becomes(CallState::Answered).await.base.id;
+    routing.add(pbx.tenant, id, "sip:202@pbx".into()).await.unwrap();
+    let invite = c.rings().await;
+    // Until they answer, the two go on talking.
+    b.say(&lb, 0xff, 3).await;
+    a.say(&la, 0x21, 10).await;
+    assert!(b.hears(|p| p == [0x21; 160]).await);
+    let mut lc = c.pick_up(&invite).await;
+    while pbx.server.lit().talking.first().is_none_or(|t| t.others != ["202"]) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    c.say(&lc, 0xff, 3).await;
+    tokio::time::sleep(Duration::from_millis(500)).await; // the tone as they came in
+    b.drain_audio().await;
+    c.drain_audio().await;
+    a.say(&la, 0x11, 10).await;
+    assert!(b.hears(|p| p == [0x11; 160]).await && c.hears(|p| p == [0x11; 160]).await);
+
+    // Whoever began the call leaves, and the others go on.
+    a.hang_up(&mut la).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!pbx.server.on_a_call("200"));
+    c.drain_audio().await;
+    b.say(&lb, 0x12, 10).await;
+    assert!(c.hears(|p| p == [0x12; 160]).await);
+    let now = pbx.server.lit().talking;
+    assert_eq!((now[0].caller.as_str(), now[0].callee.as_str(), now[0].others.len()), ("201", "202", 0));
+
+    c.hang_up(&mut lc).await;
+    b.is_hung_up_on().await;
+    let call = pbx.call_becomes(CallState::Ended).await;
+    assert_eq!(call.answered_by.as_deref(), Some("201"));
+    assert!(routing.add(pbx.tenant, id, "sip:202@pbx".into()).await.is_err(), "it is over");
+}
+
+#[tokio::test]
+async fn adding_somebody_who_declines_changes_nothing() {
+    let pbx = Pbx::new(Options::default()).await;
+    let (a, b, c) = (pbx.phone("200").await, pbx.phone("201").await, pbx.phone("202").await);
+    let (la, mut lb) = on_a_call(&a, &b).await;
+    let id = pbx.call_becomes(CallState::Answered).await.base.id;
+    pbx.server.svc.routing.add(pbx.tenant, id, "sip:202@pbx".into()).await.unwrap();
+    let invite = c.rings().await;
+    c.respond(&invite, 486, "").await;
+    c.expect("ACK").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    b.say(&lb, 0xff, 3).await;
+    b.drain_audio().await;
+    a.say(&la, 0x31, 10).await;
+    assert!(b.hears(|p| p == [0x31; 160]).await);
+    b.hang_up(&mut lb).await;
+    a.is_hung_up_on().await;
 }
 
 // --- transfer ------------------------------------------------------------------------------------

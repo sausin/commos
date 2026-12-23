@@ -49,6 +49,8 @@ pub(super) enum Event {
     SetHold(bool),
     /// Take one party somewhere else and let the other go. `by` is the one letting go, if known.
     Transfer { to: Dest, by: Option<String> },
+    /// Call somebody else and let them take part.
+    Add(Dest),
     /// A party asked, from their phone, for the other to be connected to `to` instead of them.
     Refer { by: PartyId, to: Handover },
     /// Another call's party takes the place of `replacing` in this one.
@@ -79,6 +81,15 @@ pub(super) enum Next {
     Leave(Box<dyn FnOnce(Party) + Send>),
     /// Somebody has picked up the caller's call at another phone.
     Meet(Box<Party>),
+}
+
+/// How two people talking goes on, other than by ending.
+enum Change {
+    /// Somebody takes the caller's place.
+    Caller(Box<Party>),
+    Callee(Box<Party>),
+    /// Somebody else is to take part.
+    Add(Dest),
 }
 
 /// More destinations than any sensible configuration passes through; reached only by one that
@@ -598,22 +609,24 @@ impl Call {
         let with = callee.who.number.clone();
         loop {
             let talked = self.talk_with(&mut callee).await;
-            self.server.note_talking(self.id, None);
+            self.server.note_talking(self.id, &[]);
             match talked {
                 Ok(next) => {
                     self.report_talk(&with, &callee).await;
                     return next;
                 }
-                // Somebody has taken the callee's place, or the caller's.
-                Err((true, party)) => self.caller = *party,
-                Err((false, party)) => callee = *party,
+                Err(Change::Caller(party)) => self.caller = *party,
+                Err(Change::Callee(party)) => callee = *party,
+                Err(Change::Add(to)) => {
+                    self.report_talk(&with, &callee).await;
+                    return Box::pin(self.together(callee, to)).await;
+                }
             }
         }
     }
 
-    /// Returns what to do next, or a party to continue with in place of the caller (`true`) or
-    /// callee.
-    async fn talk_with(&mut self, callee: &mut Party) -> Result<Next, (bool, Box<Party>)> {
+    /// Returns what to do next, or with whom to go on.
+    async fn talk_with(&mut self, callee: &mut Party) -> Result<Next, Change> {
         if self.caller.is_up() {
             if self.caller.codec.name != callee.codec.name
                 && !self.caller.change_codec(std::slice::from_ref(&callee.codec)).await
@@ -628,7 +641,7 @@ impl Call {
         }
         self.caller.dialog.attach(&self.inbox.tx);
         callee.dialog.attach(&self.inbox.tx);
-        self.server.note_talking(self.id, Some((&self.caller.who.number, &callee.who.number)));
+        self.server.note_talking(self.id, &[&self.caller.who.number, &callee.who.number]);
         self.connected().await;
         tracing::info!(call_id = %self.id, codec = %callee.codec.name, with = %callee.who.number, "connected");
 
@@ -704,7 +717,16 @@ impl Call {
                     if by_caller || by_callee || by_api {
                         self.note_hold(false).await;
                     }
-                    return Err((replacing == a, party));
+                    return Err(if replacing == a { Change::Caller(party) } else { Change::Callee(party) });
+                }
+                Some(Event::Add(to)) => {
+                    if self.can_mix(callee).await {
+                        if by_caller || by_callee || by_api {
+                            self.note_hold(false).await;
+                        }
+                        return Err(Change::Add(to));
+                    }
+                    tracing::warn!(call_id = %self.id, "cannot add anybody: a phone here has only sound we cannot mix");
                 }
                 Some(_) => {}
             }
@@ -739,7 +761,7 @@ impl Call {
         self.via_did = None;
     }
 
-    async fn note_hold(&self, held: bool) {
+    pub async fn note_hold(&self, held: bool) {
         let r = self.server.svc.routing.held_by_phone(self.server.cfg.tenant, self.id, held).await;
         if let Err(e) = r {
             tracing::debug!(error = %e, call_id = %self.id, "recording hold");
@@ -763,7 +785,7 @@ impl Call {
 
     /// The call's recording, if calls are recorded. One recording holds one kind of audio, so it
     /// ends if a transfer changes the codec.
-    fn recording(&mut self, codec: &Codec) -> Option<Recorder> {
+    pub fn recording(&mut self, codec: &Codec) -> Option<Recorder> {
         if !self.server.cfg.record_calls {
             return None;
         }

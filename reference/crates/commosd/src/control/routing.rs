@@ -554,6 +554,16 @@ impl Routing {
         Ok(call)
     }
 
+    /// Call somebody else, who joins those on a call when they answer.
+    pub async fn add(&self, tenant: Uuid, call_id: Uuid, to_ref: String) -> Result<Call, RoutingError> {
+        let call = self.load(tenant, call_id).await?;
+        if !matches!(call.state, CallState::Answered | CallState::Held) {
+            return Err(RoutingError::IllegalState("nobody is talking on this call".into()));
+        }
+        self.media.dispatch(MediaCommand::Add { call_id, to_ref });
+        Ok(call)
+    }
+
     /// Record something that happened which is not a change to a call.
     pub async fn note<E: EventPayload>(&self, tenant: Uuid, event: E) -> Result<(), StoreError> {
         let key = format!("{}:{}:{}", event.subject(), E::TYPE, Uuid::now_v7());

@@ -19,7 +19,7 @@ object store). Config-as-code via `pbx.yaml`; secrets are always *referenced*, n
   - `crates/commos-core` — entities, events, common types (the domain model).
   - `crates/commosd` — the daemon: `sip/` (SIP/RTP/media plane), `control/` (control plane),
     `api/` (HTTP handlers), `store/` (SQLite/Postgres/in-mem), `main.rs`, `config.rs`, `state.rs`.
-  - `deploy/` — `pbx.example.yaml`, systemd unit, docker-compose.
+  - `deploy/` — `pbx.example.yaml`, systemd unit, PostgreSQL compose file, `docker-entrypoint.sh`.
   - `scripts/` — `install.sh` (installer), `smoke.sh` (call-path smoke test).
 
 ## Build / test / run
@@ -31,6 +31,8 @@ All commands run from `reference/`:
 - Test:  `cargo test --bin commosd`  ·  Lint: `cargo clippy --bin commosd`
 - Bench: `cargo run --release --example hotpath [srtp|sip|mix|all] [n]` (finite per-packet workload;
   its checksums must not change across an optimisation)
+- Image: `docker build -t commos .` from the repo root (`Dockerfile`, `compose.yaml`), then
+  `scripts/image_test.sh commos`. A `v*` tag publishes `ghcr.io/sausin/commos`, named by `scripts/image_tags.sh`
 - Run:   `./target/release/commosd --config <pbx.yaml>`  (or `scripts/install.sh --build --systemd`)
 
 The binary's reported version (`--version`, `/metrics`, dashboard) comes from `crates/commosd/build.rs`
@@ -72,7 +74,7 @@ Config file itself is found via `default_config_path()` in `main.rs` (`$COMMOS_C
   it is for. Each message is handled on its own task. `invite.rs` + `dialog.rs` + `uac.rs` are the protocol;
   `call.rs` is **one task per call**, driven by an inbox of `Event`s; `party.rs` is one side of it;
   `dial.rs` rings phones and trunks (all at once, first answer wins); `routing.rs` decides where a number
-  leads; the rest is a file per feature (`transfer`, `parking`, `lamps`, `queue`, `conference`, `features`,
+  leads; the rest is a file per feature (`transfer`, `together` (a third person), `parking`, `lamps`, `queue`, `conference`, `features`,
   `voicemail`, `menu`, `trunks`). A decline (`486`/`600`/`603`) is not a no-answer: see `on_decline`.
   IMPORTANT (history of bugs): every request CommOS originates must carry a reachable `Via`, from
   `SipServer::via(flow, branch)`: requests leave from the shared SIP socket (or the connection), and the

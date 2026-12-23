@@ -1,0 +1,29 @@
+# CommOS with Docker:  docker compose up -d && docker compose logs commos
+#
+# The log of the first start says where the dashboard is, and its password. Everything is kept in the
+# "commos" volume. To update:  docker compose pull && docker compose up -d
+services:
+  commos:
+    # A version, to decide for yourself when to update: 0.4.0 for exactly that one, 0.4 for its fixes too.
+    image: ghcr.io/sausin/commos:${COMMOS_TAG:-latest}
+    build: . # used by `docker compose build`, to run what is in this folder
+    container_name: commos
+    # Phones send sound to a port chosen for each call, and are found by looking around on the network.
+    # Both need the computer's own network, which Docker only gives on Linux.
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - commos:/var/lib/commos
+      # - ./pbx.yaml:/etc/commos/pbx.yaml:ro   # a configuration of your own, instead of the one it writes
+    environment:
+      TZ: UTC # for example Europe/London; or choose it in the dashboard, under Settings
+      # COMMOS_MEDIA_IP: 192.168.1.10   # this computer's address, if the wrong one was found
+    stop_grace_period: 30s
+    ulimits:
+      nofile: 65536 # each call takes about two
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+volumes:
+  commos:

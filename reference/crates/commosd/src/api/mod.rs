@@ -143,6 +143,7 @@ pub fn router(state: AppState) -> Router {
         .route("/calls/:id/resume", post(calls::resume_call))
         .route("/calls/:id/hangup", post(calls::hangup_call))
         .route("/calls/:id/transfer", post(calls::transfer_call))
+        .route("/calls/:id/add", post(calls::add_to_call))
         // Messaging workload — peers of Call on the same substrate (voice is one workload).
         .route("/channels", get(channels::list_channels).post(channels::create_channel))
         .route("/channels/:id", get(channels::get_channel))

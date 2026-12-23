@@ -15,6 +15,7 @@ use commos_core::events::call_transferred::TransferType;
 
 use super::auth::TenantContext;
 use super::problem::Problem;
+use crate::control::dest::Dest;
 use crate::control::routing::{OriginateRequest, RoutingError};
 use crate::state::AppState;
 use crate::store::{StoreError, Tx};
@@ -214,6 +215,28 @@ pub async fn transfer_call(
         .await
         .map(Json)
         .map_err(map_routing_err)
+}
+
+/// Body for `add`.
+#[derive(Deserialize)]
+pub struct AddBody {
+    /// Whom to call: `sip:201`, or `external:+14155550100`.
+    pub to_ref: String,
+}
+
+/// `POST /v1/calls/{id}:add`: call somebody else, who joins those on the call when they answer.
+pub async fn add_to_call(
+    State(st): State<AppState>,
+    tenant: TenantContext,
+    Path(id): Path<String>,
+    Json(body): Json<AddBody>,
+) -> Result<(StatusCode, Json<Call>), Problem> {
+    let id = parse_id(&id)?;
+    if !matches!(Dest::parse(&body.to_ref), Dest::Extension(n) | Dest::External(n) if !n.is_empty()) {
+        return Err(Problem::bad_request("to_ref must be an extension or an outside number"));
+    }
+    let call = st.routing.add(tenant.tenant_id, id, body.to_ref).await.map_err(map_routing_err)?;
+    Ok((StatusCode::ACCEPTED, Json(call)))
 }
 
 // --- Optimistic-concurrency update (OpenAPI `update_calls`). ------------------------------

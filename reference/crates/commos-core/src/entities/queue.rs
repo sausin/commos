@@ -42,6 +42,12 @@ pub struct Queue {
     pub max_wait_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overflow_ref: Option<String>,
+    /// Tell callers how many are before them. Unset is yes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tell_position: Option<bool>,
+    /// A recording that says to press 1 to be called back. Without one, that is not offered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callback_object_id: Option<Uuid>,
     /// What people call it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
@@ -59,6 +65,8 @@ impl Queue {
             sla_seconds: None,
             max_wait_ms: None,
             overflow_ref: None,
+            tell_position: None,
+            callback_object_id: None,
             label: None,
         }
     }

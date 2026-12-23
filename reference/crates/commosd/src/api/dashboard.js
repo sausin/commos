@@ -512,9 +512,13 @@ function editQueue(q) {
   const label = text(q && q.label, { required: true, placeholder: "Support" }), strategy = choice(q && q.strategy, SHARE);
   const members = destinations(q && q.members, ["People"]), mins = text(q && q.max_wait_ms ? q.max_wait_ms / 60000 : 5, { type: "number", min: 0.5, max: 120, step: 0.5 });
   const after = destination(q && q.overflow_ref, { none: "Hang up" }), num = numberField(q && "queue:" + q.id);
-  form(q ? "Edit queue" : "Add a queue", "Callers hear music until somebody is free.", [field("Name", label), num, field("Who answers", members), field("Ring them", strategy), field("Longest wait (minutes)", mins), field("After that", after)], async () => {
-    const body = { label: label.value, strategy: strategy.value, members: members.refs(), max_wait_ms: Math.round(mins.value * 60000), overflow_ref: after.ref() || null };
+  const place = tick("Tell callers how many are before them", !q || q.tell_position !== false), offer = tick("Offer to call back", q && q.callback_object_id), said = sound(q && q.callback_object_id);
+  const saying = field("What callers hear", said, "Record something like “To be called back, press 1. You keep your place.”");
+  const hint = () => (saying.hidden = !offer.box.checked); offer.box.onchange = hint; hint();
+  form(q ? "Edit queue" : "Add a queue", "Callers hear music until somebody is free.", [field("Name", label), num, field("Who answers", members), field("Ring them", strategy), field("Longest wait (minutes)", mins), field("After that", after), place, offer, saying], async () => {
+    const body = { label: label.value, strategy: strategy.value, members: members.refs(), max_wait_ms: Math.round(mins.value * 60000), overflow_ref: after.ref() || null, tell_position: place.box.checked, callback_object_id: null };
     if (!body.members.length) throw new Error("Choose at least one person.");
+    if (offer.box.checked && !(body.callback_object_id = (await said.id_()) || null)) throw new Error("Choose the recording that offers to call back.");
     const r = q ? await api("PATCH", "/queues/" + q.id, body) : await api("POST", "/queues", body);
     await num.save("queue:" + r.id, label.value);
   });

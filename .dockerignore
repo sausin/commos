@@ -1,0 +1,6 @@
+*
+!contracts
+!reference/Cargo.toml
+!reference/Cargo.lock
+!reference/crates
+!reference/deploy/docker-entrypoint.sh

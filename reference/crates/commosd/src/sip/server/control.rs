@@ -27,6 +27,10 @@ impl SipServer {
                     let to = self.dest_of(&to_ref, by.as_deref().unwrap_or_default()).await;
                     self.tell(call_id, Event::Transfer { to, by });
                 }
+                MediaCommand::Add { call_id, to_ref } => {
+                    let to = self.dest_of(&to_ref, "").await;
+                    self.tell(call_id, Event::Add(to));
+                }
             }
         }
     }

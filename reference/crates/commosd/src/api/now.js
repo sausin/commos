@@ -15,9 +15,10 @@ function parties(c) {
   const t = D.lamps.talking.find((x) => x.call_id === c.id), parked = D.parked.find((p) => p.call_id === c.id);
   const side = (n, ref) => ({ number: n, name: n ? nameOf(n) : where(ref), ours: isOurs(n), ref: n && isOurs(n) ? "sip:" + n : ref });
   const plain = (ref) => /^(sip|tel|external):/i.test(ref) || !ref.includes(":") ? user(ref) : "";
-  const a = side(t ? t.caller : plain(c.from_ref), c.from_ref), b = side(t ? t.callee : plain(c.to_ref), c.to_ref);
+  const a = side(t ? t.caller : plain(c.from_ref), c.from_ref), b = side(t ? t.callee : plain(c.to_ref), c.to_ref), more = (t && t.others) || [];
   if (parked) return { a: side(parked.caller, "sip:" + parked.caller), parked };
   const at = D.lamps.items.filter((l) => l.calls.includes(c.id)).map((l) => l.number);
+  if (more.length) return { a, b: { ...b, name: [[b.name, ...more.slice(0, -1).map(nameOf)].join(", "), nameOf(more[more.length - 1])].join(" and "), also: 2 + more.length + " people" }, more: true };
   if (c.state !== "ANSWERED" && c.state !== "HELD" && at.length && !at.includes(b.number)) b.also = "ringing at " + (at.length > 3 ? at.length + " phones" : at.map(nameOf).join(", "));
   else if (t && user(c.to_ref) !== b.number && /^(ringgroup|queue|ivr|callflow):/.test(c.to_ref)) b.also = "for " + where(c.to_ref);
   return { a, b };
@@ -43,7 +44,7 @@ function cord([kind, lamp, word, since], parked) {
 }
 
 function callRow(c, p, is) {
-  const end = (s, cls) => h("div", { cls: "end " + cls }, h("div", { cls: "who" }, s.name), h("div", { cls: "small" }, [s.name !== s.number && s.number, s.also].filter(Boolean).join(" · ")));
+  const end = (s, cls) => h("div", { cls: "end " + cls }, h("div", { cls: "who" }, s.name), h("div", { cls: "small" }, [!p.more && s.name !== s.number && s.number, s.also].filter(Boolean).join(" · ")));
   const says = p.b ? p.a.name + " and " + p.b.name : p.a.name;
   const act = (id, label, f) => { const b = button(label, f); b.dataset.act = id; b.setAttribute("aria-label", label + ": " + says); return b; };
   // Asks again on the button itself: nothing to aim for elsewhere, and no call ended by a slip.
@@ -59,10 +60,11 @@ function callRow(c, p, is) {
   return h("div", { cls: "call " + is[0], role: "group", "aria-label": says + ", " + is[2].toLowerCase() },
     end(p.a, "a"), cord(is, p.parked), p.b ? end(p.b, "b") : h("div", { cls: "end b" }, h("div", { cls: "who place" }, p.parked.code), h("div", { cls: "small" }, "Dial this on any phone to take the call")),
     h("div", { cls: "acts" },
-      !p.parked && c.state === "ANSWERED" && act("hold", "Hold", () => api("POST", `/calls/${c.id}/hold`, {}).then(() => "On hold")),
-      c.state === "HELD" && !p.parked && act("hold", "Resume", () => api("POST", `/calls/${c.id}/resume`, {}).then(() => "Resumed")),
-      !p.parked && ["ANSWERED", "HELD"].includes(c.state) && act("park", "Park", () => park(c)),
-      (p.parked || ["ANSWERED", "HELD"].includes(c.state)) && h("button", { type: "button", "data-act": "move", "aria-label": "Transfer: " + says, onclick: () => pickFor(c, p) }, "Transfer"), hang));
+      !p.parked && !p.more && c.state === "ANSWERED" && act("hold", "Hold", () => api("POST", `/calls/${c.id}/hold`, {}).then(() => "On hold")),
+      c.state === "HELD" && !p.parked && !p.more && act("hold", "Resume", () => api("POST", `/calls/${c.id}/resume`, {}).then(() => "Resumed")),
+      !p.parked && !p.more && ["ANSWERED", "HELD"].includes(c.state) && act("park", "Park", () => park(c)),
+      !p.parked && ["ANSWERED", "HELD"].includes(c.state) && h("button", { type: "button", "data-act": "add", "aria-label": "Add somebody: " + says, onclick: () => pickFor(c, p, true) }, "Add"),
+      !p.more && (p.parked || ["ANSWERED", "HELD"].includes(c.state)) && h("button", { type: "button", "data-act": "move", "aria-label": "Transfer: " + says, onclick: () => pickFor(c, p) }, "Transfer"), hang));
 }
 
 function drawDesk(calls) {
@@ -141,7 +143,7 @@ function drawBoard() {
     if (!was || was.sig !== sig) drawKey(n, k);
     const hide = (want && !(k.number + " " + k.name).toLowerCase().includes(want)) || (live.only && k.is[2] !== "off");
     if (n.hidden !== hide) n.hidden = hide;
-    const no = !!live.pick && !["free", "", "purple"].includes(k.is[0]) || !!live.pick && live.pick.has.includes(k.number);
+    const no = !!live.pick && !(live.pick.adding ? ["free"] : ["free", "", "purple"]).includes(k.is[0]) || !!live.pick && live.pick.has.includes(k.number);
     if (n.disabled !== no) n.disabled = no;
     now.set(k.id, { sig, node: n, k });
   }
@@ -187,12 +189,12 @@ function pressKey(k) {
   } : null, "Call");
 }
 
-/** Transferring: the board turns into the list of where to. */
-function pickFor(c, p) {
+/** Transferring, or adding somebody: the board turns into the list of whom to. */
+function pickFor(c, p, adding) {
   const sides = p.b ? [p.a, p.b] : [p.a];
   // Somebody from outside stays; between two of ours, the one who called.
   const stay = Math.max(0, sides.length > 1 && sides[0].ours && !sides[1].ours ? 1 : 0);
-  live.pick = { c, sides, stay, has: sides.map((s) => s.number) };
+  live.pick = { c, sides, stay, adding, has: sides.map((s) => s.number) };
   live.find = ""; live.only = false;
   drawPick(); drawBoard();
   board().parentNode.scrollIntoView({ block: "start" });
@@ -204,6 +206,7 @@ function drawPick() {
   live.node.querySelector(".boardhead h2").hidden = !!p;
   bar.hidden = !p;
   if (!p) return bar.replaceChildren();
+  if (p.adding) return bar.replaceChildren(h("h2", null, "Who joins " + p.sides.map((s) => s.name).join(" and ") + "?"), opens("Somebody outside", () => { const { c } = p; unpick(); addOutside(c); }), opens("Cancel", unpick));
   const who = choice(p.stay, p.sides.map((s, i) => [i, s.name]));
   who.setAttribute("aria-label", "Who is put through");
   who.onchange = () => (p.stay = Number(who.value));
@@ -213,13 +216,26 @@ function drawPick() {
 function unpick() { live.pick = null; live.find = ""; drawPick(); drawBoard(); }
 addEventListener("keydown", (e) => { if (e.key === "Escape" && live.pick && !$("dlg").open) unpick(); });
 async function putThrough(ref, name) {
-  const { c, sides, stay } = live.pick, leaves = sides[1 - stay];
+  const { c, sides, stay, adding } = live.pick, leaves = sides[1 - stay];
   unpick();
   try {
+    if (adding) {
+      await api("POST", `/calls/${c.id}/add`, { to_ref: ref });
+      toast("Ringing " + name + ". They join when they answer.");
+      return show(true);
+    }
     await api("POST", `/calls/${c.id}/transfer`, { to_ref: ref, ...(leaves && { from_ref: leaves.ref }) });
     toast(sides[stay].name + " is put through to " + name);
   } catch (e) { toast(e.message, true); }
   show(true);
+}
+
+function addOutside(c) {
+  const n = text("", { type: "tel", required: true, placeholder: "+44 20 7946 0000" });
+  form("Add somebody outside", "They are called, and join when they answer.", [field("Number", n)], async () => {
+    await api("POST", `/calls/${c.id}/add`, { to_ref: "external:" + n.value.replace(/[^\d+*#]/g, "") });
+    return "Ringing " + n.value;
+  }, "Call");
 }
 
 // --- what was ---

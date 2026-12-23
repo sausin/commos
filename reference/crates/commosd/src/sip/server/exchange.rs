@@ -118,7 +118,7 @@ impl Exchange {
             let members = self.members();
             let server = match &cmd {
                 Originate { tenant_id, .. } => members.iter().find(|m| m.server.cfg.tenant == *tenant_id),
-                Hold { call_id } | Resume { call_id } | Hangup { call_id } | Transfer { call_id, .. } => members
+                Hold { call_id } | Resume { call_id } | Hangup { call_id } | Transfer { call_id, .. } | Add { call_id, .. } => members
                     .iter()
                     .find(|m| m.server.calls.lock().expect("calls").contains_key(call_id)),
             };

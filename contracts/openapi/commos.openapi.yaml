@@ -1828,6 +1828,27 @@ paths:
           description: accepted
         '403': *id001
         default: *id001
+  /calls/{id}:add:
+    parameters:
+    - $ref: '#/components/parameters/Id'
+    post:
+      tags:
+      - routing
+      operationId: add_calls
+      summary: call somebody else (to_ref), who joins those on the call when they answer.
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: ../json-schema/entities/Call.schema.json
+        '202':
+          description: accepted
+        '403': *id001
+        default: *id001
   /calls/{id}:hold:
     parameters:
     - $ref: '#/components/parameters/Id'

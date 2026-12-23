@@ -24,7 +24,7 @@ pub(super) struct Lamps {
     /// The calls ringing at each extension, oldest first.
     ringing: Mutex<HashMap<String, Vec<Uuid>>>,
     /// Who is connected to whom, by call.
-    talking: Mutex<HashMap<Uuid, (String, String)>>,
+    talking: Mutex<HashMap<Uuid, Vec<String>>>,
 }
 
 /// What the phones are doing at this moment, for somebody looking at all of them.
@@ -49,6 +49,9 @@ pub struct Talking {
     pub call_id: Uuid,
     pub caller: String,
     pub callee: String,
+    /// Whoever was added to the call.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub others: Vec<String>,
 }
 
 struct Watch {
@@ -139,16 +142,21 @@ impl SipServer {
             .collect();
         items.sort_by(|a, b| a.number.cmp(&b.number));
         let talking = self.lamps.talking.lock().expect("talking");
-        let talking = talking.iter().map(|(id, (a, b))| Talking { call_id: *id, caller: a.clone(), callee: b.clone() });
-        Lit { items, talking: talking.collect() }
+        let show = |(id, who): (&Uuid, &Vec<String>)| match &who[..] {
+            [a, b, others @ ..] => {
+                Some(Talking { call_id: *id, caller: a.clone(), callee: b.clone(), others: others.to_vec() })
+            }
+            _ => None,
+        };
+        Lit { items, talking: talking.iter().filter_map(show).collect() }
     }
 
     /// Note who is connected to whom on a call, or that nobody is any more.
-    pub(super) fn note_talking(&self, call: Uuid, parties: Option<(&str, &str)>) {
+    pub(super) fn note_talking(&self, call: Uuid, parties: &[&str]) {
         let mut talking = self.lamps.talking.lock().expect("talking");
         match parties {
-            Some((a, b)) => talking.insert(call, (a.into(), b.into())),
-            None => talking.remove(&call),
+            [] => talking.remove(&call),
+            who => talking.insert(call, who.iter().map(|n| n.to_string()).collect()),
         };
     }
 

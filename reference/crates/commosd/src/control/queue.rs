@@ -74,6 +74,8 @@ pub struct QueueInput {
     pub max_wait_ms: Option<i64>,
     pub overflow_ref: Option<String>,
     pub label: Option<String>,
+    pub tell_position: Option<bool>,
+    pub callback_object_id: Option<Uuid>,
 }
 
 impl QueueInput {
@@ -84,5 +86,7 @@ impl QueueInput {
         q.max_wait_ms = self.max_wait_ms;
         q.overflow_ref = self.overflow_ref;
         q.label = self.label;
+        q.tell_position = self.tell_position;
+        q.callback_object_id = self.callback_object_id;
     }
 }
