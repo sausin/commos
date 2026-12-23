@@ -43,7 +43,7 @@ pub(super) enum Failure {
 
 impl SipServer {
     pub(super) fn via(&self, flow: &Responder, branch: &str) -> String {
-        message::via(if flow.is_secure() { "TLS" } else { "UDP" }, self.sip_addr(flow), branch)
+        message::via(flow.transport(), self.sip_addr(flow), branch)
     }
 
     pub(super) fn expect(self: &Arc<Self>, branch: &str) -> Txn {
@@ -294,10 +294,91 @@ impl SipServer {
         }
     }
 
+    /// How to reach a carrier: over UDP, unless its address says `;transport=tcp` or `tls`, or starts
+    /// with `sips:`. A connection is kept, and made again when it has been lost.
+    pub(super) async fn flow_to(self: &Arc<Self>, address: &str) -> Option<Responder> {
+        let Some(wire) = wire_of(address) else {
+            return self.udp_to(resolve_contact_addr(address).await?);
+        };
+        let open = self.links.lock().expect("links").get(address).map(|l| l.flow.clone());
+        if let Some(flow @ Responder::Stream { tx, .. }) = &open {
+            if !tx.is_closed() {
+                return Some(flow.clone());
+            }
+        }
+        let host = trunks::host_of(address);
+        let with_port = match wire {
+            Wire::Tls if !has_port(host) => format!("{host}:5061"),
+            _ => host.to_string(),
+        };
+        let addr = resolve_contact_addr(&with_port).await?;
+        let name = host.rsplit_once(':').filter(|_| has_port(host)).map_or(host, |(h, _)| h);
+        let connecting = crate::sip::stream::connect(&self.svc.tls, addr, name, wire);
+        let stream = match tokio::time::timeout(NON_INVITE_TIMEOUT, connecting).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                tracing::warn!(gateway = %address, error = %e, "cannot connect to a trunk");
+                return None;
+            }
+            Err(_) => return None,
+        };
+        let (tx, rx) = crate::sip::stream::queue();
+        let flow = Responder::Stream { tx, peer: addr, wire };
+        let (server, resp) = (Arc::downgrade(self), flow.clone());
+        // What arrives on it is for us, whoever else shares this box.
+        let task = tokio::spawn(crate::sip::stream::converse(stream, rx, None, move |m| {
+            received(server.clone(), resp.clone(), m)
+        }));
+        let link = Link { flow: flow.clone(), task: task.abort_handle() };
+        self.links.lock().expect("links").insert(address.to_string(), link);
+        Some(flow)
+    }
+
     /// A flow to a UDP address, from the SIP port.
     pub(super) fn udp_to(&self, dst: SocketAddr) -> Option<Responder> {
         Some(Responder::Udp { socket: self.udp.get()?.clone(), dst })
     }
+}
+
+/// A connection to a carrier, for as long as this exists.
+pub(super) struct Link {
+    flow: Responder,
+    task: tokio::task::AbortHandle,
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Deal with what a carrier says on a connection of ours. Boxed, because that can lead to connecting.
+fn received(
+    server: std::sync::Weak<SipServer>,
+    resp: Responder,
+    m: Vec<u8>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>> {
+    Box::pin(async move {
+        match (server.upgrade(), message::parse(&m)) {
+            (Some(server), Ok(m)) => server.dispatch(&resp, m).await,
+            _ => Ok(()),
+        }
+    })
+}
+
+/// What an address asks to be reached over, if not UDP.
+fn wire_of(address: &str) -> Option<Wire> {
+    let a = address.trim().trim_start_matches('<').to_ascii_lowercase();
+    match message::find_param(&a, "transport").as_deref() {
+        Some("tls") => Some(Wire::Tls),
+        Some("tcp") => Some(Wire::Tcp),
+        Some("udp") => None,
+        _ => a.starts_with("sips:").then_some(Wire::Tls),
+    }
+}
+
+fn has_port(host: &str) -> bool {
+    host.rsplit_once(':').is_some_and(|(h, p)| p.parse::<u16>().is_ok() && (!h.contains(':') || h.ends_with(']')))
 }
 
 /// The header that answers a digest challenge, if `resp` is one.
@@ -334,4 +415,24 @@ fn ack_refusal(resp: &SipMessage, uri: &str) -> String {
         ],
         None,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_an_address_asks_for() {
+        for (a, w) in [
+            ("sip.example.com", None),
+            ("sip.example.com:5080", None),
+            ("sips:sip.example.com", Some(Wire::Tls)),
+            ("sip.example.com;transport=TLS", Some(Wire::Tls)),
+            ("sip:sip.example.com:5060;transport=tcp", Some(Wire::Tcp)),
+            ("sip.example.com;transport=udp", None),
+        ] {
+            assert_eq!(wire_of(a), w, "{a}");
+        }
+        assert!(has_port("a.example:5061") && !has_port("a.example") && !has_port("2001:db8::1") && has_port("[::1]:5"));
+    }
 }

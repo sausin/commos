@@ -39,7 +39,7 @@ impl SipServer {
         // WWW-Authenticate; the phone re-sends with credentials we verify against its stored
         // per-device secret. Auth is enforced when configured, and always for a public source.
         let authed_user = if self.auth_required_from(src) {
-            match self.digest_ok(msg, "REGISTER").await {
+            match self.digest_ok(msg, "REGISTER", src.ip()).await {
                 Some(user) => Some(user),
                 None => {
                     tracing::info!(%src, "SIP REGISTER challenged (digest auth required)");

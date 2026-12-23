@@ -219,7 +219,7 @@ where
             if !state.admin_auth().is_valid(token.trim()) {
                 return Err(Problem::unauthorized("invalid or expired admin session"));
             }
-            let tenant_id = Uuid::parse(super::admin::ADMIN_DEV_TENANT).expect("valid UUIDv7");
+            let tenant_id = super::admin::acting_for(parts)?;
             return Ok(TenantContext { tenant_id, subject: None });
         }
         verify_bearer(header, state.auth_config(), trusted)

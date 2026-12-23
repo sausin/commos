@@ -183,10 +183,11 @@ impl SipServer {
         let mut last = Rung::Failed(503);
         for gw in gateways {
             let address = gw.address.clone().unwrap_or_default();
-            let Some(flow) = resolve_contact_addr(&address).await.and_then(|a| self.udp_to(a)) else {
-                tracing::warn!(gateway = %address, "trunk address does not resolve; trying the next");
+            let Some(flow) = self.flow_to(&address).await else {
+                tracing::warn!(gateway = %address, "trunk cannot be reached; trying the next");
                 continue;
             };
+            let secure = self.cfg.srtp && flow.is_secure();
             let trunk = table.trunk_of(&gw);
             let creds = trunk.and_then(|t| t.credentials());
             // Carriers reject (or bill to nobody) a caller they do not know, so show a number of
@@ -217,7 +218,7 @@ impl SipServer {
                 from: &from,
                 extra,
                 creds: creds.clone(),
-                secure: self.cfg.trunk_srtp,
+                secure: self.cfg.trunk_srtp || secure,
                 silent: TRUNK_SILENT,
                 who: Who { number: number.clone(), name: None, internal: false },
             };

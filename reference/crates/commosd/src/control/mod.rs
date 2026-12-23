@@ -3,8 +3,10 @@
 //! through the outbox.
 
 pub mod agents;
+pub mod backup;
 pub mod billing;
 pub mod callflow;
+pub mod certificates;
 pub mod configexport;
 pub mod dest;
 pub mod dialplan;

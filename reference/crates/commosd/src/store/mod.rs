@@ -29,6 +29,7 @@ use commos_core::entities::carrier::Carrier;
 use commos_core::entities::cdr::Cdr;
 use commos_core::entities::channel::Channel;
 use commos_core::entities::device::Device;
+use commos_core::entities::document::Organisation;
 use commos_core::entities::did::Did;
 use commos_core::entities::extension::Extension;
 use commos_core::entities::forwarding::Forwarding;
@@ -221,6 +222,13 @@ pub trait Store: Send + Sync {
         cursor: Option<String>,
     ) -> Result<Page<serde_json::Value>, StoreError>;
     async fn delete_document(&self, table: &str, tenant: Uuid, id: Uuid) -> Result<bool, StoreError>;
+
+    /// Every organisation on this box, oldest first: the one read that is not for a single tenant.
+    async fn organisations(&self) -> Result<Vec<Organisation>, StoreError>;
+    /// Write a copy of everything, as it is at one moment, to a new file. `false` if this store cannot.
+    async fn copy_to(&self, _file: &std::path::Path) -> Result<bool, StoreError> {
+        Ok(false)
+    }
 
     async fn get_call(&self, tenant: Uuid, id: Uuid) -> Result<Option<Call>, StoreError>;
     async fn list_calls(

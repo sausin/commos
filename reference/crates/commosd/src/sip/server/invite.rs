@@ -30,7 +30,7 @@ impl SipServer {
         // stops direct unauthenticated dialling.)
         let carrier = self.is_carrier(&msg, src).await;
         if !carrier && self.auth_required_from(src) {
-            let Some(user) = self.digest_ok(&msg, "INVITE").await else {
+            let Some(user) = self.digest_ok(&msg, "INVITE", src.ip()).await else {
                 tracing::info!(%src, "SIP INVITE challenged (digest auth required)");
                 return self.send_challenge(resp, &msg).await;
             };

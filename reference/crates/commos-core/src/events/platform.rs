@@ -42,6 +42,9 @@ events! {
     ConferenceStarted from "/conferences" about conference_id { conference_id: Uuid }
     /// The last one left.
     ConferenceEnded from "/conferences" about conference_id { conference_id: Uuid, duration_ms: u64 }
+    CertificateIssued from "/certificates" about certificate_id { certificate_id: Uuid, subject: String }
+    CertificateRenewed from "/certificates" about certificate_id { certificate_id: Uuid }
+    CertificateRevoked from "/certificates" about certificate_id { certificate_id: Uuid, reason: String }
     AIJobQueued from "/ai/jobs" about job_id { job_id: Uuid, kind: String }
     AIJobStarted from "/ai/jobs" about job_id { job_id: Uuid }
     AIJobCompleted from "/ai/jobs" about job_id {

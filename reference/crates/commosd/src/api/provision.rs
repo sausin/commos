@@ -53,6 +53,7 @@ use axum::response::{IntoResponse, Response};
 
 use commos_core::common::Uuid;
 use commos_core::entities::device::Device;
+use commos_core::entities::document::Organisation;
 use commos_core::entities::extension::Extension;
 
 use crate::state::AppState;
@@ -66,11 +67,6 @@ const PLACEHOLDER_SECRET: &str = "CHANGEME";
 /// provisioned handset's voicemail button works with no per-phone setup — the MWI lamp is
 /// already driven by SIP NOTIFY; this makes the button actually dial retrieval.
 const VOICEMAIL_ACCESS_CODE: &str = "*97";
-
-/// The well-known dev tenant provisioning is scoped to. Single-tenant simplification: a
-/// real deployment maps the requesting subnet/VLAN (or a signed request) to a tenant rather
-/// than hard-coding one. Matches `SIP_DEFAULT_TENANT` / the dashboard's dev token.
-const DEV_TENANT: &str = "01920000-0000-7000-8000-000000000001";
 
 /// How many extensions to pull per page while scanning for the MAC binding.
 const PAGE_SIZE: usize = 200;
@@ -108,7 +104,14 @@ pub async fn provision(
         .map(|s| s.to_string());
 
     if let Some(vendor) = file.to_ascii_lowercase().strip_suffix("phonebook.xml") {
-        return phonebook(&st, vendor == "yealink-").await;
+        return phonebook(&st, st.owner(), vendor == "yealink-").await;
+    }
+    // Who signed our certificate, for phones to believe it.
+    if file == "authority.crt" {
+        return match st.certificates.authority_certificate() {
+            Some(pem) => super::system::authority_file(pem),
+            None => text(StatusCode::NOT_FOUND, "no certificate has been issued\n".into()),
+        };
     }
 
     // 1. Parse the MAC (and requested format) out of the requested filename. Phones name their
@@ -129,20 +132,9 @@ pub async fn provision(
     let mac = req.mac;
     tracing::debug!(mac = %mac, wants_xml = req.wants_xml, "provisioning request received");
 
-    let tenant = match Uuid::parse(DEV_TENANT) {
-        Ok(t) => t,
-        // Compile-time-known constant; treat any parse failure defensively, never panic.
-        Err(_) => {
-            return text(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "provisioning misconfigured: invalid dev tenant\n".to_string(),
-            );
-        }
-    };
-
-    // 2. Find the Extension whose label == mac (the device binding written by onboarding).
-    let account = match find_account(&st, tenant, &mac).await {
-        Ok(Some(ext)) => ext,
+    // 2. Find the Extension bound to this MAC, and whose it is.
+    let (org, account) = match find_owner(&st, &mac).await {
+        Ok(Some(found)) => found,
         Ok(None) => {
             // A phone asked for a config but no extension is bound to its MAC. This is the most
             // common provisioning failure — and it used to be invisible: the phone got a 404 and
@@ -168,6 +160,8 @@ pub async fn provision(
             );
         }
     };
+
+    let tenant = account.base.tenant_id;
 
     // 3. Look up the Device bound to this MAC to learn its vendor and which person it belongs to.
     //    Absent device (or store error) is non-fatal: fall back to the generic vendor-neutral form
@@ -207,6 +201,12 @@ pub async fn provision(
     //    a real deployment may instead derive these from the request Host header.
     let registrar_host = st.media_ip.to_string();
     let registrar_port = st.sip_port;
+    let connect = Connect {
+        domain: org.as_ref().map(domain_for),
+        proxy: registrar_host.clone(),
+        port: registrar_port,
+        tls_port: st.sips_port.filter(|_| st.phone_encryption),
+    };
 
     // 5. The phone's SIP secret — the real per-device credential minted during provisioning.
     //    Falls back to the placeholder only if none was generated (e.g. a hand-made extension).
@@ -254,7 +254,13 @@ pub async fn provision(
     let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).filter(|h| {
         !h.is_empty() && h.chars().all(|c| c.is_ascii_alphanumeric() || ".:-[]".contains(c))
     });
-    let mut settings = extras(&vendor, host, &account.watches, &names(&st, tenant).await.unwrap_or_default());
+    let place = match &org {
+        Some(o) => format!("provision/{}", o.slug),
+        None => "provision".to_string(),
+    };
+    let base = host.map(|h| format!("{h}/{place}"));
+    let mut settings = extras(&vendor, base.as_deref(), &account.watches, &names(&st, tenant).await.unwrap_or_default());
+    settings.extend(connect.settings(&vendor, host));
     settings.extend(overlay);
     let overlay = settings;
 
@@ -325,8 +331,99 @@ async fn names(st: &AppState, tenant: Uuid) -> Result<Vec<(String, String)>, cra
     Ok(out)
 }
 
-async fn phonebook(st: &AppState, yealink: bool) -> Response {
-    let Ok(tenant) = Uuid::parse(DEV_TENANT) else { return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
+/// `GET /provision/:organisation/:file`: the phonebook of somebody who shares this box.
+pub async fn organisation_phonebook(
+    State(st): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path((slug, file)): Path<(String, String)>,
+) -> Response {
+    if !crate::api::peer::is_trusted_ip(&peer.ip()) {
+        return text(StatusCode::FORBIDDEN, "provisioning is restricted to the local/private network\n".into());
+    }
+    let all = st.store.organisations().await.unwrap_or_default();
+    match all.iter().find(|o| o.slug == slug) {
+        Some(o) if file.ends_with("phonebook.xml") => phonebook(&st, o.base.id, file.starts_with("yealink-")).await,
+        _ => text(StatusCode::NOT_FOUND, "no such file\n".into()),
+    }
+}
+
+/// Whose phone this is: the extension, and the organisation if that is not the box's owner.
+async fn find_owner(
+    st: &AppState,
+    mac: &str,
+) -> Result<Option<(Option<Organisation>, Extension)>, crate::store::StoreError> {
+    if let Some(e) = find_account(st, st.owner(), mac).await? {
+        return Ok(Some((None, e)));
+    }
+    for o in st.store.organisations().await?.into_iter().filter(|o| o.base.id != st.owner()) {
+        if let Some(e) = find_account(st, o.base.id, mac).await? {
+            return Ok(Some((Some(o), e)));
+        }
+    }
+    Ok(None)
+}
+
+/// The name an organisation's phones log in to. It need not exist in DNS, as they are told where to
+/// send everything.
+fn domain_for(o: &Organisation) -> String {
+    crate::sip::server::domain_of(o).unwrap_or_else(|| format!("{}.commos.local", o.slug.to_ascii_lowercase()))
+}
+
+/// The same for a tenant; the box's owner's phones simply use its address.
+pub(super) async fn domain_of(st: &AppState, tenant: Uuid) -> Result<Option<String>, crate::store::StoreError> {
+    if tenant == st.owner() {
+        return Ok(None);
+    }
+    Ok(st.store.organisations().await?.iter().find(|o| o.base.id == tenant).map(domain_for))
+}
+
+/// How a phone reaches us, where that is not plain UDP to our address.
+struct Connect {
+    domain: Option<String>,
+    proxy: String,
+    port: u16,
+    tls_port: Option<u16>,
+}
+
+impl Connect {
+    fn settings(&self, vendor: &str, host: Option<&str>) -> Vec<(String, String)> {
+        let port = self.tls_port.unwrap_or(self.port);
+        let mut out: Vec<(&str, String)> = Vec::new();
+        match vendor {
+            "yealink" => {
+                if self.tls_port.is_some() {
+                    out.push(("account.1.sip_server.1.transport_type", "2".into()));
+                    out.push(("account.1.sip_server.1.port", port.to_string()));
+                    // When the other side can.
+                    out.push(("account.1.srtp_encryption", "1".into()));
+                    out.extend(host.map(|h| ("static.trusted_certificates.url", format!("http://{h}/provision/authority.crt"))));
+                }
+                if let Some(d) = &self.domain {
+                    out.push(("account.1.sip_server.1.address", d.clone()));
+                    out.push(("account.1.outbound_proxy_enable", "1".into()));
+                    out.push(("account.1.outbound_proxy.1.address", self.proxy.clone()));
+                    out.push(("account.1.outbound_proxy.1.port", port.to_string()));
+                }
+            }
+            "grandstream" => {
+                if self.tls_port.is_some() {
+                    out.push(("P130", "2".into()));
+                    out.push(("P183", "1".into()));
+                    out.push(("P47", format!("{}:{port}", self.proxy)));
+                }
+                if let Some(d) = &self.domain {
+                    out.push(("P47", d.clone()));
+                    out.push(("P48", format!("{}:{port}", self.proxy)));
+                }
+            }
+            // The generic form is for a person to read.
+            _ => out.extend(self.domain.iter().map(|d| ("domain", d.clone()))),
+        }
+        out.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
+    }
+}
+
+async fn phonebook(st: &AppState, tenant: Uuid, yealink: bool) -> Response {
     match names(st, tenant).await {
         Ok(names) => text_with(StatusCode::OK, "text/xml; charset=utf-8".into(), phonebook_xml(&names, yealink)),
         Err(e) => {
@@ -353,13 +450,14 @@ fn phonebook_xml(names: &[(String, String)], yealink: bool) -> String {
 }
 
 /// Vendor settings for the phonebook and for keys that watch other numbers.
-fn extras(vendor: &str, host: Option<&str>, watches: &[String], names: &[(String, String)]) -> Vec<(String, String)> {
+/// `base` is where the phonebook is, such as `10.0.0.5:8080/provision`.
+fn extras(vendor: &str, base: Option<&str>, watches: &[String], names: &[(String, String)]) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     let mut set = |k: &str, v: &str| out.push((k.to_string(), v.to_string()));
     match vendor {
         "yealink" => {
-            if let Some(host) = host {
-                set("remote_phonebook.data.1.url", &format!("http://{host}/provision/yealink-phonebook.xml"));
+            if let Some(base) = base {
+                set("remote_phonebook.data.1.url", &format!("http://{base}/yealink-phonebook.xml"));
                 set("remote_phonebook.data.1.name", "Directory");
             }
             set("account.1.direct_pickup_code", "**");
@@ -377,10 +475,10 @@ fn extras(vendor: &str, host: Option<&str>, watches: &[String], names: &[(String
             }
         }
         "grandstream" => {
-            if let Some(host) = host {
+            if let Some(base) = base {
                 // Fetched over HTTP, as `phonebook.xml` under this path, and again every 12 hours.
                 set("P330", "1");
-                set("P331", &format!("{host}/provision"));
+                set("P331", base);
                 set("P332", "720");
             }
         }
@@ -866,12 +964,28 @@ mod tests {
         let book = phonebook_xml(&names, true);
         assert!(book.contains("<Name>Bo &amp; Co &lt;x&gt;</Name><Telephone>201</Telephone>"));
         assert!(phonebook_xml(&names, false).contains("<phonenumber>201</phonenumber>"));
-        let y = extras("yealink", Some("10.0.0.6:8080"), &["201".into(), "*701".into()], &names);
+        let y = extras("yealink", Some("10.0.0.6:8080/provision"), &["201".into(), "*701".into()], &names);
         let has = |k: &str, v: &str| y.iter().any(|(a, b)| a == k && b == v);
         assert!(has("linekey.2.value", "201") && has("linekey.3.label", "Park 1"));
         assert!(has("remote_phonebook.data.1.url", "http://10.0.0.6:8080/provision/yealink-phonebook.xml"));
-        let g = extras("grandstream", Some("10.0.0.6:8080"), &[], &names);
+        let g = extras("grandstream", Some("10.0.0.6:8080/provision"), &[], &names);
         assert_eq!(g[1], ("P331".to_string(), "10.0.0.6:8080/provision".to_string()));
+    }
+
+    #[test]
+    fn phones_are_told_how_to_connect() {
+        let plain = Connect { domain: None, proxy: "10.0.0.6".into(), port: 5060, tls_port: None };
+        assert!(plain.settings("yealink", None).is_empty() && plain.settings("grandstream", None).is_empty());
+        let c = Connect { domain: Some("acme.example".into()), tls_port: Some(5061), ..plain };
+        let has = |vendor, k: &str, v: &str| {
+            let all = c.settings(vendor, Some("10.0.0.6:8080"));
+            all.iter().rev().find(|(a, _)| a == k).is_some_and(|(_, b)| b == v)
+        };
+        assert!(has("yealink", "account.1.sip_server.1.address", "acme.example"));
+        assert!(has("yealink", "account.1.outbound_proxy.1.address", "10.0.0.6"));
+        assert!(has("yealink", "account.1.sip_server.1.transport_type", "2"));
+        assert!(has("yealink", "static.trusted_certificates.url", "http://10.0.0.6:8080/provision/authority.crt"));
+        assert!(has("grandstream", "P47", "acme.example") && has("grandstream", "P48", "10.0.0.6:5061"));
     }
 
     #[test]

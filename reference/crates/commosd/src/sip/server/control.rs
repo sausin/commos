@@ -9,10 +9,9 @@ use crate::control::routing::Outcome;
 use crate::media::{MediaCommand, MediaFact};
 
 impl SipServer {
-    /// Carry out the control plane's commands on the actual phones, forever.
-    pub async fn control_loop(self: Arc<Self>, mut commands: mpsc::UnboundedReceiver<MediaCommand>) {
-        tokio::spawn(self.clone().follow_mailboxes());
-        while let Some(cmd) = commands.recv().await {
+    /// Carry out a command of the control plane's on the actual phones.
+    pub(super) async fn carry_out(self: Arc<Self>, cmd: MediaCommand) {
+        {
             match cmd {
                 MediaCommand::Originate { tenant_id, call_id, from_ref, to_ref } => {
                     tokio::spawn(Box::pin(self.clone().click_to_call(tenant_id, call_id, from_ref, to_ref)));

@@ -2,7 +2,7 @@
 //!
 //! Every call runs on a task of its own ([`call`]) that owns the parties' audio and takes the caller
 //! from destination to destination — ring a phone, play a menu, wait in a queue — until somebody
-//! hangs up. The receive loop only parses a message and passes it to whoever it is for:
+//! hangs up. The [`Exchange`] receives messages and passes each to whoever it is for:
 //!
 //! - a response goes to the client transaction waiting for it ([`uac`]), found by Via branch;
 //! - a request within a call goes to that [`dialog::Dialog`], found by Call-ID, which answers it
@@ -38,7 +38,7 @@ use crate::control::voicemail::VoicemailService;
 use crate::store::Store;
 
 use super::message::{self, SipMessage};
-use super::transport::Responder;
+use super::transport::{Responder, Wire};
 use super::{sdes, srtp};
 
 mod auth; // digest auth: nonce issue/replay-guard + challenge
@@ -47,6 +47,7 @@ mod control; // calls placed and changed through the API
 mod conference; // conference rooms and announcements to a group
 mod dialog; // one party's signalling: identifiers, in-call requests, BYE
 mod dial; // ringing phones and trunks
+mod exchange; // several organisations sharing the SIP port
 mod features; // feature codes, call flows and calling rules
 mod handlers; // REGISTER, and requests within a call
 mod invite; // a new call arriving
@@ -67,6 +68,8 @@ mod voicemail; // leaving and listening to messages, message-waiting lamps
 use call::Event;
 use dialog::Dialog;
 
+pub use exchange::{domain_of, Exchange};
+
 /// Largest UDP SIP datagram we accept (the UDP ceiling; ample for INVITE+SDP).
 const MAX_DATAGRAM: usize = 65_535;
 
@@ -85,17 +88,8 @@ const INVITE_LIFETIME: Duration = Duration::from_secs(32);
 /// How long to try to get any other request answered.
 const NON_INVITE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Per-nonce replay-protection state: expiry plus the highest digest nonce-count (`nc`) we have
-/// already accepted for it. A captured, validly-signed request cannot be replayed because its
-/// `nc` is no longer strictly greater than what we have seen (or, for clients that send no
-/// `nc`, the nonce is consumed single-use on first success).
-#[derive(Clone, Copy)]
-struct NonceState {
-    exp: i64,
-    highest_nc: u32,
-}
-
 /// How this node behaves as a phone system. See the config options of the same names.
+#[derive(Clone)]
 pub struct Settings {
     /// IP phones reach us at: advertised in SDP, `Via` and `Contact`.
     pub media_ip: IpAddr,
@@ -131,6 +125,7 @@ pub struct Settings {
 }
 
 /// The rest of the platform, as the SIP server uses it.
+#[derive(Clone)]
 pub struct Services {
     pub registrations: RegistrationRegistry,
     pub routing: Routing,
@@ -146,8 +141,12 @@ pub struct Services {
     pub provisioning: Provisioning,
     pub phones: crate::control::phones::Phones,
     pub identities: crate::control::identities::Identities,
+    pub door: Arc<super::door::Door>,
+    /// For carriers that are reached over TLS.
+    pub tls: crate::tls::Client,
 }
 
+/// One organisation's phone system.
 pub struct SipServer {
     cfg: Settings,
     svc: Services,
@@ -163,8 +162,9 @@ pub struct SipServer {
     lines: Mutex<HashMap<String, u32>>,
     /// The gateways we are in touch with.
     trunks: Mutex<HashMap<Uuid, trunks::Watched>>,
-    /// Nonces we have issued → their replay-protection state. In-memory; a restart re-challenges.
-    nonces: Mutex<HashMap<String, NonceState>>,
+    /// Connections to carriers, by address as configured.
+    links: Mutex<HashMap<String, uac::Link>>,
+    nonces: auth::Nonces,
     /// Per-call counter that spreads calls over a hunt group's members.
     rotation: std::sync::atomic::AtomicUsize,
     zone: jiff::tz::TimeZone,
@@ -183,58 +183,16 @@ impl SipServer {
             calls: Mutex::default(),
             lines: Mutex::default(),
             trunks: Mutex::default(),
-            nonces: Mutex::default(),
+            links: Mutex::default(),
+            nonces: Default::default(),
             rotation: Default::default(),
             lamps: Default::default(),
         }
     }
 
-    /// Bind `bind` and serve SIP over UDP forever. Returns only if the socket cannot be bound.
-    /// Shared behind an [`Arc`] so the same server also drives the TLS ingress ([`super::tls`]).
-    pub async fn run(self: Arc<Self>, bind: SocketAddr) -> std::io::Result<()> {
-        self.serve(UdpSocket::bind(bind).await?).await
-    }
-
-    async fn serve(self: Arc<Self>, socket: UdpSocket) -> std::io::Result<()> {
-        let socket = Arc::new(socket);
-        if let Ok(local) = socket.local_addr() {
-            tracing::info!(addr = %local, "SIP signalling listening (UDP)");
-        }
-        let _ = self.udp.set(socket.clone());
-
-        let mut buf = vec![0u8; MAX_DATAGRAM];
-        loop {
-            let (len, src) = match socket.recv_from(&mut buf).await {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::debug!(error = %e, "SIP recv_from error; continuing");
-                    continue;
-                }
-            };
-            // On a task of its own, so one slow request (a digest lookup, a full disk) cannot hold
-            // up everybody else's.
-            let resp = Responder::Udp { socket: socket.clone(), dst: src };
-            let datagram = buf[..len].to_vec();
-            let server = self.clone();
-            tokio::spawn(async move {
-                if let Err(e) = server.handle(&resp, &datagram).await {
-                    tracing::debug!(error = %e, %src, "dropping SIP datagram");
-                }
-            });
-        }
-    }
-
-    /// Parse and dispatch one received SIP message, replying via `resp`. The same path serves a
-    /// UDP datagram and a message framed off a TLS stream ([`super::tls`]).
-    pub(crate) async fn handle(self: &Arc<Self>, resp: &Responder, bytes: &[u8]) -> std::io::Result<()> {
+    /// Deal with one received SIP message, replying via `resp`.
+    async fn dispatch(self: &Arc<Self>, resp: &Responder, msg: SipMessage) -> std::io::Result<()> {
         let src = resp.peer();
-        let msg = match message::parse(bytes) {
-            Ok(m) => m,
-            Err(e) => {
-                tracing::debug!(error = %e, %src, "unparseable SIP message");
-                return Ok(());
-            }
-        };
         let Some(method) = msg.method() else {
             self.on_response(resp, msg).await;
             return Ok(());
@@ -287,7 +245,8 @@ impl SipServer {
     fn contact(&self, user: &str, flow: &Responder) -> String {
         let addr = self.sip_addr(flow);
         let host = match flow {
-            Responder::Stream { .. } => format!("{};transport=tls", addr.ip()),
+            Responder::Stream { wire: Wire::Tls, .. } => format!("{};transport=tls", addr.ip()),
+            Responder::Stream { wire: Wire::Tcp, .. } => format!("{addr};transport=tcp"),
             Responder::Udp { .. } if addr.port() == 5060 => addr.ip().to_string(),
             Responder::Udp { .. } => addr.to_string(),
         };

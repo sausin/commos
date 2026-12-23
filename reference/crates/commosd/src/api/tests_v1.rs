@@ -29,7 +29,9 @@ fn state() -> AppState {
     let limits = policy::PolicyLimits { allow_international: false, max_concurrent_calls: None };
     let routing = routing::Routing::new(store.clone(), media, signal.clone(), limits, "1");
     let dir = std::env::temp_dir().join(format!("commos-api-{}", Uuid::now_v7()));
-    let blob: Arc<dyn crate::objectstore::ObjectStore> = Arc::new(crate::objectstore::LocalObjectStore::new(dir));
+    let data = dir.join("data").to_string_lossy().into_owned();
+    let data = data.as_str();
+    let blob: Arc<dyn crate::objectstore::ObjectStore> = Arc::new(crate::objectstore::LocalObjectStore::new(&dir));
     let objects = objects::ObjectService::new(blob.clone(), store.clone(), signal.clone());
     let registrations = registrations::RegistrationRegistry::new();
     let recent = crate::introspect::RecentEvents::new();
@@ -54,7 +56,7 @@ fn state() -> AppState {
         admin: AdminAuth::new(Some("secret".into())),
         media_ip: "127.0.0.1".parse().unwrap(),
         sip_port: 5060,
-        dial_table: Arc::new(dialtable::DialTable::new(s(), tenant)),
+        dial_tables: Arc::new(dialtable::DialTables::new(s())),
         ntp_server: None,
         timezone: None,
         phone_admin_password: None,
@@ -64,6 +66,23 @@ fn state() -> AppState {
         audit: audit::Audit::new(s(), routing.clone()),
         automations: automations::Automations::new(s(), routing.clone(), None),
         phones: phones::Phones::new(s(), routing.clone(), registrations.clone()),
+        door: Default::default(),
+        certificates: certificates::Certificates::new(data, tenant, vec!["pbx.example".into()], None, s(), routing.clone()),
+        backups: backup::Backups::new(
+            backup::Settings {
+                data_dir: data.into(),
+                dir: format!("{data}/backups").into(),
+                config: None,
+                password: None,
+                keep: 7,
+                recordings: false,
+            },
+            s(),
+            tenant,
+        ),
+        restart: Default::default(),
+        phone_encryption: false,
+        sips_port: None,
         secret_refs: Arc::new([("admin password".into(), "env://NOT_THERE".into())]),
         registrations,
         routing,
@@ -75,15 +94,18 @@ fn state() -> AppState {
     }
 }
 
+#[derive(Clone)]
 struct Client {
     app: Router,
     token: String,
+    /// The organisation an administrator is looking after, if not their own.
+    acts_for: Option<String>,
 }
 
 impl Client {
     /// Somebody logged in as the administrator.
     async fn admin(st: &AppState) -> Client {
-        let c = Client { app: super::router(st.clone()), token: String::new() };
+        let c = Client { app: super::router(st.clone()), token: String::new(), acts_for: None };
         let (status, said) = c.send(Method::POST, "/admin/login", Some(json!({"password": "secret"}))).await;
         assert_eq!(status, StatusCode::OK);
         let token = format!("admin:{}", said["token"].as_str().unwrap().trim_start_matches("admin:"));
@@ -99,11 +121,14 @@ impl Client {
         let mut mac = Hmac::<sha2::Sha256>::new_from_slice(KEY).unwrap();
         mac.update(signed.as_bytes());
         let token = format!("{signed}.{}", b64(&mac.finalize().into_bytes()));
-        Client { app: super::router(st.clone()), token }
+        Client { app: super::router(st.clone()), token, acts_for: None }
     }
 
     async fn raw(&self, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Vec<u8>) {
         let mut req = Request::builder().method(method).uri(path).header("authorization", format!("Bearer {}", self.token));
+        if let Some(org) = &self.acts_for {
+            req = req.header(super::admin::ACT_FOR, org);
+        }
         if body.is_some() {
             req = req.header("content-type", "application/json");
         }
@@ -306,4 +331,93 @@ async fn an_automation_that_could_not_work_is_refused() {
     }
     assert_eq!(jobs, 1);
     drop(stop);
+}
+
+#[tokio::test]
+async fn several_organisations_on_one_box() {
+    let st = state();
+    let admin = Client::admin(&st).await;
+    let new = |name: &str, slug: &str, domain: &str| json!({"name": name, "slug": slug, "settings": {"sip_domain": domain}});
+    let acme = admin.post("/v1/organisations", new("Acme", "acme", "acme.example")).await;
+    assert_eq!(acme["id"], acme["tenant_id"]);
+    for (body, status) in [
+        (new("Other", "acme", "other.example"), 409),
+        (new("Other", "other", "ACME.example"), 409),
+        (new("Other", "other", "10.0.0.1"), 400),
+        (new("Other", "not a name", "other.example"), 400),
+    ] {
+        assert_eq!(admin.status(Method::POST, "/v1/organisations", Some(body.clone())).await, status, "{body}");
+    }
+    assert_eq!(admin.get("/v1/organisations").await["items"].as_array().unwrap().len(), 2);
+
+    let path = format!("/v1/organisations/{}", id(&acme));
+    assert_eq!(admin.status(Method::PATCH, &path, Some(json!({"name": "Acme Ltd"}))).await, 200);
+    assert_eq!(admin.status(Method::PATCH, &format!("/v1/organisations/{}", Uuid::now_v7()), Some(json!({"name": "X"}))).await, 404);
+
+    // What one has, the other does not see.
+    let there = Client { acts_for: Some(id(&acme).into()), ..admin.clone() };
+    there.post("/v1/departments", json!({"name": "Sales"})).await;
+    assert_eq!(there.get("/v1/departments").await["items"].as_array().unwrap().len(), 1);
+    assert!(admin.get("/v1/departments").await["items"].as_array().unwrap().is_empty());
+
+    // Nor can somebody without the box's password pretend.
+    let user = admin.post("/v1/users", json!({"display_name": "Ada"})).await;
+    admin.post(&format!("/v1/users/{}:activate", id(&user)), json!({})).await;
+    for capability in ["iam.manage", "system.manage"] {
+        admin.post(&format!("/v1/users/{}:grant", id(&user)), json!({"capability": capability})).await;
+    }
+    let ada = Client { acts_for: Some(id(&acme).into()), ..Client::token(&st, Some(id(&user))) };
+    assert!(ada.get("/v1/departments").await["items"].as_array().unwrap().is_empty());
+    assert_eq!(ada.get("/v1/organisations").await["items"].as_array().unwrap().len(), 1);
+    for path in ["/v1/backups", "/v1/blocked-addresses"] {
+        assert_eq!(ada.status(Method::GET, path, None).await, 403, "{path}");
+    }
+    assert_eq!(ada.status(Method::POST, "/v1/organisations", Some(new("X", "x", "x.example"))).await, 403);
+
+    assert_eq!(admin.status(Method::DELETE, &format!("/v1/organisations/{ADMIN_DEV_TENANT}"), None).await, 400);
+    assert_eq!(admin.status(Method::DELETE, &path, None).await, 204);
+    assert_eq!(admin.status(Method::DELETE, &path, None).await, 404);
+}
+
+#[cfg(feature = "tls")]
+#[tokio::test]
+async fn certificates_come_and_go() {
+    let st = state();
+    let admin = Client::admin(&st).await;
+    assert_eq!(admin.status(Method::GET, "/v1/certificates/authority", None).await, 404);
+    let c = admin.post("/v1/certificates", json!({"subject": "door.example", "days": 90})).await;
+    assert_eq!((&c["names"], &c["state"]), (&json!(["door.example"]), &json!("ACTIVE")));
+    let key = c["key_ref"].as_str().unwrap().strip_prefix("file://").unwrap().to_string();
+    assert!(std::fs::read_to_string(&key).unwrap().contains("PRIVATE KEY"));
+    assert!(!c.to_string().contains("PRIVATE KEY"));
+    let (status, pem) = admin.raw(Method::GET, "/v1/certificates/authority", None).await;
+    assert!(status.is_success() && pem.starts_with(b"-----BEGIN CERTIFICATE"));
+
+    let path = format!("/v1/certificates/{}", id(&c));
+    let renewed = admin.post(&format!("{path}:renew"), json!({})).await;
+    assert_ne!(renewed["serial"], c["serial"]);
+    let revoked = admin.post(&format!("{path}:revoke"), json!({"reason": "lost"})).await;
+    assert_eq!(revoked["state"], "REVOKED");
+    assert!(!std::path::Path::new(&key).exists());
+    assert_eq!(admin.status(Method::POST, &format!("{path}:renew"), Some(json!({}))).await, 400);
+    assert_eq!(admin.status(Method::POST, "/v1/certificates", Some(json!({"subject": "a b", "names": ["a b"]}))).await, 400);
+}
+
+#[tokio::test]
+async fn blocked_addresses_can_be_let_back_in() {
+    let st = state();
+    let admin = Client::admin(&st).await;
+    let who = "203.0.113.9".parse().unwrap();
+    for _ in 0..10 {
+        assert!(st.door.may_speak(who));
+        st.door.wrong(who);
+    }
+    assert!(!st.door.may_speak(who));
+    assert_eq!(admin.get("/v1/blocked-addresses").await["items"][0]["address"], "203.0.113.9");
+    assert_eq!(admin.status(Method::DELETE, "/v1/blocked-addresses/203.0.113.9", None).await, 204);
+    assert_eq!(admin.status(Method::DELETE, "/v1/blocked-addresses/203.0.113.9", None).await, 404);
+    assert!(st.door.may_speak(who));
+
+    // This one keeps nothing on disk.
+    assert_eq!(admin.status(Method::POST, "/v1/backups", None).await, 409);
 }

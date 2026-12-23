@@ -11,6 +11,8 @@ use crate::api::auth::{AuthConfig, HasAuthConfig};
 use crate::bus::EventBus;
 use crate::control::agents::AgentRegistry;
 use crate::control::audit::Audit;
+use crate::control::backup::Backups;
+use crate::control::certificates::Certificates;
 use crate::control::automations::Automations;
 use crate::control::callflow::CallFlowService;
 use crate::control::identities::Identities;
@@ -31,6 +33,25 @@ use crate::control::webhooks::WebhookService;
 use crate::introspect::RecentEvents;
 use crate::metrics::Metrics;
 use crate::store::Store;
+
+/// Asks the program to stop, once it has finished what it is doing, and start again.
+#[derive(Clone, Default)]
+pub struct Restart(Arc<(AtomicBool, tokio::sync::Notify)>);
+
+impl Restart {
+    pub fn request(&self) {
+        self.0 .0.store(true, Ordering::SeqCst);
+        self.0 .1.notify_one();
+    }
+
+    pub fn is_requested(&self) -> bool {
+        self.0 .0.load(Ordering::SeqCst)
+    }
+
+    pub async fn requested(&self) {
+        self.0 .1.notified().await;
+    }
+}
 
 /// Cheap-to-clone application state (all fields are `Arc`/handles).
 #[derive(Clone)]
@@ -72,8 +93,8 @@ pub struct AppState {
     /// SIP registrar address advertised to phones (for auto-provisioning configs).
     pub media_ip: std::net::IpAddr,
     pub sip_port: u16,
-    /// The SIP plane's copy of the routing configuration, dropped when the API changes anything.
-    pub dial_table: Arc<crate::control::dialtable::DialTable>,
+    /// The SIP plane's copies of the routing configuration, dropped when the API changes anything.
+    pub dial_tables: Arc<crate::control::dialtable::DialTables>,
     /// NTP time server written into provisioned phone configs. `None` → phones are pointed at
     /// the CommOS host (`media_ip`); set to a dedicated internal NTP appliance to override.
     pub ntp_server: Option<String>,
@@ -98,6 +119,14 @@ pub struct AppState {
     pub automations: Automations,
     /// Which phone is which extension's.
     pub phones: Phones,
+    /// Who is kept from talking to the SIP port.
+    pub door: Arc<crate::sip::door::Door>,
+    pub certificates: Certificates,
+    pub backups: Backups,
+    pub restart: Restart,
+    /// Give phones settings that encrypt their calls, if this box takes encrypted connections.
+    pub phone_encryption: bool,
+    pub sips_port: Option<u16>,
     /// What each secret in the configuration is for, and where it is kept.
     pub secret_refs: Arc<[(String, String)]>,
     pub bus: EventBus,
@@ -131,5 +160,12 @@ impl HasAuthConfig for AppState {
 impl HasAdminAuth for AppState {
     fn admin_auth(&self) -> &AdminAuth {
         &self.admin
+    }
+}
+
+impl AppState {
+    /// Tenant of the box's owner.
+    pub fn owner(&self) -> commos_core::common::Uuid {
+        commos_core::common::Uuid::parse(crate::api::admin::ADMIN_DEV_TENANT).expect("valid UUIDv7")
     }
 }

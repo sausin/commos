@@ -35,6 +35,13 @@ const TOKEN: &str = "line";
 impl SipServer {
     /// Look after every gateway, forever, as they are added, changed and removed.
     pub async fn watch_trunks(self: Arc<Self>) {
+        // Started just before the socket they are reached through is there.
+        for _ in 0..100 {
+            if self.udp.get().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         loop {
             let table = self.svc.table.get().await;
             let mut wanted = HashMap::new();
@@ -43,6 +50,7 @@ impl SipServer {
                     wanted.insert(gw.base.id, (address, table.trunk_of(gw).filter(|t| t.registers()).and_then(|t| t.credentials())));
                 }
             }
+            self.links.lock().expect("links").retain(|a, _| wanted.values().any(|(w, _)| w == a));
             {
                 let mut watched = self.trunks.lock().expect("trunks");
                 watched.retain(|id, w| {
@@ -61,8 +69,15 @@ impl SipServer {
                     });
                 }
             }
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            // Cheap: the table is only read again when it has changed.
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
+    }
+
+    /// Leave all of them alone.
+    pub(super) fn forget_trunks(&self) {
+        self.trunks.lock().expect("trunks").drain().for_each(|(_, w)| w.task.abort());
+        self.links.lock().expect("links").clear();
     }
 
     async fn watch(self: Arc<Self>, id: Uuid, (address, login): (String, Option<(String, String)>), token: String) {
@@ -73,15 +88,10 @@ impl SipServer {
         let mut missed = 0u32;
         let mut status = LineStatus::default();
         loop {
-            let flow = match resolve_contact_addr(&address).await {
-                Some(addr) => {
-                    if let Some(w) = self.trunks.lock().expect("trunks").get_mut(&id) {
-                        w.addrs = vec![addr];
-                    }
-                    self.udp_to(addr)
-                }
-                None => None,
-            };
+            let flow = self.flow_to(&address).await;
+            if let (Some(flow), Some(w)) = (&flow, self.trunks.lock().expect("trunks").get_mut(&id)) {
+                w.addrs = vec![flow.peer()];
+            }
             let mut answered = false;
             if let Some(flow) = &flow {
                 match &login {
@@ -105,7 +115,7 @@ impl SipServer {
                 _ => false,
             };
             status.problem = match (&flow, status.answering) {
-                (None, _) => Some(format!("the address {address} cannot be found")),
+                (None, _) => Some(format!("{address} cannot be reached; is the address right?")),
                 (_, false) => Some(format!("{address} is not answering")),
                 _ => None,
             };
@@ -226,6 +236,12 @@ impl SipServer {
                         *a == src || (a.ip() == src.ip() && !crate::net::is_trusted_ip(&a.ip()))
                     })
         })
+    }
+
+    /// Whether one of our carriers is at `ip`.
+    pub(super) fn has_carrier_at(&self, ip: IpAddr) -> bool {
+        self.trunks.lock().expect("trunks").values().any(|w| w.addrs.iter().any(|a| a.ip() == ip))
+            || self.svc.table.last().trunks.iter().flat_map(|t| t.accept_from()).any(|r| crate::net::in_range(&ip, r))
     }
 
     /// Which of our numbers a carrier's call is for: they put it in different places.

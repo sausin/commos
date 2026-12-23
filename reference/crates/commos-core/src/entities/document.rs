@@ -98,6 +98,10 @@ states! {
     PluginState { Installed, Enabled, Disabled, Failed, Uninstalled }
     /// Where an [`Identity`] is in its life.
     IdentityState { Requested, Authenticated, Active, Expired, Revoked }
+    /// Whether a [`Certificate`] is still good.
+    CertificateState { Active, Revoked }
+    /// Who a [`Certificate`] is for.
+    CertificatePurpose { Server, Device, Service }
     /// How sure an [`Identity`] is.
     AssuranceLevel { Low, Medium, High }
 }
@@ -208,6 +212,24 @@ documents! {
         region: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         settings: Option<Free>,
+    }
+    /// A certificate the platform's own authority has issued. Its private key is never part of it.
+    Certificate in "certificates" {
+        subject: String,
+        #[serde(default)]
+        names: Vec<String>,
+        #[serde(default)]
+        purpose: CertificatePurpose,
+        #[serde(default)]
+        state: CertificateState,
+        serial: String,
+        fingerprint: String,
+        not_before: Timestamp,
+        not_after: Timestamp,
+        /// Where its key is kept.
+        key_ref: String,
+        /// The certificate and its authority's, PEM.
+        chain: String,
     }
     /// A record of an extension to the platform.
     Plugin in "plugins" {

@@ -83,9 +83,9 @@ pub struct CallFlowStatus {
 }
 
 /// `GET /v1/call-flow-status`: which opening hours are open right now.
-pub async fn call_flow_status(State(st): State<AppState>, _t: TenantContext) -> Json<serde_json::Value> {
+pub async fn call_flow_status(State(st): State<AppState>, t: TenantContext) -> Json<serde_json::Value> {
     use crate::control::flow::{default_zone, Node};
-    let table = st.dial_table.get().await;
+    let table = st.dial_tables.of(t.tenant_id).get().await;
     let zone = default_zone(st.timezone.as_deref());
     let now = jiff::Timestamp::now();
     let items: Vec<_> = table

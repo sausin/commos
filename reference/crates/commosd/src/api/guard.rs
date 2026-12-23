@@ -55,6 +55,8 @@ fn capability(method: &Method, path: &[&str]) -> Option<&'static str> {
         ("audit", _) => "audit.view",
         ("secrets", _) => "secrets.manage",
         ("certificates", _) => "certs.manage",
+        // The box's own affairs, which no organisation on it can be given a say in.
+        ("backups" | "blocked-addresses" | "system", _) => "system.manage",
         _ => return None,
     })
 }
@@ -74,7 +76,8 @@ fn action(method: &Method, path: &[&str], one: bool) -> String {
         _ => {
             let verb = match *method {
                 Method::DELETE => "delete",
-                Method::PATCH | Method::PUT => "change",
+                Method::PATCH => "change",
+                Method::PUT => "replace",
                 _ => "create",
             };
             (path.join("."), verb.to_string())

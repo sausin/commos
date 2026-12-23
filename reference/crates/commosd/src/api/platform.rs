@@ -9,7 +9,7 @@ use axum::{Json, Router};
 use commos_core::common::{Currency, EntityBase, Timestamp, Uuid};
 use commos_core::entities::device::Device;
 use commos_core::entities::document::{
-    AIJob, AIJobStatus, AuditEntry, AuthMethod, Identity, Organisation, Plugin, PluginState, SecretReference,
+    AIJob, AIJobStatus, AuditEntry, AuthMethod, Document, Identity, Organisation, Plugin, PluginState, SecretReference,
 };
 use commos_core::entities::object::ObjectKind;
 use commos_core::entities::user::User;
@@ -37,8 +37,8 @@ const SESSION: Duration = Duration::from_secs(8 * 3600);
 
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/organisations", get(organisations))
-        .route("/organisations/:id", get(organisation).patch(change_organisation))
+        .route("/organisations", get(organisations).post(add_organisation))
+        .route("/organisations/:id", get(organisation).patch(change_organisation).delete(remove_organisation))
         .route("/users/:id/grant", post(grant))
         .route("/users/:id/revoke", post(revoke))
         .route("/users/:id/pin", get(has_pin).put(set_pin).delete(clear_pin))
@@ -83,8 +83,68 @@ async fn own(st: &AppState, tenant: Uuid) -> Result<Organisation, Problem> {
     Ok(new)
 }
 
-async fn organisations(State(st): State<AppState>, t: TenantContext) -> Result<Json<Value>, Problem> {
-    Ok(Json(json!({ "items": [own(&st, t.tenant_id).await?], "next_cursor": null })))
+/// The tenant's own; for whoever runs this box, everybody's who shares it.
+async fn organisations(State(st): State<AppState>, t: TenantContext, a: Option<AdminContext>) -> Result<Json<Value>, Problem> {
+    let own = own(&st, t.tenant_id).await?;
+    let items = match a.is_some_and(|a| a.owns_the_box().is_ok()) {
+        true => st.store.organisations().await.map_err(failed)?,
+        false => vec![own],
+    };
+    Ok(Json(json!({ "items": items, "next_cursor": null })))
+}
+
+/// Let another organisation use this box, with extensions, lines and everything else of its own.
+async fn add_organisation(
+    State(st): State<AppState>,
+    a: AdminContext,
+    Json(fields): Json<Map<String, Value>>,
+) -> Result<impl IntoResponse, Problem> {
+    a.owns_the_box()?;
+    own(&st, a.tenant_id).await?;
+    let id = Uuid::now_v7();
+    let base = EntityBase { id, ..EntityBase::new(id) };
+    let mut fields = fields;
+    fields.entry("default_currency").or_insert(json!(own(&st, a.tenant_id).await?.default_currency));
+    let new: Organisation = documents::build(&st, &base, fields)?;
+    apart(&st, &new).await?;
+    save(&st, &new).await?;
+    Ok((StatusCode::CREATED, Json(new)))
+}
+
+/// Phones say who they belong to by name, so no two may have the same one.
+async fn apart(st: &AppState, new: &Organisation) -> Result<(), Problem> {
+    let domain = crate::sip::server::domain_of(new);
+    let odd = |d: &String| !d.contains('.') || !d.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.') || d.parse::<std::net::IpAddr>().is_ok();
+    if domain.as_ref().is_some_and(odd) {
+        return Err(Problem::bad_request("sip_domain must be a name such as acme.example.com"));
+    }
+    // Without a domain, the short name is part of one.
+    if new.slug.is_empty() || !new.slug.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
+        return Err(Problem::bad_request("slug must be lower-case letters, digits and hyphens"));
+    }
+    for o in st.store.organisations().await.map_err(failed)?.iter().filter(|o| o.base.id != new.base.id) {
+        if o.slug == new.slug || (domain.is_some() && crate::sip::server::domain_of(o) == domain) {
+            let why = format!("{} already goes by that name", o.name);
+            return Err(Problem::new(StatusCode::CONFLICT, "conflict", why));
+        }
+    }
+    Ok(())
+}
+
+async fn remove_organisation(State(st): State<AppState>, a: AdminContext, Path(id): Path<String>) -> Result<StatusCode, Problem> {
+    a.owns_the_box()?;
+    let id = id_of(&id)?;
+    if id.to_string() == super::admin::ADMIN_DEV_TENANT {
+        return Err(Problem::bad_request("this box cannot do without its own organisation"));
+    }
+    if !st.store.list_extensions(id, 1, None).await.map_err(failed)?.items.is_empty() {
+        let why = "it still has extensions; delete those first";
+        return Err(Problem::new(StatusCode::CONFLICT, "conflict", why));
+    }
+    match st.store.delete_document(Organisation::TABLE, id, id).await.map_err(failed)? {
+        true => Ok(StatusCode::NO_CONTENT),
+        false => Err(Problem::not_found("no such organisation")),
+    }
 }
 
 async fn organisation(State(st): State<AppState>, t: TenantContext, Path(id): Path<String>) -> Result<Json<Organisation>, Problem> {
@@ -97,12 +157,24 @@ async fn organisation(State(st): State<AppState>, t: TenantContext, Path(id): Pa
 
 async fn change_organisation(
     state: State<AppState>,
-    admin: AdminContext,
+    mut admin: AdminContext,
     id: Path<String>,
     headers: axum::http::HeaderMap,
     changes: Json<Map<String, Value>>,
 ) -> Result<impl IntoResponse, Problem> {
-    own(&state, admin.tenant_id).await?;
+    let mut now = own(&state, admin.tenant_id).await?;
+    if admin.owns_the_box().is_ok() {
+        admin.tenant_id = id_of(&id)?;
+        now = load(&state, admin.tenant_id, &id).await?;
+    }
+    let mut then = serde_json::to_value(&now).map_err(|e| Problem::internal(e.to_string()))?;
+    for (k, v) in changes.iter() {
+        then[k] = v.clone();
+    }
+    // Whatever else is wrong with it is said below.
+    if let Ok(then) = serde_json::from_value(then) {
+        apart(&state, &then).await?;
+    }
     documents::change::<Organisation>(state, admin, id, headers, changes).await
 }
 

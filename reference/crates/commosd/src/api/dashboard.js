@@ -17,10 +17,17 @@ function h(tag, attrs, ...kids) {
   return n;
 }
 
+/** The organisation being looked after, or "" for the box's owner's own. */
+let org = sessionStorage.getItem("org") || "";
+// What is about the box, whichever organisation is being looked after.
+const BOX = /^\/(backups|blocked-addresses|certificates|organisations)\b/;
+
 async function api(method, path, body, type) {
   // The console's own addresses take the login the browser already has; the API takes our session.
   const console_ = path.startsWith("/_") || path === "/info";
-  const headers = console_ ? {} : { Authorization: "Bearer " + TOKEN };
+  const as = BOX.test(path) ? "" : org;
+  const headers = console_ ? {} : { Authorization: "Bearer " + (as && TOKEN.startsWith("tenant:") ? "tenant:" + as : TOKEN) };
+  if (as && !console_) headers["X-Commos-Tenant"] = as;
   if (body !== undefined) headers["Content-Type"] = type || "application/json";
   const r = await fetch(console_ ? path : "/v1" + path, {
     method, headers, body: body === undefined ? undefined : type ? body : JSON.stringify(body),
@@ -51,7 +58,7 @@ const SOURCES = {
   extensions: "/extensions", routes: "/routes", devices: "/devices", groups: "/ring-groups", queues: "/queues",
   menus: "/ivrs", forwardings: "/forwardings", carriers: "/carriers", gateways: "/gateways", lineStatus: "/gateway-status", trunks: "/trunks",
   dids: "/dids", registrations: "/registrations", flows: "/call-flows", flowStatus: "/call-flow-status", policies: "/policies", parked: "/parked-calls", rooms: "/conferences",
-  users: "/users", automations: "/automations",
+  users: "/users", automations: "/automations", organisations: "/organisations",
 };
 async function need(...names) {
   await Promise.all(names.map(async (n) => {
@@ -81,6 +88,13 @@ function button(label, act, cls) {
   } }, label);
   return b;
 }
+/** Give the browser a file to keep. */
+function keep(blob, name) {
+  const url = URL.createObjectURL(blob);
+  h("a", { href: url, download: name }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+const size = (n) => n < 1e6 ? Math.max(1, Math.round(n / 1e3)) + " KB" : n < 1e9 ? (n / 1e6).toFixed(1) + " MB" : (n / 1e9).toFixed(1) + " GB";
 /** A button that only opens something. */
 const opens = (label, act, cls) => h("button", { type: "button", cls, onclick: () => Promise.resolve(act()).catch((e) => toast(e.message, true)) }, label);
 const removes = (what, act) => button("Delete", async () => {
@@ -281,9 +295,7 @@ function downloadCalls() {
     end.setDate(end.getDate() + 1);
     if (!(start < end)) throw new Error("The first day must come before the last.");
     const made = await api("POST", "/billing/exports", { from: start.toISOString(), to: end.toISOString(), ...(who.value && { extension: who.value }) });
-    const url = URL.createObjectURL(await api("GET", `/objects/${made.object_id}/content`));
-    h("a", { href: url, download: `calls ${from.value} to ${to.value}.csv` }).click();
-    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    keep(await api("GET", `/objects/${made.object_id}/content`), `calls ${from.value} to ${to.value}.csv`);
     return "Downloaded";
   }, "Download");
 }
@@ -419,7 +431,7 @@ function editForwarding(e) {
 async function showLogin(e) {
   const c = await api("GET", `/extensions/${e.id}/sip-credential`);
   form("Connect a phone or app as " + extName(e.number), "Enter these in the phone's SIP account settings. Keep the password private: it lets a phone make calls as this extension.",
-    [h("div", { cls: "kv" }, [["Server", c.server], ["Username", c.username], ["Password", c.password]].flatMap(([k, v]) => [h("span", null, k), h("code", null, v)]))]);
+    [h("div", { cls: "kv" }, [["Server", c.server], ...(c.outbound_proxy ? [["Outbound proxy", c.outbound_proxy]] : []), ["Username", c.username], ["Password", c.password]].flatMap(([k, v]) => [h("span", null, k), h("code", null, v)]))]);
 }
 
 /** People with a PIN, who can say who they are on any phone. */
@@ -708,13 +720,16 @@ async function answeringTab() {
 function editLine(c) {
   const gw = c && D.gateways.find((g) => g.carrier_id === c.id), trunk = c && D.trunks.find((t) => t.carrier_id === c.id);
   const a = (trunk && trunk.auth) || {};
-  const name = text(c && c.name, { required: true, placeholder: "My phone company" }), server = text(gw && gw.address, { required: true, placeholder: "sip.example.com" });
+  const name = text(c && c.name, { required: true, placeholder: "My phone company" }), given = gw ? gw.address : "";
+  const server = text(given.replace(/^sips?:/i, "").split(";")[0], { required: true, placeholder: "sip.example.com" });
+  const wire = choice(/^sips:|transport=tls/i.test(given) ? "tls" : /transport=tcp/i.test(given) ? "tcp" : "", [["", "The usual way (UDP)"], ["tcp", "TCP"], ["tls", "Encrypted (TLS)"]]);
   const userName = text(a.username, { autocomplete: "off" }), pass = text("", { type: "password", autocomplete: "new-password", placeholder: a.username ? "unchanged" : "" });
   const callerId = text(a.caller_id, { type: "tel", placeholder: "+14155550100" }), from = text(a.accept_from, { placeholder: "203.0.113.0/24, 198.51.100.7" });
   const account = tick("Always send our username as the caller", a.from === "account");
   form(c ? "Edit outside line" : "Add an outside line", "Your phone company (SIP provider) gives you these.", [
-    field("Name", name), field("Server", server, "Add :port if it is not 5060."), field("Username", userName, "Leave empty if they know you by your address."), field("Password", pass),
-    h("details", { open: !!(a.caller_id || a.accept_from || a.from) }, h("summary", null, "More options"),
+    field("Name", name), field("Server", server, "Add :port if they gave you one."), field("Username", userName, "Leave empty if they know you by your address."), field("Password", pass),
+    h("details", { open: !!(a.caller_id || a.accept_from || a.from || wire.value) }, h("summary", null, "More options"),
+      field("Connection", wire, "Choose encrypted if your phone company offers it: nobody on the way can then listen in or see who is called."),
       field("Number to show when calling out", callerId, "For people who have no outside number of their own."),
       field("They also call from", from, "Other addresses of theirs, if calls to your numbers do not arrive."),
       h("div", { cls: "field" }, account, h("div", { cls: "help" }, "Some companies refuse calls without it."))),
@@ -724,7 +739,7 @@ function editLine(c) {
     if (!u && pass.value) throw new Error("Give the username too.");
     const auth = { username: u || null, caller_id: callerId.value.replace(/[^\d+]/g, "") || null, accept_from: from.value.trim() || null, from: account.box.checked ? "account" : null };
     if (pass.value || !u) auth.password = pass.value || null;
-    const address = server.value.trim();
+    const plain = server.value.trim().replace(/^sips?:/i, "").split(";")[0], address = wire.value ? `sip:${plain};transport=${wire.value}` : plain;
     if (c) {
       await api("PATCH", "/carriers/" + c.id, { name: name.value });
       await (trunk ? api("PATCH", "/trunks/" + trunk.id, { auth }) : api("POST", "/trunks", { carrier_id: c.id, auth }));
@@ -867,7 +882,7 @@ function editAlert(a) {
   const to = text(a && (a.action.to || a.action.url), { required: true }), whichField = field("Which phone", which), toField = field("To", to);
   const draw = () => {
     whichField.hidden = when.value !== "phone";
-    to.placeholder = how.value === "email" ? "you@example.com" : "http://…";
+    to.placeholder = how.value === "email" ? "you@example.com" : "https://…";
     toField.querySelector("label").textContent = how.value === "email" ? "To" : "Web address to send it to";
   };
   when.addEventListener("change", draw); how.addEventListener("change", draw); draw();
@@ -889,10 +904,10 @@ function alertRow(a) {
   ] });
 }
 
-const THINGS = { extensions: "extension", "ring-groups": "group", queues: "queue", ivrs: "menu", "call-flows": "opening hours", conferences: "conference", forwardings: "forwarding", carriers: "outside line", gateways: "outside line's server", trunks: "outside line's settings", dids: "phone number", policies: "calling rule", users: "person", devices: "phone", automations: "alert", objects: "file", webhooks: "webhook", calls: "call", routes: "route" };
-const DID = { create: "added", change: "changed", delete: "deleted", hangup: "ended", "check-out": "checked out", activate: "made active", deactivate: "deleted", pin: "given a new PIN or none" };
+const THINGS = { extensions: "extension", "ring-groups": "group", queues: "queue", ivrs: "menu", "call-flows": "opening hours", conferences: "conference", forwardings: "forwarding", carriers: "outside line", gateways: "outside line's server", trunks: "outside line's settings", dids: "phone number", policies: "calling rule", users: "person", devices: "phone", automations: "alert", objects: "file", webhooks: "webhook", calls: "call", routes: "route", backups: "backup", "blocked-addresses": "blocked address", certificates: "certificate", organisations: "organisation" };
+const DID = { create: "added", change: "changed", delete: "deleted", hangup: "ended", "check-out": "checked out", activate: "made active", deactivate: "deleted", replace: "uploaded", restore: "restored", renew: "renewed", revoke: "withdrawn", pin: "given a new PIN or none" };
 function deedRow(d) {
-  const about = d.target_name || (D.users.find((u) => "users/" + u.id === d.target_ref) || {}).display_name, cut = d.action.lastIndexOf("."), thing = d.action.slice(0, cut), verb = d.action.slice(cut + 1);
+  const about = d.action.startsWith("backups.") ? "" : d.target_name || (D.users.find((u) => "users/" + u.id === d.target_ref) || {}).display_name, cut = d.action.lastIndexOf("."), thing = d.action.slice(0, cut), verb = d.action.slice(cut + 1);
   const title = d.action === "admin.login" ? "Signed in" : d.action === "admin.login-refused" ? "Wrong administrator password"
     : d.action === "billing.exports.create" ? "Downloaded the list of calls"
     : ((THINGS[thing] || thing) + " " + (about ? "“" + (thing === "calls" ? user(about) : about) + "” " : "") + (DID[verb] || verb.replace(/-/g, " "))).replace(/^./, (c) => c.toUpperCase());
@@ -900,14 +915,111 @@ function deedRow(d) {
   return row({ title, sub: time(d.at) + " · " + (person || { admin: "Administrator", service: "Another program" }[who] || who) + (ip ? " · from " + ip : ""), badges: verb === "login-refused" && badge("Refused", "err") });
 }
 
+// ---- System ----------------------------------------------------------------------------------
+
+function restoreBackup(b) {
+  const pass = text("", { type: "password", autocomplete: "off", placeholder: "the one in this system's settings" });
+  form("Restore the backup of " + time(b.made_at), "Everything goes back to how it was then: phones, people, menus, messages and settings. Calls end, and the phone system is away for about ten seconds. What is replaced is kept on the box, in the folder “before-restore”.",
+    [b.encrypted && field("Password", pass, "Only needed if it was made with another password.")], async () => {
+      await api("POST", `/backups/${b.name}/restore`, { password: pass.value || null });
+      waitForIt();
+      return "Restoring…";
+    }, "Restore");
+}
+/** After a restart: come back when the system does. */
+async function waitForIt() {
+  const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+  const started = () => fetch("/info").then((r) => r.json()).then((i) => i.started_at).catch(() => null);
+  const before = await started();
+  for (let i = 0; i < 120; i++) {
+    await pause(1000);
+    const now = await started();
+    if (now && now !== before) return void location.reload();
+  }
+  toast("It has not come back. Look at the box itself.", true);
+}
+async function uploadBackup() {
+  const file = h("input", { type: "file", accept: ".gz,.enc" });
+  form("Bring in a backup", "One you downloaded earlier, from this box or another. Nothing changes until you restore it.", [field("File", file)], async () => {
+    if (!file.files[0]) throw new Error("Choose a file.");
+    await api("PUT", "/backups", file.files[0], "application/octet-stream");
+    return "Uploaded";
+  }, "Upload");
+}
+function backUp() {
+  const recordings = tick("With call recordings");
+  form("Back up now", "Calls go on as usual.", [recordings, h("div", { cls: "help hint" }, "Recordings can make it very large.")], async () => {
+    await api("POST", "/backups", { recordings: recordings.box.checked });
+    return "Backed up";
+  }, "Back up");
+}
+const backupRow = (b) => row({
+  title: time(b.made_at), sub: [b.automatic ? "Nightly" : b.name.includes("uploaded") ? "Uploaded" : "Made by hand", size(b.size)].join(" · "), badges: b.encrypted && badge("Encrypted", "ok"),
+  acts: [button("Download", async () => { keep(await api("GET", `/backups/${b.name}/content`), b.name); return "Downloaded"; }), opens("Restore", () => restoreBackup(b)), removes("the backup of " + time(b.made_at), () => api("DELETE", "/backups/" + b.name))],
+});
+
+function editOrganisation(o) {
+  const name = text(o && o.name, { required: true, placeholder: "Acme" }), domain = text(o && (o.settings || {}).sip_domain, { placeholder: "phones.acme.example" });
+  form(o ? "Edit organisation" : "Add an organisation", o ? null : "It gets its own extensions, outside lines, menus and calls, apart from everybody else's on this box. The numbers may be the same.", [
+    field("Name", name), field("Domain", domain, "Their phones log in with it. It may be left empty: phones set up automatically do not need one."),
+  ], async () => {
+    const settings = { ...((o && o.settings) || {}), sip_domain: domain.value.trim() || null }, body = { name: name.value.trim(), settings };
+    if (o) return void (await api("PATCH", "/organisations/" + o.id, body));
+    const slug = body.name.toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "org-" + Date.now().toString(36);
+    await api("POST", "/organisations", { ...body, slug });
+    return "Added. Choose it at the top of the page to set it up.";
+  });
+}
+function lookAfter(id) {
+  org = id;
+  sessionStorage.setItem("org", id);
+  $("main").replaceChildren();
+  return show();
+}
+/** Choose whose phone system this is, if there is more than one on the box. */
+async function whose() {
+  const all_ = await all("/organisations");
+  if (org && !all_.some((o) => o.id === org)) lookAfter("");
+  const mine = all_.find((o) => OWNER === o.id), rest = all_.filter((o) => o.id !== OWNER).sort((a, b) => a.name.localeCompare(b.name));
+  const s = rest.length && choice(org, [["", (mine && mine.name) || "This box"], ...rest.map((o) => [o.id, o.name])]);
+  if (s) { s.setAttribute("aria-label", "Organisation"); s.addEventListener("change", () => lookAfter(s.value)); }
+  $("whose").replaceChildren(...(s ? [s] : []));
+}
+
+/** What concerns the box as a whole. */
+async function boxCards() {
+  const [backups, blocked, certs] = await Promise.all([api("GET", "/backups"), api("GET", "/blocked-addresses"), api("GET", "/certificates"), need("organisations")]);
+  const cert = certs.items.find((c) => c.state === "ACTIVE" && c.purpose === "SERVER"), mine = D.organisations.find((o) => o.id === OWNER);
+  const others = D.organisations.filter((o) => o.id !== OWNER);
+  return [
+    card("Backups", (backups.nightly ? `One is made every night, and the latest ${backups.nightly} are kept` : "None are made by themselves") + (backups.directory ? " in " + backups.directory : "") + ". Download one now and then: it helps you only if it is not on this box when this box breaks.",
+      [opens("Upload", uploadBackup), opens("Back up now", backUp, "primary")], list(backups.items, backupRow, "No backups yet.")),
+    card("Encrypted connections", !certs.in_use ? "Phones and browsers connect unencrypted. Set https_listen and sips_listen in the configuration to change that."
+      : certs.own_files ? "Phones and browsers can connect encrypted, with the certificate you gave." : "Phones and browsers can connect encrypted. They warn about it until they have been given this file; open it on a computer to install it.",
+      certs.in_use && !certs.own_files && button("Download the file", async () => { keep(await api("GET", "/certificates/authority"), "commos-authority.crt"); return "Downloaded"; }),
+      certs.in_use && !certs.own_files && cert && row({ title: "Certificate for " + cert.names.join(", "), sub: "Good until " + new Date(cert.not_after).toLocaleDateString() + ", and renewed by itself before then", badges: badge("Active", "ok") })),
+    card("Kept out", "Addresses on the internet that kept giving wrong passwords. They are let back in after an hour.", null, list(blocked.items, (b) => row({
+      title: b.address, sub: "Since " + time(b.since) + " · " + Math.ceil(b.seconds_left / 60) + " more minutes" + (b.ignored ? " · tried " + b.ignored + " more times" : ""),
+      acts: button("Let back in", () => api("DELETE", "/blocked-addresses/" + b.address).then(() => "Let back in")),
+    }), "Nobody at the moment.")),
+    card("Organisations", "Let others use this box as if it were their own.", opens("Add an organisation", () => editOrganisation(), "primary"), list([mine, ...others].filter(Boolean), (o) => row({
+      title: o.name, sub: o.id === OWNER ? "This box's own" : (o.settings || {}).sip_domain || "",
+      acts: [o.id !== OWNER && opens("Look after", () => lookAfter(o.id)), opens("Edit", () => editOrganisation(o)),
+        o.id !== OWNER && removes("“" + o.name + "”", () => api("DELETE", "/organisations/" + o.id).then(whose))],
+    }), "")),
+  ];
+}
+
 async function systemTab() {
   const [info, events, log] = await Promise.all([api("GET", "/info"), api("GET", "/_introspect/events"), api("GET", "/audit?limit=100&cursor=newest"), need("extensions", "users", "automations")]);
+  const box = org ? [] : await boxCards();
   const up = (Date.now() - new Date(info.started_at)) / 60000;
   const cell = (k, v) => h("div", { cls: "infocell" }, h("div", { cls: "k" }, k), h("div", { cls: "v" }, v || "–"));
   return [
     card("This system", null, [h("a", { cls: "button", href: "/onboarding" }, "Setup wizard"), h("a", { cls: "button", href: "/metrics" }, "Metrics")],
       h("div", { cls: "infobar" }, cell("Version", info.version), cell("Running for", up > 2880 ? Math.floor(up / 1440) + " days" : up > 120 ? Math.floor(up / 60) + " hours" : Math.floor(up) + " minutes"), cell("Machine", info.arch + " / " + info.os), cell("Layout", info.topology), cell("Spec", info.spec_version))),
     card("Tell me when…", "Get an email, or tell another program, when something happens.", opens("Add an alert", () => editAlert(), "primary"), list(D.automations, alertRow, "No alerts yet. A good first one is an outside line that stops working.")),
+    box,
     card("Who changed what", "Every change and sign-in. Entries cannot be edited, and it shows if somebody has tampered with them.", button("Check it is complete", async () => {
       const c = await api("GET", "/audit/check");
       if (!c.intact) throw new Error("This record has been tampered with: " + (c.broken_at ? "an entry was changed or removed." : "the latest entries are missing."));
@@ -944,6 +1056,7 @@ async function show() {
     $("main").replaceChildren(...[page].flat(9).filter(Boolean));
     document.querySelectorAll(".scroll").forEach((s, i) => (s.scrollTop = keep[i] || 0));
     $("dot").className = "dot live"; $("conn").textContent = "Connected";
+    if (id === "system") whose().catch(() => {});
   } catch (e) {
     $("dot").className = "dot down"; $("conn").textContent = "Not connected";
     if (!$("main").childElementCount) $("main").replaceChildren(h("div", { cls: "empty" }, e.message));
@@ -958,4 +1071,4 @@ setInterval(() => {
   if (every && !busy && Date.now() - last >= every * 1000) { last = Date.now(); show(); }
 }, 500);
 addEventListener("hashchange", () => { $("main").replaceChildren(); show(); });
-show();
+whose().catch(() => {}).then(show);

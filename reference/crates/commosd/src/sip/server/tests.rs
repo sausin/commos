@@ -25,6 +25,7 @@ use commos_core::events::call_transferred::TransferType;
 
 /// Everything a test needs to run a phone system.
 struct Pbx {
+    exchange: Arc<Exchange>,
     server: Arc<SipServer>,
     store: Arc<dyn Store>,
     tenant: Uuid,
@@ -36,6 +37,7 @@ struct Options {
     voicemail: bool,
     international: bool,
     no_answer: Duration,
+    tls: crate::tls::Client,
 }
 
 impl Default for Options {
@@ -45,6 +47,7 @@ impl Default for Options {
             voicemail: true,
             international: false,
             no_answer: Duration::from_secs(1),
+            tls: Default::default(),
         }
     }
 }
@@ -64,6 +67,7 @@ impl Pbx {
         let registrations = RegistrationRegistry::new();
         let phones = crate::control::phones::Phones::new(store.clone(), routing.clone(), registrations.clone());
         let identities = crate::control::identities::Identities::new(store.clone(), routing.clone(), b"key");
+        let door = Arc::new(crate::sip::door::Door::default());
         let server = Arc::new(SipServer::new(
             Settings {
                 media_ip: "127.0.0.1".parse().unwrap(),
@@ -99,13 +103,16 @@ impl Pbx {
                 provisioning: Provisioning::new(store.clone(), signal),
                 objects,
                 moh: Arc::new(MohSource::load("/nonexistent")),
+                door: door.clone(),
+                tls: o.tls,
             },
         ));
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = socket.local_addr().unwrap();
-        tokio::spawn(server.clone().serve(socket));
-        tokio::spawn(server.clone().control_loop(commands_rx));
-        Pbx { server, store, tenant, addr }
+        let exchange = Exchange::new(door, server.clone());
+        tokio::spawn(exchange.clone().serve(socket));
+        tokio::spawn(exchange.clone().control_loop(commands_rx));
+        Pbx { exchange, server, store, tenant, addr }
     }
 
     async fn commit(&self, tx: Tx) {
@@ -127,8 +134,12 @@ impl Pbx {
     }
 
     async fn trunk(&self, to: &Phone, login: bool) {
+        self.trunk_at(to.sip.local_addr().unwrap().to_string(), login).await;
+    }
+
+    async fn trunk_at(&self, address: String, login: bool) {
         let carrier = Uuid::now_v7();
-        let gw = Gateway::new_sip(self.tenant, carrier, to.sip.local_addr().unwrap().to_string());
+        let gw = Gateway::new_sip(self.tenant, carrier, address);
         let mut trunk = Trunk::new(self.tenant, carrier);
         if login {
             trunk.auth = Some(serde_json::json!({"username": "acct", "password": "pw"}));
@@ -163,6 +174,8 @@ impl Pbx {
 /// A phone, or a carrier.
 struct Phone {
     user: String,
+    /// Whose phone it is, as in `sip:200@domain`.
+    domain: String,
     sip: UdpSocket,
     rtp: UdpSocket,
     server: SocketAddr,
@@ -189,6 +202,7 @@ impl Phone {
     async fn new(user: &str, server: SocketAddr) -> Phone {
         Phone {
             user: user.into(),
+            domain: "127.0.0.1".into(),
             sip: UdpSocket::bind("127.0.0.1:0").await.unwrap(),
             rtp: UdpSocket::bind("127.0.0.1:0").await.unwrap(),
             server,
@@ -248,11 +262,11 @@ impl Phone {
         let via = message::via("UDP", self.sip.local_addr().unwrap(), &message::branch());
         self.send(&message::request(
             "REGISTER",
-            "sip:127.0.0.1",
+            &format!("sip:{}", self.domain),
             &[
                 ("Via", via),
-                ("From", format!("<sip:{}@127.0.0.1>;tag=r", self.user)),
-                ("To", format!("<sip:{}@127.0.0.1>", self.user)),
+                ("From", format!("<sip:{}@{}>;tag=r", self.user, self.domain)),
+                ("To", format!("<sip:{}@{}>", self.user, self.domain)),
                 ("Call-ID", message::rand_tag()),
                 ("CSeq", "1 REGISTER".into()),
                 ("Contact", self.contact()),
@@ -271,8 +285,8 @@ impl Phone {
     async fn dial_with(&self, number: &str, sdp: &str) -> Line {
         let mut line = Line {
             call_id: message::rand_tag(),
-            local: format!("\"Phone {0}\" <sip:{0}@127.0.0.1>;tag={1}", self.user, message::rand_tag()),
-            remote: format!("<sip:{number}@127.0.0.1>"),
+            local: format!("\"Phone {0}\" <sip:{0}@{1}>;tag={2}", self.user, self.domain, message::rand_tag()),
+            remote: format!("<sip:{number}@{}>", self.domain),
             target: format!("sip:{number}@{}", self.server),
             cseq: 0,
             audio: self.server,
@@ -370,8 +384,10 @@ impl Phone {
     }
 
     async fn stays_quiet(&self) {
-        if let Some(m) = self.try_recv(Duration::from_millis(700)).await {
-            panic!("{} was sent {:?}", self.user, m.start_line());
+        let until = tokio::time::Instant::now() + Duration::from_millis(700);
+        while let Some(m) = self.try_recv(until.duration_since(tokio::time::Instant::now())).await {
+            // A carrier is asked now and then whether it is there.
+            assert_eq!(m.method(), Some("OPTIONS"), "{} was sent {:?}", self.user, m.start_line());
         }
     }
 
@@ -828,7 +844,6 @@ async fn we_log_in_to_a_carrier_and_take_its_calls() {
     let (a, carrier) = (pbx.phone("200").await, Phone::new("carrier", pbx.addr).await);
     pbx.trunk(&carrier, true).await;
     pbx.did("+14155550100", "sip:200@pbx").await;
-    tokio::spawn(pbx.server.clone().watch_trunks());
 
     let first = carrier.expect("REGISTER").await;
     challenge(&carrier, &first).await;
@@ -866,7 +881,6 @@ async fn a_carrier_cannot_call_out_through_us() {
     let (a, carrier) = (pbx.phone("200").await, Phone::new("200", pbx.addr).await);
     pbx.trunk(&carrier, false).await;
     pbx.did("+14155550100", "sip:200@pbx").await;
-    tokio::spawn(pbx.server.clone().watch_trunks());
     let ping = carrier.expect("OPTIONS").await;
     carrier.respond(&ping, 200, "").await;
     for number in ["+14155551234", "200", "*98"] {
@@ -889,7 +903,6 @@ async fn a_carrier_that_stops_answering_is_noticed_and_comes_back() {
     pbx.trunk(&carrier, true).await;
     let gw = pbx.store.list_gateways(pbx.tenant, 1, None).await.unwrap().items.remove(0);
     let trunking = &pbx.server.svc.trunking;
-    tokio::spawn(pbx.server.clone().watch_trunks());
     let r = carrier.expect("REGISTER").await;
     carrier.respond(&r, 403, "").await;
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1101,7 +1114,6 @@ async fn calling_rules_apply_however_a_call_is_made() {
             break;
         }
     }
-    tokio::spawn(pbx.server.clone().watch_trunks());
     tokio::time::sleep(Duration::from_millis(200)).await;
     let mut pest = Phone::new("+14155559999", pbx.addr).await;
     std::mem::swap(&mut pest.sip, &mut { carrier }.sip);
@@ -1556,4 +1568,159 @@ async fn how_well_a_call_could_be_heard_is_on_its_record() {
     let quality = call.quality.expect("enough was said to judge by");
     assert!(quality.packet_loss < 5.0, "{quality:?}");
     assert_eq!(events_of(&pbx, "MediaQualityReported").await.len(), 1);
+}
+
+/// Let a phone that knows only UDP use a connection.
+fn carry(stream: crate::tls::Stream, udp: UdpSocket, phone: SocketAddr) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut from, mut to) = tokio::io::split(stream);
+    let udp = Arc::new(udp);
+    let back = udp.clone();
+    tokio::spawn(async move {
+        let mut framer = crate::sip::transport::StreamFramer::new();
+        let mut buf = [0u8; 4096];
+        while let Ok(n @ 1..) = from.read(&mut buf).await {
+            framer.push(&buf[..n]);
+            while let crate::sip::transport::Frame::Message(m) = framer.next_message() {
+                back.send_to(&m, phone).await.unwrap();
+            }
+        }
+    });
+    tokio::spawn(async move {
+        let mut buf = [0u8; 8192];
+        while let Ok(n) = udp.recv(&mut buf).await {
+            if to.write_all(&buf[..n]).await.is_err() {
+                break;
+            }
+        }
+    });
+}
+
+#[tokio::test]
+async fn a_phone_can_use_a_connection() {
+    let pbx = Pbx::new(Options::default()).await;
+    // Find a free port for it.
+    let at = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    tokio::spawn(crate::sip::stream::listen(pbx.exchange.clone(), at, None));
+    let mut tcp = tokio::net::TcpStream::connect(at).await;
+    for _ in 0..50 {
+        if tcp.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        tcp = tokio::net::TcpStream::connect(at).await;
+    }
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let b = Phone::new("201", udp.local_addr().unwrap()).await;
+    carry(Box::new(tcp.unwrap()), udp, b.sip.local_addr().unwrap());
+    b.register().await;
+    let a = pbx.phone("200").await;
+
+    let mut la = a.dial("201").await;
+    let invite = b.rings().await;
+    assert!(invite.header("Via").unwrap().starts_with("SIP/2.0/TCP"), "{:?}", invite.header("Via"));
+    let lb = b.pick_up(&invite).await;
+    a.connected(&mut la).await;
+    can_talk(&a, &la, &b, &lb).await;
+    a.hang_up(&mut la).await;
+    b.is_hung_up_on().await;
+
+    let mut lb = b.dial("200").await;
+    let la = a.pick_up(&a.rings().await).await;
+    b.connected(&mut lb).await;
+    can_talk(&a, &la, &b, &lb).await;
+    b.hang_up(&mut lb).await;
+    a.is_hung_up_on().await;
+}
+
+#[cfg(feature = "tls")]
+#[tokio::test]
+async fn a_carrier_can_be_reached_over_an_encrypted_connection() {
+    use crate::tls;
+    let authority = tls::authority().unwrap();
+    let wanted = tls::Wanted { subject: "carrier", names: &["localhost".into()], days: 1, server: true };
+    let made = tls::issue(&authority, &wanted).unwrap();
+    let served = tls::Served::new(made.pair.chain.as_bytes(), made.pair.key.as_bytes()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let pbx = Pbx::new(Options { tls: tls::Client::trusting(&authority.chain), ..Default::default() }).await;
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let carrier = Phone::new("carrier", udp.local_addr().unwrap()).await;
+    pbx.trunk_at(format!("sip:localhost:{port};transport=tls"), true).await;
+    pbx.did("+14155550100", "sip:200@pbx").await;
+    let (tcp, _) = listener.accept().await.unwrap();
+    let stream = tokio_rustls::TlsAcceptor::from(served.server_config()).accept(tcp).await.unwrap();
+    carry(Box::new(stream), udp, carrier.sip.local_addr().unwrap());
+
+    let login = carrier.expect("REGISTER").await;
+    assert!(login.header("Via").unwrap().starts_with("SIP/2.0/TLS"));
+    assert!(login.contact_uri().unwrap().contains("transport=tls"), "{:?}", login.contact_uri());
+    carrier.respond(&login, 200, "").await;
+
+    // Both ways over the one connection, and what is said is encrypted too.
+    let a = pbx.phone("200").await;
+    let mut out = a.dial("4155551234").await;
+    let invite = carrier.rings().await;
+    let sdp = std::str::from_utf8(invite.body()).unwrap();
+    assert!(sdp.contains("RTP/SAVP") && sdp.contains("a=crypto:"), "{sdp}");
+    carrier.respond(&invite, 486, "").await;
+    a.refused(&mut out, 486).await;
+
+    let mut inbound = carrier.dial("+14155550100").await;
+    let la = a.pick_up(&a.rings().await).await;
+    carrier.connected(&mut inbound).await;
+    can_talk(&a, &la, &carrier, &inbound).await;
+    carrier.hang_up(&mut inbound).await;
+    a.is_hung_up_on().await;
+}
+
+#[tokio::test]
+async fn two_organisations_share_a_box_without_noticing() {
+    use commos_core::entities::document::Organisation;
+    let pbx = Pbx::new(Options::default()).await;
+    let theirs = Uuid::now_v7();
+    let now = commos_core::common::Timestamp::now();
+    let org: Organisation = serde_json::from_value(serde_json::json!({
+        "id": theirs, "tenant_id": theirs, "version": 0,
+        "created_at": now, "updated_at": now,
+        "name": "Acme", "slug": "acme", "default_currency": "USD",
+        "settings": {"sip_domain": "phones.acme.example"},
+    }))
+    .unwrap();
+    let open = |tenant| {
+        let services = Services { table: Arc::new(DialTable::new(pbx.store.clone(), tenant)), ..pbx.server.svc.clone() };
+        Arc::new(SipServer::new(Settings { tenant, ..pbx.server.cfg.clone() }, services))
+    };
+    pbx.exchange.set_members(std::slice::from_ref(&org), open);
+    pbx.exchange.set_members(std::slice::from_ref(&org), |_| panic!("it is there already"));
+
+    let (a, b) = (pbx.phone("200").await, pbx.phone("201").await);
+    let mut there = Vec::new();
+    for (number, domain) in [("200", "phones.acme.example"), ("201", "acme.pbx.example")] {
+        let p = Phone { domain: domain.into(), ..Phone::new(number, pbx.addr).await };
+        p.register().await;
+        there.push(p);
+    }
+    let [c, d] = &there[..] else { panic!() };
+
+    // The same numbers, at the same time.
+    let (mut la, lb) = on_a_call(&a, &b).await;
+    let (mut lc, ld) = on_a_call(c, d).await;
+    can_talk(c, &lc, d, &ld).await;
+    can_talk(&a, &la, &b, &lb).await;
+    a.hang_up(&mut la).await;
+    b.is_hung_up_on().await;
+    d.stays_quiet().await;
+    can_talk(c, &lc, d, &ld).await;
+    c.hang_up(&mut lc).await;
+    d.is_hung_up_on().await;
+    assert_eq!(pbx.calls().await.len(), 1);
+    assert_eq!(pbx.store.list_calls(theirs, 9, None).await.unwrap().items.len(), 1);
+
+    // Once they have left (and all is said about that call), their phones are strangers.
+    d.stays_quiet().await;
+    pbx.exchange.set_members(&[], open);
+    c.dial("201").await;
+    d.stays_quiet().await;
 }

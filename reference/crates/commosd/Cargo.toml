@@ -52,22 +52,31 @@ rustix = { version = "1", default-features = false, features = ["std", "fs"] }
 # rustls, never OpenSSL, so an `s3`-enabled build still avoids native-tls.
 object_store = { version = "0.11", default-features = false, features = ["aws"], optional = true }
 
-# Optional SIP-over-TLS (SIPS) signalling ingress, gated behind the `tls` feature so the DEFAULT
-# binary stays pure-Rust and cross-compiles cleanly. rustls uses the `ring` provider selected
-# explicitly (default-features off keeps aws-lc-rs — cmake/C/NASM — out); `ring` still compiles
-# C/asm, so this is the same bargain as `s3`: C only in a `--features tls` build.
+# Encrypted connections: phones and carriers over TLS, the HTTPS listener, `https://` webhooks and
+# email. rustls with the `ring` provider, chosen explicitly (default features off keep aws-lc-rs, and
+# with it cmake/C/NASM, out). `ring` compiles a little C and assembly, as `s3` already does.
 rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "logging"], optional = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"], optional = true }
 rustls-pemfile = { version = "2", optional = true }
+rustls-native-certs = { version = "0.8", optional = true }
+# Issues certificates: this box's own, and whatever is asked for at `/v1/certificates`.
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"], optional = true }
+hyper = { version = "1", default-features = false, features = ["http1", "server"], optional = true }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio", "service"], optional = true }
+# Backups: a .tar.gz that any computer can open. Pure Rust.
+tar = { version = "0.4", default-features = false }
+flate2 = "1"
 jiff = { version = "0.2.46", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }
 
 [features]
-# S3-compatible object storage is ON by default. Opt OUT for the leanest, purest-Rust binary
-# with `cargo build --no-default-features` (local-filesystem object storage only).
-default = ["s3"]
+# Opt OUT with `cargo build --no-default-features` for the purest-Rust binary: local-filesystem object
+# storage only, and nothing encrypted except call audio.
+default = ["s3", "tls"]
 s3 = ["dep:object_store"]
-# SIP-over-TLS ingress. Build with `--features tls` to enable the SIPS listener (adds ring's C).
-tls = ["dep:rustls", "dep:tokio-rustls", "dep:rustls-pemfile"]
+tls = [
+    "dep:rustls", "dep:tokio-rustls", "dep:rustls-pemfile", "dep:rustls-native-certs", "dep:rcgen",
+    "dep:hyper", "dep:hyper-util",
+]
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

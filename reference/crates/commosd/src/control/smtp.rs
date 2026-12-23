@@ -5,14 +5,8 @@
 //! pure-Rust / clean-cross-compile mandate (no OpenSSL / native-tls). It reuses `base64`
 //! (already a dependency) for `AUTH LOGIN` and MIME attachment encoding.
 //!
-//! ## Scope: plaintext submission to a trusted relay
-//!
-//! Only **plaintext** SMTP (typically port 25 or the 587 submission port to a relay on the
-//! trusted network) is implemented, mirroring the `http://`-only webhook client and the
-//! local/trusted-PostgreSQL posture. STARTTLS / implicit TLS to an external provider is a
-//! documented add behind the existing `tls` feature (the repo already vendors a `ring`-based
-//! rustls for SIPS). `AUTH LOGIN` is offered when credentials are supplied so a relay that
-//! requires authentication on the LAN still works.
+//! Port 465 is encrypted from the start; elsewhere the connection is encrypted with STARTTLS
+//! ([`Encryption`]). A password is never sent unencrypted off the local network.
 //!
 //! This module is intentionally free of any dependency on the voicemail entities: it takes a
 //! plain [`Email`] so any caller can drive it.
@@ -25,9 +19,22 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 use crate::audio::AudioFormat;
+use crate::tls::{self, Io, Stream};
 
 /// How long any single SMTP command/response round-trip may take.
 const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// When to encrypt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Encryption {
+    /// On port 465, and whenever a server that is not on our own network offers it.
+    #[default]
+    Auto,
+    /// Always, or do not send.
+    Required,
+    Off,
+}
 
 /// SMTP transport configuration (resolved from `smtp:` config; the password SecretRef is
 /// resolved to a plain value before this is built).
@@ -41,6 +48,7 @@ pub struct SmtpTransport {
     pub helo: String,
     /// Optional `AUTH LOGIN` credentials (username, password).
     pub auth: Option<(String, String)>,
+    pub encryption: Encryption,
 }
 
 /// A file attached to an [`Email`].
@@ -72,6 +80,8 @@ pub enum SmtpError {
     Timeout,
     #[error("SMTP relay rejected {command}: {code} {message}")]
     Rejected { command: String, code: u16, message: String },
+    #[error("the SMTP relay does not offer encryption, and {0}")]
+    NotEncrypted(&'static str),
     #[error("malformed SMTP reply: {0}")]
     BadReply(String),
 }
@@ -90,60 +100,90 @@ pub async fn send(transport: &SmtpTransport, email: &Email) -> Result<(), SmtpEr
         .await
         .map_err(|_| SmtpError::Timeout)?
         .map_err(|e| SmtpError::Connect(e.to_string()))?;
-    timeout(TIMEOUT, converse(stream, transport, email))
+    timeout(TIMEOUT, converse(stream, transport, email, tls::client()))
         .await
         .map_err(|_| SmtpError::Timeout)?
 }
 
 /// Drive the full SMTP conversation on an already-connected stream.
 async fn converse(
-    mut stream: TcpStream,
+    mut tcp: TcpStream,
     t: &SmtpTransport,
     email: &Email,
+    client: tls::Client,
 ) -> Result<(), SmtpError> {
     let mut buf = Vec::with_capacity(512);
-
-    // Greeting.
-    expect(&mut stream, &mut buf, 220, "greeting").await?;
-
-    // EHLO — announce ourselves. We do not parse the capability list (we only optionally
-    // AUTH), just require a 250.
     let helo = if t.helo.trim().is_empty() {
         domain_of(&t.from)
     } else {
         t.helo.clone()
     };
-    command(&mut stream, &mut buf, &format!("EHLO {helo}"), 250, "EHLO").await?;
+    let hello = format!("EHLO {helo}");
+    let nearby = tcp.peer_addr().is_ok_and(|a| crate::net::is_trusted_ip(&a.ip()));
+    let refused = |e: std::io::Error| SmtpError::Connect(e.to_string());
+
+    let (mut stream, encrypted): (Stream, bool) = if t.port == 465 && t.encryption != Encryption::Off {
+        let mut s = client.connect(tcp, &t.host).await.map_err(refused)?;
+        expect(&mut *s, &mut buf, 220, "greeting").await?;
+        command(&mut *s, &mut buf, &hello, 250, "EHLO").await?;
+        (s, true)
+    } else {
+        expect(&mut tcp, &mut buf, 220, "greeting").await?;
+        command(&mut tcp, &mut buf, &hello, 250, "EHLO").await?;
+        let wanted = match t.encryption {
+            Encryption::Auto => !nearby,
+            Encryption::Required => true,
+            Encryption::Off => false,
+        };
+        // Lines such as "250-STARTTLS".
+        let said = String::from_utf8_lossy(&buf).to_ascii_uppercase();
+        let offered = said.lines().any(|l| l.get(4..).is_some_and(|c| c.trim() == "STARTTLS"));
+        if wanted && offered {
+            command(&mut tcp, &mut buf, "STARTTLS", 220, "STARTTLS").await?;
+            let mut s = client.connect(tcp, &t.host).await.map_err(refused)?;
+            command(&mut *s, &mut buf, &hello, 250, "EHLO").await?;
+            (s, true)
+        } else {
+            (Box::new(tcp), false)
+        }
+    };
+    let stream = &mut *stream;
+    if !encrypted && t.encryption == Encryption::Required {
+        return Err(SmtpError::NotEncrypted("smtp.encryption is `required`"));
+    }
+    if !encrypted && !nearby && t.auth.is_some() && t.encryption == Encryption::Auto {
+        return Err(SmtpError::NotEncrypted("the password will not be sent for all to read"));
+    }
 
     // Optional AUTH LOGIN (base64 username then password).
     if let Some((user, pass)) = &t.auth {
-        command(&mut stream, &mut buf, "AUTH LOGIN", 334, "AUTH LOGIN").await?;
-        command(&mut stream, &mut buf, &b64(user.as_bytes()), 334, "AUTH username").await?;
-        command(&mut stream, &mut buf, &b64(pass.as_bytes()), 235, "AUTH password").await?;
+        command(stream, &mut buf, "AUTH LOGIN", 334, "AUTH LOGIN").await?;
+        command(stream, &mut buf, &b64(user.as_bytes()), 334, "AUTH username").await?;
+        command(stream, &mut buf, &b64(pass.as_bytes()), 235, "AUTH password").await?;
     }
 
-    command(&mut stream, &mut buf, &format!("MAIL FROM:<{}>", t.from), 250, "MAIL FROM").await?;
+    command(stream, &mut buf, &format!("MAIL FROM:<{}>", t.from), 250, "MAIL FROM").await?;
     for rcpt in &email.to {
-        command(&mut stream, &mut buf, &format!("RCPT TO:<{rcpt}>", ), 250, "RCPT TO").await?;
+        command(stream, &mut buf, &format!("RCPT TO:<{rcpt}>", ), 250, "RCPT TO").await?;
     }
-    command(&mut stream, &mut buf, "DATA", 354, "DATA").await?;
+    command(stream, &mut buf, "DATA", 354, "DATA").await?;
 
     // The message body. Dot-stuffing: any line starting with '.' is escaped to '..' so the
     // terminating "\r\n.\r\n" is unambiguous (RFC 5321 §4.5.2).
     let message = build_message(t, email);
     let stuffed = dot_stuff(&message);
-    write_all(&mut stream, stuffed.as_bytes()).await?;
-    write_all(&mut stream, b"\r\n.\r\n").await?;
-    expect(&mut stream, &mut buf, 250, "message body").await?;
+    write_all(stream, stuffed.as_bytes()).await?;
+    write_all(stream, b"\r\n.\r\n").await?;
+    expect(stream, &mut buf, 250, "message body").await?;
 
     // Best-effort QUIT; the message is already accepted, so ignore a QUIT hiccup.
-    let _ = command(&mut stream, &mut buf, "QUIT", 221, "QUIT").await;
+    let _ = command(stream, &mut buf, "QUIT", 221, "QUIT").await;
     Ok(())
 }
 
 /// Write a command line (`\r\n`-terminated) and require a specific reply code.
 async fn command(
-    stream: &mut TcpStream,
+    stream: &mut dyn Io,
     buf: &mut Vec<u8>,
     line: &str,
     want: u16,
@@ -160,7 +200,7 @@ async fn command(
 
 /// Read one (possibly multi-line) SMTP reply and require its code equals `want`.
 async fn expect(
-    stream: &mut TcpStream,
+    stream: &mut dyn Io,
     buf: &mut Vec<u8>,
     want: u16,
     what: &str,
@@ -175,7 +215,7 @@ async fn expect(
 
 /// Read a full SMTP reply. Multi-line replies repeat the code with a `-` after it on every
 /// line but the last, which uses a space: `250-first\r\n250 last\r\n`.
-async fn read_reply(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Result<(u16, String), SmtpError> {
+async fn read_reply(stream: &mut dyn Io, buf: &mut Vec<u8>) -> Result<(u16, String), SmtpError> {
     buf.clear();
     let mut chunk = [0u8; 512];
     loop {
@@ -230,7 +270,7 @@ fn try_parse_reply(buf: &[u8]) -> Option<Result<(u16, String), SmtpError>> {
     Some(Ok((code, msg)))
 }
 
-async fn write_all(stream: &mut TcpStream, bytes: &[u8]) -> Result<(), SmtpError> {
+async fn write_all(stream: &mut dyn Io, bytes: &[u8]) -> Result<(), SmtpError> {
     stream.write_all(bytes).await.map_err(|e| SmtpError::Io(e.to_string()))?;
     stream.flush().await.map_err(|e| SmtpError::Io(e.to_string()))
 }
@@ -359,6 +399,7 @@ mod tests {
     fn message_with_attachment_is_multipart() {
         let t = SmtpTransport {
             host: "h".into(), port: 25, from: "vm@commos.local".into(), helo: String::new(), auth: None,
+            encryption: Default::default(),
         };
         let email = Email {
             to: vec!["alice@example.com".into()],
@@ -474,6 +515,7 @@ mod tests {
             from: "voicemail@commos.local".into(),
             helo: "commos.local".into(),
             auth: None,
+            encryption: Default::default(),
         };
         let email = Email {
             to: vec!["alice@example.com".into()],
@@ -520,6 +562,7 @@ mod tests {
         let transport = SmtpTransport {
             host: addr.ip().to_string(), port: addr.port(),
             from: "vm@commos.local".into(), helo: "commos.local".into(), auth: None,
+            encryption: Default::default(),
         };
         let email = Email { to: vec!["a@b.c".into()], subject: "x".into(), text_body: "y".into(), attachment: None };
         let err = send(&transport, &email).await.expect_err("must reject");
@@ -531,8 +574,86 @@ mod tests {
     async fn no_recipients_is_rejected_before_connecting() {
         let transport = SmtpTransport {
             host: "127.0.0.1".into(), port: 1, from: "vm@commos.local".into(), helo: String::new(), auth: None,
+            encryption: Default::default(),
         };
         let email = Email { to: vec![], subject: "x".into(), text_body: "y".into(), attachment: None };
         assert!(matches!(send(&transport, &email).await, Err(SmtpError::NoRecipients)));
+    }
+
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn starttls_before_the_password_or_not_at_all() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let ours = tls::authority().unwrap();
+        let wanted = tls::Wanted { subject: "mail", names: &["127.0.0.1".into()], days: 1, server: true };
+        let made = tls::issue(&ours, &wanted).unwrap();
+        let served = tls::Served::new(made.pair.chain.as_bytes(), made.pair.key.as_bytes()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Returns the commands given in the clear, and those given encrypted.
+        let serve = |offers: bool| {
+            let (listener, acceptor) = (&listener, tokio_rustls::TlsAcceptor::from(served.server_config()));
+            async move {
+                async fn talk(s: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin, offer: &str) -> (Vec<String>, bool, impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin) {
+                    let (mut s, mut said, mut line) = (BufReader::new(s), Vec::new(), String::new());
+                    let mut data = false;
+                    while matches!(s.read_line(&mut line).await, Ok(n) if n > 0) {
+                        let l = std::mem::take(&mut line).trim_end().to_string();
+                        let reply = match l.split(' ').next().unwrap() {
+                            "." => { data = false; "250 OK\r\n" }
+                            _ if data => continue,
+                            "EHLO" => offer,
+                            "AUTH" => "334 VXNlcm5hbWU6\r\n",
+                            "DATA" => { data = true; "354 go on\r\n" }
+                            "STARTTLS" => "220 go on\r\n",
+                            "dQ==" => "334 UGFzc3dvcmQ6\r\n",
+                            "cA==" => "235 OK\r\n",
+                            _ => "250 OK\r\n",
+                        };
+                        let start = l == "STARTTLS";
+                        said.push(l);
+                        let _ = s.write_all(reply.as_bytes()).await;
+                        if start {
+                            return (said, true, s.into_inner());
+                        }
+                    }
+                    (said, false, s.into_inner())
+                }
+                let (mut tcp, _) = listener.accept().await.unwrap();
+                tcp.write_all(b"220 hello\r\n").await.unwrap();
+                let (open, start, tcp) = talk(tcp, if offers { "250-mail\r\n250-STARTTLS\r\n250 AUTH LOGIN\r\n" } else { "250 mail\r\n" }).await;
+                let mut hidden = Vec::new();
+                if start {
+                    if let Ok(s) = acceptor.accept(tcp).await {
+                        hidden = talk(s, "250 AUTH LOGIN\r\n").await.0;
+                    }
+                }
+                (open, hidden)
+            }
+        };
+        let t = SmtpTransport {
+            host: "127.0.0.1".into(), port, from: "vm@commos.local".into(), helo: "pbx".into(),
+            auth: Some(("u".into(), "p".into())),
+            encryption: Encryption::Required,
+        };
+        let email = Email { to: vec!["a@b.c".into()], subject: "x".into(), text_body: "y".into(), attachment: None };
+        let send = |client: tls::Client| async {
+            let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            converse(tcp, &t, &email, client).await
+        };
+
+        let (sent, (open, hidden)) = tokio::join!(send(tls::Client::trusting(&ours.chain)), serve(true));
+        sent.unwrap();
+        assert_eq!(open, ["EHLO pbx", "STARTTLS"]);
+        assert!(hidden.contains(&"cA==".to_string()) && hidden.contains(&"DATA".to_string()), "{hidden:?}");
+
+        let (sent, (open, _)) = tokio::join!(send(tls::Client::trusting(&ours.chain)), serve(false));
+        assert!(matches!(sent, Err(SmtpError::NotEncrypted(_))), "{sent:?}");
+        assert_eq!(open, ["EHLO pbx"]);
+
+        // Somebody in between, with a certificate of their own.
+        let (sent, (_, hidden)) = tokio::join!(send(tls::Client::trusting(&tls::authority().unwrap().chain)), serve(true));
+        assert!(matches!(sent, Err(SmtpError::Connect(_))), "{sent:?}");
+        assert!(hidden.is_empty());
     }
 }

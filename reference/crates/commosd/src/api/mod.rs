@@ -18,8 +18,11 @@ pub mod directory;
 pub mod conferences;
 mod documents;
 mod guard;
+#[cfg(feature = "tls")]
+pub mod https;
 mod platform;
 mod streams;
+mod system;
 #[cfg(test)]
 mod tests_v1;
 mod updates;
@@ -181,6 +184,7 @@ pub fn router(state: AppState) -> Router {
         .merge(documents::routes::<commos_core::entities::document::CostCentre>())
         .merge(documents::routes::<commos_core::entities::document::Department>())
         .merge(platform::routes())
+        .merge(system::routes())
         .merge(streams::routes())
         .merge(updates::routes())
         .route("/call-flows", get(call_flows::list_call_flows).post(call_flows::create_call_flow))
@@ -297,6 +301,7 @@ pub fn router(state: AppState) -> Router {
         .route("/readyz", get(health::readyz))
         // Phone auto-provisioning (DHCP option 66 target; keeps its own trusted-peer gate).
         .route("/provision/:file", get(provision::provision))
+        .route("/provision/:file/:name", get(provision::organisation_phonebook))
         .merge(console)
         .layer(middleware::from_fn_with_state(state.clone(), count_request))
         // Explicit request-body ceiling (was axum's implicit 2 MiB default). Large enough for a
@@ -326,7 +331,7 @@ async fn around_v1(State(state): State<AppState>, req: axum::extract::Request, n
     let changes = req.method() != axum::http::Method::GET;
     let resp = next.run(req).await;
     if changes {
-        state.dial_table.invalidate();
+        state.dial_tables.invalidate();
         state.webhooks.cache.invalidate();
         state.automations.cache.invalidate();
     }

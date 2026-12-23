@@ -46,10 +46,23 @@ media_ip:    "127.0.0.1"        # RTP address advertised to phones. 127.0.0.1 = 
 # no portable key so it's skipped there. Unset → the phone's existing web password is left as-is.
 # phone_admin_password: { ref_uri: "file:///run/secrets/phone_admin" }   # or env://PHONE_ADMIN_PW
 
-# Optional SIP-over-TLS (SIPS) — requires a build with `--features tls`.
-# sips_listen:  "0.0.0.0:5061"
-# sip_tls_cert: "/etc/commos/tls/fullchain.pem"                 # public cert chain (plain path)
+# ── Encrypted connections (optional) ─────────────────────────────────────────
+# Without a certificate of yours, CommOS issues and renews one itself. Phones and browsers accept it
+# once they have its authority's certificate (dashboard → System → Encrypted connections).
+# sips_listen:  "0.0.0.0:5061"   # SIP over TLS.
+# https_listen: "0.0.0.0:8443"   # the API and dashboard over HTTPS.
+# sip_tls_cert: "/etc/commos/tls/fullchain.pem"                 # for both. Read again when it changes.
 # sip_tls_key:  { ref_uri: "file:///etc/commos/tls/key.pem" }   # private key by reference
+# phone_encryption: true         # set phones up to encrypt their calls (needs sips_listen).
+
+# ── Backups ──────────────────────────────────────────────────────────────────
+# One is made every night: settings, people, messages and keys. Download, restore and make more in the
+# dashboard, or restore with `commosd --restore <file>`. With PostgreSQL or S3, use their own tools.
+# backup:
+#   keep: 7               # nightly backups to keep. 0 = none are made.
+#   dir: "/mnt/nas/commos-backups"   # default {data_dir}/backups. Under systemd, also add ReadWritePaths.
+#   recordings: false     # put call recordings in the nightly ones too.
+#   password: { ref_uri: "file:///etc/commos/backup_password" }   # encrypts them. Keep a copy elsewhere.
 
 # ── Media / security ─────────────────────────────────────────────────────────
 srtp:              true    # encrypt RTP (SRTP/SDES) when a phone offers RTP/SAVP. Plain callers unaffected.
@@ -69,12 +82,11 @@ on_decline:        announce # a caller whose call is *actively declined* (Declin
 
 # ── Voicemail-to-email (optional) ────────────────────────────────────────────
 # When `smtp:` is set, each new voicemail is emailed to the mailbox owner, matched by the
-# dialled extension number in `mailboxes`. Plaintext submission to a trusted relay only
-# (STARTTLS to an external provider is a documented add behind the `tls` feature). The relay
-# password is a reference, never inline. Omit the whole block to disable the feature.
+# dialled extension number in `mailboxes`. Alerts are sent the same way. The relay password is a reference, never inline. Omit the whole block to disable the feature.
 # smtp:
 #   host:  "127.0.0.1"        # SMTP relay host (e.g. a local Postfix).
-#   port:  25                 # 25 = SMTP, 587 = submission.
+#   port:  25                 # 25 = SMTP, 587 = submission, 465 = encrypted from the start.
+#   encryption: auto          # auto = whenever a server off the local network offers it; required; off.
 #   from:  "voicemail@example.com"
 #   # username: "commos"                                   # optional AUTH LOGIN username…
 #   # password: { ref_uri: "file:///run/secrets/smtp_pw" } # …paired with a referenced password.

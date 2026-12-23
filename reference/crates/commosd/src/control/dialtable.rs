@@ -78,6 +78,27 @@ impl Table {
     }
 }
 
+/// A table for each organisation.
+pub struct DialTables {
+    store: Arc<dyn Store>,
+    all: Mutex<HashMap<Uuid, Arc<DialTable>>>,
+}
+
+impl DialTables {
+    pub fn new(store: Arc<dyn Store>) -> Self {
+        DialTables { store, all: Mutex::default() }
+    }
+
+    pub fn of(&self, tenant: Uuid) -> Arc<DialTable> {
+        let mut all = self.all.lock().expect("dial tables");
+        all.entry(tenant).or_insert_with(|| Arc::new(DialTable::new(self.store.clone(), tenant))).clone()
+    }
+
+    pub fn invalidate(&self) {
+        self.all.lock().expect("dial tables").values().for_each(|t| t.invalidate());
+    }
+}
+
 pub struct DialTable {
     store: Arc<dyn Store>,
     tenant: Uuid,
@@ -100,6 +121,11 @@ impl DialTable {
 
     pub async fn get(&self) -> Arc<Table> {
         self.no_older_than(MAX_AGE).await
+    }
+
+    /// The table as it was last read, without waiting.
+    pub fn last(&self) -> Arc<Table> {
+        self.fallback.lock().expect("dial table").clone()
     }
 
     /// The table again, reread if it is not brand new — for when a number was not found.

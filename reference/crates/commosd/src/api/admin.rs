@@ -198,6 +198,32 @@ pub struct AdminContext {
     pub token: Option<String>,
 }
 
+/// The header with which the box's administrator says which organisation a request is about.
+pub const ACT_FOR: &str = "x-commos-tenant";
+
+/// Which organisation an administrator's request is about: the box's owner, unless it says otherwise.
+pub(super) fn acting_for(parts: &Parts) -> Result<Uuid, Problem> {
+    let named = parts.headers.get(ACT_FOR).map(|v| v.to_str().unwrap_or_default());
+    Uuid::parse(named.unwrap_or(ADMIN_DEV_TENANT))
+        .map_err(|_| Problem::bad_request(format!("{ACT_FOR} is not a valid UUIDv7")))
+}
+
+impl AdminContext {
+    /// Whether they run this box, rather than one of the organisations on it.
+    pub fn owns_the_box(&self) -> Result<(), Problem> {
+        let owner = Uuid::parse(ADMIN_DEV_TENANT).is_ok_and(|t| t == self.tenant_id);
+        // With a session they gave the box's own password.
+        match self.token.is_some() || (self.dev_mode && owner) {
+            true => Ok(()),
+            false => Err(Problem::new(
+                axum::http::StatusCode::FORBIDDEN,
+                "forbidden",
+                "only the administrator of this box can do that",
+            )),
+        }
+    }
+}
+
 #[async_trait]
 impl<S> FromRequestParts<S> for AdminContext
 where
@@ -249,9 +275,8 @@ where
             return Err(Problem::unauthorized("invalid or expired admin session"));
         }
 
-        let tenant_id = Uuid::parse(ADMIN_DEV_TENANT).expect("ADMIN_DEV_TENANT is a valid UUIDv7");
         Ok(AdminContext {
-            tenant_id,
+            tenant_id: acting_for(parts)?,
             dev_mode: false,
             token: Some(token.to_string()),
         })

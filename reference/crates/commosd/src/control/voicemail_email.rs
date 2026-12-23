@@ -216,6 +216,7 @@ mod tests {
             from: "voicemail@commos.local".into(),
             helo: "commos.local".into(),
             auth: None,
+            encryption: Default::default(),
         }
     }
 

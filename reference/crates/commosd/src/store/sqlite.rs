@@ -26,6 +26,7 @@ use commos_core::entities::call::Call;
 use commos_core::entities::cdr::Cdr;
 use commos_core::entities::channel::Channel;
 use commos_core::entities::device::Device;
+use commos_core::entities::document::Organisation;
 use commos_core::entities::extension::Extension;
 use commos_core::entities::forwarding::Forwarding;
 use commos_core::entities::message::Message;
@@ -115,6 +116,13 @@ pub struct SqliteStore {
 }
 
 impl SqliteStore {
+    /// Whether the file is whole.
+    pub async fn check(&self) -> Result<(), StoreError> {
+        let said: String = sqlx::query_scalar("PRAGMA quick_check(1)").fetch_one(&self.pool).await.map_err(be)?;
+        self.pool.close().await;
+        if said == "ok" { Ok(()) } else { Err(be(said)) }
+    }
+
     /// Open (creating if needed) the database file at `path` and apply the schema.
     /// `path` is a filesystem path such as `commos.db` (an in-memory database is not used
     /// here — the ephemeral test binding is `MemStore`).
@@ -548,6 +556,15 @@ impl Store for SqliteStore {
         cursor: Option<String>,
     ) -> Result<Page<serde_json::Value>, StoreError> {
         self.list(table, tenant, limit, cursor).await
+    }
+    async fn organisations(&self) -> Result<Vec<Organisation>, StoreError> {
+        let rows = sqlx::query("SELECT data FROM organisations ORDER BY id").fetch_all(&self.pool).await.map_err(be)?;
+        rows.iter().map(|r| serde_json::from_str(r.try_get("data").map_err(be)?).map_err(be)).collect()
+    }
+    async fn copy_to(&self, file: &std::path::Path) -> Result<bool, StoreError> {
+        // Consistent, compacted, and nobody has to wait for it.
+        sqlx::query("VACUUM INTO ?1").bind(file.to_string_lossy()).execute(&self.pool).await.map_err(be)?;
+        Ok(true)
     }
     async fn delete_document(&self, table: &str, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
         self.delete_row(table, tenant, id).await

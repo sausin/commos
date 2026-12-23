@@ -29,5 +29,8 @@ pub async fn dashboard(State(st): State<AppState>) -> impl IntoResponse {
 
 fn page() -> &'static str {
     static PAGE: OnceLock<String> = OnceLock::new();
-    PAGE.get_or_init(|| include_str!("dashboard.html").replacen("__JS__", include_str!("dashboard.js"), 1))
+    PAGE.get_or_init(|| {
+        let html = include_str!("dashboard.html").replacen("__OWNER__", ADMIN_DEV_TENANT, 1);
+        html.replacen("__JS__", include_str!("dashboard.js"), 1)
+    })
 }

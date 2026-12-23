@@ -196,12 +196,12 @@ plain-RTP caller is answered in the clear exactly as before. The crypto is pure-
 validated against the RFC 3711 key-derivation vectors and cross-checked end-to-end (endpoint *and*
 two-phone bridge) by an independent SRTP implementation.
 
-The signalling channel itself can run over **SIP-over-TLS** (SIPS) — build with `--features tls`,
-set `sips_listen` plus `sip_tls_cert`/`sip_tls_key`, and CommOS serves the same request handlers
-over a TLS stream (rustls, ring provider), re-framing messages by `Content-Length` and replying on
-the same connection. This encrypts every header and the SDES SRTP keys against a passive observer.
-TLS stays behind a feature so the default binary is pure-Rust and cross-compiles clean, exactly
-like `s3`. Two-leg bridge/trunk SRTP, and *outbound* TLS on trunk legs, come next.
+The signalling channel itself can run over **SIP-over-TLS** (SIPS): set `sips_listen`, and CommOS
+serves the same request handlers over a TLS stream (rustls, ring provider). This encrypts every
+header and the SDES SRTP keys. `https_listen` does the same for the API and dashboard. Without
+`sip_tls_cert`/`sip_tls_key`, CommOS issues and renews a certificate of its own. Carriers are reached
+over TLS (and TCP) when their address says `;transport=tls`; webhooks may be `https://`, and email is
+encrypted. All of this is in the `tls` feature, on by default.
 
 All `/v1` routes are bearer-authenticated and tenant-scoped. Auth verifies **HS256 JWTs** when a
 `jwt_secret` is configured (tenant from the `tenant_id` claim); with none configured it accepts the

@@ -492,6 +492,9 @@ pub async fn delete_route(
 #[derive(Serialize)]
 pub struct SipLogin {
     pub server: String,
+    /// Where to send everything, if that is not where the server's name leads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outbound_proxy: Option<String>,
     pub username: String,
     pub password: String,
 }
@@ -553,6 +556,10 @@ pub async fn get_sip_credential(
         5060 => st.media_ip.to_string(),
         port => format!("{}:{port}", st.media_ip),
     };
-    let login = SipLogin { server, username: ext.number, password };
+    let (server, outbound_proxy) = match super::provision::domain_of(&st, admin.tenant_id).await.map_err(internal)? {
+        Some(domain) => (domain, Some(server)),
+        None => (server, None),
+    };
+    let login = SipLogin { server, outbound_proxy, username: ext.number, password };
     Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], Json(login)))
 }

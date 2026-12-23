@@ -14,6 +14,7 @@ use commos_core::entities::carrier::Carrier;
 use commos_core::entities::cdr::Cdr;
 use commos_core::entities::channel::Channel;
 use commos_core::entities::device::Device;
+use commos_core::entities::document::Organisation;
 use commos_core::entities::did::Did;
 use commos_core::entities::extension::Extension;
 use commos_core::entities::forwarding::Forwarding;
@@ -786,6 +787,12 @@ impl Store for MemStore {
             return Ok(Page { items: Vec::new(), next_cursor: None });
         };
         page_from(order, |k| docs.get(k).map(|d| d.data.clone()), tenant, limit, cursor)
+    }
+    async fn organisations(&self) -> Result<Vec<Organisation>, StoreError> {
+        let g = self.inner.lock().expect("store mutex not poisoned");
+        let Some((order, docs)) = g.documents.get("organisations") else { return Ok(Vec::new()) };
+        let all = order.iter().filter_map(|k| docs.get(k));
+        all.map(|d| serde_json::from_value(d.data.clone()).map_err(|e| StoreError::Backend(e.to_string()))).collect()
     }
     async fn delete_document(&self, table: &str, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
         let mut g = self.inner.lock().expect("store mutex not poisoned");

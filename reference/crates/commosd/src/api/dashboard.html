@@ -140,6 +140,7 @@
     border-radius: 9px; padding: 9px 11px; width: 100%; min-width: 0;
   }
   input[type=checkbox] { width: 18px; height: 18px; flex: none; }
+  #whose select { width: auto; max-width: 200px; padding: 7px 11px; }
   .search { max-width: 220px; padding: 7px 11px; }
 
   dialog {
@@ -195,6 +196,7 @@
   <header class="top">
     <div class="logo"><div class="mark">C</div><div class="brand"><h1>CommOS</h1><p>Your phone system</p></div></div>
     <div class="spacer"></div>
+    <div id="whose"></div>
     <div class="status" role="status"><span class="dot" id="dot"></span><span id="conn">connecting…</span></div>
   </header>
   <nav id="nav" aria-label="Sections"></nav>
@@ -202,7 +204,7 @@
 </div>
 <dialog id="dlg"></dialog>
 <div class="toast" id="toast" role="alert"></div>
-<script>const TOKEN = "__TOKEN__";</script>
+<script>const TOKEN = "__TOKEN__", OWNER = "__OWNER__";</script>
 <script>
 __JS__
 </script>

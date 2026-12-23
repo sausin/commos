@@ -159,7 +159,7 @@ impl SipServer {
         }
         let from = msg.header("From").and_then(extract_uri).and_then(|u| user_part(&u).map(str::to_string)).unwrap_or_default();
         if self.auth_required_from(resp.peer()) {
-            let Some(user) = self.digest_ok(msg, "SUBSCRIBE").await else {
+            let Some(user) = self.digest_ok(msg, "SUBSCRIBE", resp.peer().ip()).await else {
                 return self.send_challenge(resp, msg).await;
             };
             if !from.eq_ignore_ascii_case(&user) {

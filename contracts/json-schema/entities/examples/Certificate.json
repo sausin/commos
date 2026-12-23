@@ -1,0 +1,16 @@
+{
+  "id": "018f0a20-0066-7066-8066-000000000066",
+  "tenant_id": "018f0a10-1111-7111-8111-111111110001",
+  "version": 1,
+  "created_at": "2026-07-20T14:32:05.123Z",
+  "updated_at": "2026-07-20T14:32:05.123Z",
+  "subject": "pbx.example.com",
+  "names": ["pbx.example.com", "192.168.10.1"],
+  "purpose": "SERVER",
+  "state": "ACTIVE",
+  "serial": "4f0a20006670668066000000000066aa",
+  "fingerprint": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+  "not_before": "2026-07-20T13:32:05.000Z",
+  "not_after": "2027-08-21T14:32:05.000Z",
+  "key_ref": "file:///var/lib/commos/secrets/certificates/018f0a20-0066-7066-8066-000000000066.key"
+}

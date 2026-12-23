@@ -55,7 +55,7 @@ pub(super) fn id_of(s: &str) -> Result<Uuid, Problem> {
 const OURS: [&str; 5] = ["id", "tenant_id", "version", "created_at", "updated_at"];
 
 /// Check `fields` against the type, with `base` in place of whatever they say it is.
-fn build<T: Document>(st: &AppState, base: &EntityBase, mut fields: Map<String, Value>) -> Result<T, Problem> {
+pub(super) fn build<T: Document>(st: &AppState, base: &EntityBase, mut fields: Map<String, Value>) -> Result<T, Problem> {
     let Ok(Value::Object(own)) = serde_json::to_value(base) else {
         return Err(Problem::internal("cannot write an entity"));
     };

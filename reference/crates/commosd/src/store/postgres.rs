@@ -16,6 +16,7 @@ use commos_core::entities::call::Call;
 use commos_core::entities::cdr::Cdr;
 use commos_core::entities::channel::Channel;
 use commos_core::entities::device::Device;
+use commos_core::entities::document::Organisation;
 use commos_core::entities::extension::Extension;
 use commos_core::entities::forwarding::Forwarding;
 use commos_core::entities::message::Message;
@@ -806,6 +807,10 @@ impl Store for PgStore {
         cursor: Option<String>,
     ) -> Result<Page<serde_json::Value>, StoreError> {
         self.page(table, tenant, limit, cursor).await
+    }
+    async fn organisations(&self) -> Result<Vec<Organisation>, StoreError> {
+        let rows = sqlx::query("SELECT data FROM organisations ORDER BY id").fetch_all(&self.pool).await.map_err(be)?;
+        rows.iter().map(|r| serde_json::from_value(r.try_get("data").map_err(be)?).map_err(be)).collect()
     }
     async fn delete_document(&self, table: &str, tenant: Uuid, id: Uuid) -> Result<bool, StoreError> {
         let res = sqlx::query(&format!("DELETE FROM {table} WHERE tenant_id = $1 AND id = $2"))
