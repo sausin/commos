@@ -92,8 +92,9 @@ The created directory is browsable at `/v1/{users,extensions,devices}`, exportab
 Git-reviewable `pbx.yaml` (`GET /v1/config`), and re-importable (`POST /v1/config`). A phone then
 fetches its own config from the **`/provision/`** endpoint (the DHCP-option-66 target) and registers.
 Phones name their own file, so the endpoint accepts every shape they ask for — `<mac>.cfg`, bare
-`<mac>`, and Grandstream's `cfg<mac>` / `cfg<mac>.xml` — replying with the vendor-native format
-(plain-text P-values or `<gs_provision>` XML for Grandstream, `account.1.*` for Yealink).
+`<mac>`, Grandstream's `cfg<mac>` / `cfg<mac>.xml` and Snom's `snomD345-<MAC>.htm` — replying with the vendor-native format
+(plain-text P-values or `<gs_provision>` XML for Grandstream, `account.1.*` for Yealink, `<settings>` XML for Snom,
+`<… CONFIG MODULE>` text for Fanvil).
 
 The philosophy: **good defaults everywhere; the operator confirms rather than fills in forms.**
 

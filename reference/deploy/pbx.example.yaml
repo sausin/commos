@@ -45,7 +45,7 @@ media_ip:    "127.0.0.1"        # RTP address advertised to phones. 127.0.0.1 = 
 # Web-UI admin password pushed into every provisioned phone so a guest can't open the handset's
 # web page with the factory admin/admin and change SIP/network/dial settings. Referenced, never
 # inline (CMOS-14-DEP-083). Re-asserted on every re-provision, so a checkout re-provision (reboot
-# the phone) restores the locked baseline. Applied to Yealink + Grandstream; the generic form has
+# the phone) restores the locked baseline. Applied to Yealink, Grandstream, Snom, Fanvil; the generic form has
 # no portable key so it's skipped there. Unset → the phone's existing web password is left as-is.
 # phone_admin_password: { ref_uri: "file:///run/secrets/phone_admin" }   # or env://PHONE_ADMIN_PW
 

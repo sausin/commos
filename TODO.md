@@ -24,8 +24,8 @@ top ten below has landed. The FreePBX **module / AGI / dialplan ecosystem is a d
 
 ### Still open
 
-- **To be confirmed on real equipment**: provisioning of Yealink and Grandstream phones (TLS, outbound proxy,
-  phonebook, voicemail key), busy lamps, intercom auto-answer, a carrier over TLS, browsers other than
+- **To be confirmed on real equipment**: provisioning of Yealink, Grandstream, Snom and Fanvil phones (TLS, outbound proxy,
+  phonebook, voicemail and line keys; the last two makes from their makers' documents alone), busy lamps, intercom auto-answer, a carrier over TLS, browsers other than
   Chromium, and PostgreSQL under load.
 - **SRTP for desk phones needs TLS signalling**, by design: the key travels in it. Browsers agree on keys
   themselves.
@@ -49,14 +49,18 @@ top ten below has landed. The FreePBX **module / AGI / dialplan ecosystem is a d
 Supported: transfer (blind and attended, `REFER`), busy lamps and message counts (`SUBSCRIBE`: `dialog`,
 `message-summary`), parking (`*70`, `*701`–`*709`), pickup (`*8`, `**<ext>`), intercom (`*80<ext>`), announcements to a group (`*81<group>`),
 conference rooms, a
-phonebook served to Yealink and Grandstream phones, forwarding, do-not-disturb and call-back codes.
+phonebook served to Yealink, Grandstream, Snom and Fanvil phones, forwarding, do-not-disturb and call-back codes.
 
 Not yet:
 - **Shared line appearance (SCA)**.
 - **Hold, park and transfer once a third person has been added** to a call from the dashboard: they can only
   add more people or leave. (Phones can also mix three-way calls themselves.)
-- **Line keys on Grandstream phones** are not provisioned (only Yealink's are): the setting numbers
-  differ by model and have not been confirmed. Set a BLF key on the phone, or in the vendor overlay.
+- **On Fanvil phones**, keys that show who is busy and encryption have to be set on the phone: Fanvil has not
+  published how a file says "BLF", and gives two different numbers for TLS.
+- **Time zones on Snom and Fanvil phones** have codes of their own; `api/provision/zones.rs` has those that are
+  known to be right. For others the log says so, and the zone is set on the phone.
+- **People who leave** stay in a Snom's own phonebook until it is reset, as replacing it would also delete what
+  its user put there.
 - **Grandstream voicemail key** is provisioned as `P33`, the phonebook as `P330`–`P332`. Not yet
   confirmed on a real phone.
 

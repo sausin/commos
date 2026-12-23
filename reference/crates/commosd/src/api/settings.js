@@ -116,7 +116,7 @@ const STEPS = [
     sum: () => (now("phone_admin_password") ? "Locked" : "Not locked") + " · " + (now("require_sip_auth") ? "always log in" : "trusted on your network"),
     options: [
       { key: "phone_admin_password", label: "Password for the phones' own settings", type: "secret", make: true, none: true,
-        what: "Every phone has a web page with its settings, and it comes with a password that everybody knows. This replaces it on Yealink and Grandstream phones.",
+        what: "Every phone has a web page with its settings, and it comes with a password that everybody knows. This replaces it on Yealink, Grandstream, Snom and Fanvil phones.",
         why: "Set one wherever guests or customers can reach a phone or your network. You need it only to change something on the phone itself." },
       { key: "require_sip_auth", label: "Phones must always log in", type: "flag", best: false,
         what: "Phones on your own network may connect without a password. From the internet, and from browsers, one is always needed.",
@@ -143,7 +143,7 @@ const STEPS = [
         what: "Lets phones connect encrypted, so that nobody on the network can see who calls whom.",
         why: "In an office with a network of its own there is little to gain. Turn it on if phones connect over the internet, or over a network that strangers use too." },
       { key: "phone_encryption", label: "Set phones up to use it", type: "flag", best: true, if: () => port(now("sips_listen")),
-        what: "Phones that set themselves up are told to encrypt the connection and the sound. It works with Yealink and Grandstream phones.",
+        what: "Phones that set themselves up are told to encrypt the connection and the sound. It works with Yealink, Grandstream and Snom phones.",
         why: "Try it with one phone before you restart the others: old models may not accept this box's certificate." },
       { key: "srtp", label: "Encrypt sound when a phone offers it", type: "flag", best: true, if: () => port(now("sips_listen")),
         what: "Phones that connect encrypted usually offer this too. Phones that do not are answered as before.", why: "There is no reason to refuse it, except to find out why a phone has no sound." },

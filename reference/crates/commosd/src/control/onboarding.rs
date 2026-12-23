@@ -546,7 +546,7 @@ pub fn provisioning_guide(
         dhcp_dnsmasq: vec![
             "# dnsmasq: point phones at CommOS for auto-provisioning.".to_string(),
             "# Option 66 is the config-server path (keep the trailing slash). Each phone".to_string(),
-            "# appends its OWN filename — Grandstream cfg<mac>.xml, others <mac>.cfg — and".to_string(),
+            "# appends its OWN filename — Grandstream cfg<mac>.xml, Snom <model>-<mac>.htm, others <mac>.cfg — and".to_string(),
             "# CommOS serves every one of those, so no per-MAC bootfile (option 67) is".to_string(),
             "# needed; dnsmasq can't expand a {mac} macro there anyway.".to_string(),
             format!("dhcp-option=66,\"{provisioning_url}/\""),
@@ -559,7 +559,7 @@ pub fn provisioning_guide(
         note: format!(
             "Set DHCP option 66 to the provisioning path (with the trailing slash) and add the \
              DNS records above. Do NOT set option 67 — phones name their own config file \
-             (Grandstream requests cfg<mac>.xml / cfg<mac>, others <mac>.cfg) and CommOS serves \
+             (Grandstream requests cfg<mac>.xml / cfg<mac>, Snom <model>-<mac>.htm, others <mac>.cfg) and CommOS serves \
              each. Phones fetch their config from CommOS on next boot; others can be pointed at \
              {provisioning_url}/ manually."
         ),

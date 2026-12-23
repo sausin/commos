@@ -111,7 +111,8 @@ Config file itself is found via `default_config_path()` in `main.rs` (`$COMMOS_C
   `control/recordings.rs` (moves it to object storage or `recordings_dir`, indexes it, retries;
   deletes old ones only if `recordings_keep_days` is set). `audio.rs` names the stored codec and adds
   the WAV header on download.
-- **Provisioning** — `api/provision.rs` (per-vendor phone configs: Yealink/Grandstream/generic,
+- **Provisioning** — `api/provision.rs` (per-vendor phone configs: Yealink/Grandstream/generic, and `provision/{snom,fanvil,zones}.rs`; use only names
+  the maker has published, and leave Grandstream's as they are, which work,
   incl. TLS, phonebook, NTP + timezone, voicemail Message-key code `*97`, Grandstream TR-069 off (`P1409=0`, kills
   the "CPE connection failed" warning), and optional web-UI lockdown via `phone_admin_password`
   SecretRef — Yealink `static.security.user_password`, Grandstream `P2`). `sip/reboot.rs` restarts a

@@ -345,7 +345,7 @@ function editExtension(e) {
     field("Number", number), field("Name", label, "Shown on other phones when it calls."),
     field("Calls to this number ring", dest, "Usually its own phone. A number can also stand for a group, queue or menu."),
     field("May call", may, "Emergency numbers always work. PINs are given out below, under “People with a PIN”."), e && quiet, e && hidden,
-    e && field("Keys that show who is busy", keys, "They light up while that extension is on a call, and call it when pressed. Yealink phones set them up when they restart; on others, add a “BLF” key for the number on the phone."),
+    e && field("Keys that show who is busy", keys, "They light up while that extension is on a call, and call it when pressed. Yealink, Grandstream and Snom phones set them up when they restart; on others, add a “BLF” key for the number on the phone."),
   ], async () => {
     const body = { number: number.value, label: label.value, destination_ref: dest.ref() || "sip:" + number.value };
     if (e) Object.assign(body, { do_not_disturb: quiet.box.checked, unlisted: hidden.box.checked, watches: keys.numbers() });

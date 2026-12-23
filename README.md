@@ -227,6 +227,7 @@ No XML. No per-vendor templates to hand-edit. No MAC-address spreadsheets. The o
 reads the network, flags likely IP phones by MAC vendor, and generates the DNS + DHCP lines to
 paste; each phone then fetches its own config and registers itself.
 
+Yealink, Grandstream, Snom and Fanvil phones get a file in their maker's own format.
 The generated config carries more than a SIP account: the display name, the voicemail
 Message-key code (`*97`), an NTP time source + timezone, TR-069 turned off on Grandstream (so the
 handset stops warning "CPE connection failed" against an ACS that isn't there), and — when you set
@@ -248,7 +249,8 @@ bogus clock. Fix the config, then reboot the phone so it re-provisions.
 model-specific extras it doesn't model (LCD backlight, screensaver, ringtones, …), drop a
 vendor-native `KEY = VALUE` file at `{data_dir}/provision/<vendor>.cfg` (e.g.
 `provision/grandstream.cfg`). Those lines are appended to that vendor's generated config —
-including the Grandstream XML form — and override CommOS's own values on collision. The reliable
+including the Grandstream and Snom XML forms — and override CommOS's own values on collision. (Fanvil's file
+is made of modules, so `provision/fanvil.cfg` holds whole `<… CONFIG MODULE>` sections, added as they are.) The reliable
 way to author one is to configure a single handset via its web UI, export its config, and copy the
 lines you want; no code change, and nothing device-specific lives in the repo.
 

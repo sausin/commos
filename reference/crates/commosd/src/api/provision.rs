@@ -3,8 +3,8 @@
 //! The onboarding wizard tells the operator to set DHCP option 66 to
 //! `http://<host>:<port>/provision/` (trailing slash so the phone joins the filename cleanly).
 //! A freshly-booted phone appends its **own** filename — Grandstream fetches `cfg<mac>` and
-//! `cfg<mac>.xml`, Yealink and the generic convention `<mac>.cfg` — and gets a SIP account it
-//! can register with, zero-touch. DHCP option 67 is deliberately not used: phones derive the
+//! `cfg<mac>.xml`, Snom `snomD345-<mac>.htm`, Yealink, Fanvil and the generic convention `<mac>.cfg` — and
+//! gets a SIP account it can register with, zero-touch. DHCP option 67 is deliberately not used: phones derive the
 //! filename themselves, and dnsmasq cannot expand a `{mac}` macro into option 67 anyway. This
 //! handler accepts every one of those filename shapes ([`parse_provision_target`]).
 //!
@@ -30,10 +30,12 @@
 //! `"polycom"`, `"unknown"`, set by onboarding). We render:
 //!   * `yealink`     → Yealink-style `account.1.*` `.cfg`,
 //!   * `grandstream` → a readable Grandstream `P`-value / parameter block,
+//!   * `snom`        → Snom's XML ([`snom`]),
+//!   * `fanvil`      → Fanvil's text form ([`fanvil`]),
 //!   * anything else (polycom, unknown, no device) → the original generic vendor-neutral
 //!     INI block as the fallback.
 //!
-//! All three are served as `text/plain; charset=utf-8` for the reference implementation.
+//! The XML forms are served as `text/xml`, all others as `text/plain; charset=utf-8`.
 //!
 //! Vendor detection prefers the bound `Device.vendor_key`, and falls back to the requesting
 //! phone's `User-Agent` when that key is missing or `unknown` (e.g. an OUI not yet in the
@@ -58,6 +60,10 @@ use commos_core::entities::extension::Extension;
 
 use crate::state::AppState;
 
+mod fanvil;
+mod snom;
+mod zones;
+
 /// Placeholder SIP secret. Per-device credentials are not persisted yet; real secrets come
 /// from Volume 9. Phones provisioned with this must have it overwritten before registering.
 const PLACEHOLDER_SECRET: &str = "CHANGEME";
@@ -67,6 +73,30 @@ const PLACEHOLDER_SECRET: &str = "CHANGEME";
 /// provisioned handset's voicemail button works with no per-phone setup — the MWI lamp is
 /// already driven by SIP NOTIFY; this makes the button actually dial retrieval.
 const VOICEMAIL_ACCESS_CODE: &str = "*97";
+
+/// All that the settings of a Snom or Fanvil phone are made from.
+struct Phone<'a> {
+    mac: &'a str,
+    /// What it asked for, and what it says it is.
+    file: &'a str,
+    user_agent: Option<&'a str>,
+    number: &'a str,
+    name: &'a str,
+    secret: &'a str,
+    connect: &'a Connect,
+    ntp: &'a str,
+    zone: Option<&'a str>,
+    admin_password: Option<&'a str>,
+    /// Where the phonebook is, such as `10.0.0.5:8080/provision`.
+    base: Option<&'a str>,
+    names: &'a [(String, String)],
+    keys: &'a [(String, String)],
+    /// Who signed our certificate.
+    authority: Option<&'a str>,
+    /// The operator's own settings, as name and value or as they wrote them.
+    overlay: &'a [(String, String)],
+    raw_overlay: &'a str,
+}
 
 /// How many extensions to pull per page while scanning for the MAC binding.
 const PAGE_SIZE: usize = 200;
@@ -188,6 +218,7 @@ pub async fn provision(
                 .and_then(vendor_from_user_agent)
                 .map(str::to_string)
         })
+        .or_else(|| req.of_snom.then(|| "snom".to_string()))
         .unwrap_or_else(|| "unknown".to_string());
 
     // The display name shown on the phone's LCD: the assigned person's name (set from the
@@ -259,7 +290,44 @@ pub async fn provision(
         None => "provision".to_string(),
     };
     let base = host.map(|h| format!("{h}/{place}"));
-    let mut settings = extras(&vendor, base.as_deref(), &account.watches, &names(&st, tenant).await.unwrap_or_default());
+    let names = names(&st, tenant).await.unwrap_or_default();
+    let keys = watch_keys(&account.watches, &names);
+    if matches!(vendor.as_str(), "snom" | "fanvil") {
+        let raw_overlay = overlay_file(&st.provision_dir, &vendor).await;
+        let authority = st.certificates.authority_certificate();
+        let phone = Phone {
+            mac: &mac,
+            file: &file,
+            user_agent: user_agent.as_deref(),
+            number: &account.number,
+            name: &display_name,
+            secret: &secret,
+            connect: &connect,
+            ntp: &ntp_server,
+            zone: timezone.as_deref(),
+            admin_password,
+            base: base.as_deref(),
+            names: &names,
+            keys: &keys,
+            authority: authority.as_deref(),
+            overlay: &overlay,
+            raw_overlay: &raw_overlay,
+        };
+        tracing::info!(%mac, extension = %account.number, %vendor, ?user_agent, "provisioning: served");
+        return match vendor.as_str() {
+            "snom" => text_with(StatusCode::OK, "text/xml; charset=utf-8".into(), snom::render(&phone)),
+            _ => text(StatusCode::OK, fanvil::render(&phone)),
+        };
+    }
+    let mut settings = extras(&vendor, base.as_deref(), &keys);
+    if vendor == "grandstream" && !keys.is_empty() {
+        // What the phone calls itself, or what it was registered as.
+        let model = [user_agent.as_deref(), device.as_ref().map(|d| d.model.as_str())].into_iter().flatten().find_map(grandstream_keys);
+        match model {
+            Some(has) => settings.extend(has.watching(&keys)),
+            None => tracing::warn!(%mac, ?user_agent, "provisioning: this model has no keys that can show others, or is not known to us"),
+        }
+    }
     settings.extend(connect.settings(&vendor, host));
     settings.extend(overlay);
     let overlay = settings;
@@ -449,9 +517,97 @@ fn phonebook_xml(names: &[(String, String)], yealink: bool) -> String {
     format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<{root}>\n{entries}</{root}>\n")
 }
 
+/// The keys that show what others are doing: the number each watches, and what to write on it.
+fn watch_keys(watches: &[String], names: &[(String, String)]) -> Vec<(String, String)> {
+    let label = |n: &String| {
+        let name = names.iter().find(|(x, _)| x == n).map(|(_, name)| name.clone());
+        name.or_else(|| crate::control::parking::place(n).flatten().map(|p| format!("Park {p}"))).unwrap_or_else(|| n.clone())
+    };
+    watches.iter().map(|n| (n.clone(), label(n))).collect()
+}
+
+/// The keys a Grandstream model has, from the configuration templates Grandstream publishes for each.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GrandstreamKeys {
+    /// Physical keys beside the screen ("multi-purpose keys").
+    physical: u32,
+    /// Keys at the screen: how many are there from the start, and how many with the ones that can be added
+    /// on further pages. The first is the phone's own line.
+    fixed: u32,
+    screen: u32,
+    /// The GXP21xx have another code for "busy lamp" on the first kind than on all others.
+    old_codes: bool,
+}
+
+/// What `model` has, from its name or anything that mentions it, such as a User-Agent.
+fn grandstream_keys(model: &str) -> Option<GrandstreamKeys> {
+    const MODELS: &[(&str, u32, u32, u32)] = &[
+        ("GXP1628", 8, 0, 0),
+        ("GXP1630", 8, 0, 0),
+        ("GXP2130", 8, 3, 12),
+        ("GXP2135", 0, 8, 32),
+        ("GXP2140", 0, 4, 16),
+        ("GXP2160", 24, 6, 24),
+        ("GXP2170", 0, 12, 48),
+        ("GRP2602", 0, 4, 8),
+        ("GRP2603", 0, 6, 12),
+        ("GRP2604", 10, 6, 12),
+        ("GRP2612", 0, 4, 16),
+        ("GRP2613", 0, 6, 24),
+        ("GRP2614", 24, 4, 16),
+        ("GRP2615", 0, 10, 40),
+        ("GRP2616", 24, 6, 24),
+        ("GRP2624", 0, 8, 32),
+        ("GRP2634", 10, 8, 32),
+        ("GRP2636", 24, 12, 48),
+        ("GRP2650", 0, 14, 56),
+        ("GRP2670", 0, 12, 48),
+    ];
+    let model = model.to_ascii_uppercase();
+    let (name, physical, fixed, screen) = MODELS.iter().find(|(name, ..)| model.contains(name))?;
+    Some(GrandstreamKeys { physical: *physical, fixed: *fixed, screen: *screen, old_codes: name.starts_with("GXP21") })
+}
+
+impl GrandstreamKeys {
+    /// Settings that make keys watch these numbers: the physical ones first. Other keys are left as they are,
+    /// as somebody may have set them on the phone.
+    fn watching(&self, keys: &[(String, String)]) -> Vec<(String, String)> {
+        let physical = (1..=self.physical).map(|n| (physical_key(n), "1"));
+        let screen = (2..=self.screen.min(24)).map(|n| (screen_key(n), if self.old_codes && n <= self.fixed { "11" } else { "1" }));
+        let places = physical.chain(screen);
+        keys.iter()
+            .zip(places)
+            .flat_map(|((number, label), (p, busy_lamp))| {
+                // Its kind, account (0 is the first), label and number.
+                let values = [busy_lamp, "0", label, number].map(str::to_string);
+                p.into_iter().map(|p| format!("P{p}")).zip(values).collect::<Vec<_>>()
+            })
+            .collect()
+    }
+}
+
+/// The P-values of a physical key: kind, account, label, number.
+fn physical_key(n: u32) -> [u32; 4] {
+    let four = |first| [first, first + 1, first + 2, first + 3];
+    match n {
+        1..=7 => [322 + n, 298 + 3 * n, 299 + 3 * n, 300 + 3 * n],
+        8 => four(353),
+        9..=18 => four(357 + 4 * (n - 9)),
+        _ => four(1440 + 4 * (n - 19)),
+    }
+}
+
+/// The same of a key at the screen, of which we know the first 24.
+fn screen_key(n: u32) -> [u32; 4] {
+    match n {
+        1..=6 => [1361 + 2 * n, 1362 + 2 * n, 1463 + 2 * n, 1464 + 2 * n],
+        _ => std::array::from_fn(|i| 23800 + 4 * (n - 7) + i as u32),
+    }
+}
+
 /// Vendor settings for the phonebook and for keys that watch other numbers.
 /// `base` is where the phonebook is, such as `10.0.0.5:8080/provision`.
-fn extras(vendor: &str, base: Option<&str>, watches: &[String], names: &[(String, String)]) -> Vec<(String, String)> {
+fn extras(vendor: &str, base: Option<&str>, keys: &[(String, String)]) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     let mut set = |k: &str, v: &str| out.push((k.to_string(), v.to_string()));
     match vendor {
@@ -463,14 +619,12 @@ fn extras(vendor: &str, base: Option<&str>, watches: &[String], names: &[(String
             set("account.1.direct_pickup_code", "**");
             set("account.1.group_pickup_code", "*8");
             // The first key is the phone's own line.
-            for (i, n) in watches.iter().enumerate() {
-                let name = names.iter().find(|(x, _)| x == n).map(|(_, name)| name.clone());
-                let parked = crate::control::parking::place(n).flatten().map(|p| format!("Park {p}"));
+            for (i, (number, label)) in keys.iter().enumerate() {
                 let key = format!("linekey.{}", i + 2);
                 set(&format!("{key}.type"), "16");
                 set(&format!("{key}.line"), "1");
-                set(&format!("{key}.value"), n);
-                set(&format!("{key}.label"), &name.or(parked).unwrap_or_else(|| n.clone()));
+                set(&format!("{key}.value"), number);
+                set(&format!("{key}.label"), label);
                 set(&format!("{key}.pickup_value"), "**");
             }
         }
@@ -571,18 +725,12 @@ async fn find_account(
 /// unreadable file → empty (a no-op): the overlay is optional and never fails a provisioning
 /// request. Parsing is delegated to [`parse_overlay`].
 async fn load_overlay(provision_dir: &str, vendor: &str) -> Vec<(String, String)> {
-    let path = format!("{}/{}.cfg", provision_dir.trim_end_matches('/'), vendor);
-    match tokio::fs::read_to_string(&path).await {
-        Ok(text) => {
-            let pairs = parse_overlay(&text);
-            if !pairs.is_empty() {
-                tracing::debug!(vendor = %vendor, path = %path, lines = pairs.len(), "provisioning overlay loaded");
-            }
-            pairs
-        }
-        // The common case is "no overlay configured" — not an error worth logging.
-        Err(_) => Vec::new(),
-    }
+    parse_overlay(&overlay_file(provision_dir, vendor).await)
+}
+
+/// The overlay as it was written; empty if there is none, which is the common case.
+async fn overlay_file(provision_dir: &str, vendor: &str) -> String {
+    tokio::fs::read_to_string(format!("{}/{vendor}.cfg", provision_dir.trim_end_matches('/'))).await.unwrap_or_default()
 }
 
 /// Parse an overlay file body into `(key, value)` pairs.
@@ -904,6 +1052,8 @@ fn vendor_from_user_agent(ua: &str) -> Option<&'static str> {
         Some("grandstream")
     } else if ua.contains("fanvil") {
         Some("fanvil")
+    } else if ua.contains("snom") {
+        Some("snom")
     } else if ua.contains("polycom") || ua.contains("poly") {
         Some("polycom")
     } else {
@@ -918,6 +1068,8 @@ struct ProvisionRequest {
     mac: String,
     /// True when the requested filename ended in `.xml` (Grandstream's XML config form).
     wants_xml: bool,
+    /// True when only a Snom phone asks for such a name.
+    of_snom: bool,
 }
 
 /// Parse a provisioning filename into the MAC it addresses and the format the phone wants.
@@ -925,7 +1077,8 @@ struct ProvisionRequest {
 /// Phones name their own config file, so we accept every shape they ask for:
 ///   * `<mac>.cfg` / bare `<mac>` — Yealink and the generic convention,
 ///   * `cfg<mac>` / `cfg<mac>.cfg` / `cfg<mac>.xml` — Grandstream (it prefixes `cfg` and, on
-///     newer firmware, appends `.xml`).
+///     newer firmware, appends `.xml`),
+///   * `snomD345-<MAC>.htm` — Snom.
 ///
 /// The MAC may carry `:`/`-`/`.` separators and any case. A trailing `.xml` selects the XML form;
 /// the leading `cfg` is Grandstream's prefix — and since a valid 12-hex MAC can never begin with
@@ -938,9 +1091,12 @@ fn parse_provision_target(s: &str) -> Option<ProvisionRequest> {
     let stem = lower
         .strip_suffix(".xml")
         .or_else(|| lower.strip_suffix(".cfg"))
+        .or_else(|| lower.strip_suffix(".htm"))
         .unwrap_or(&lower);
     // Strip Grandstream's leading `cfg` prefix when present (unambiguous: `g` is not hex).
     let stem = stem.strip_prefix("cfg").unwrap_or(stem);
+    let of_snom = stem.starts_with("snom");
+    let stem = if of_snom { stem.rsplit_once('-')?.1 } else { stem };
     // Remove the accepted MAC separators.
     let cleaned: String = stem
         .chars()
@@ -948,7 +1104,7 @@ fn parse_provision_target(s: &str) -> Option<ProvisionRequest> {
         .collect();
     // Must be exactly 12 hex digits.
     if cleaned.len() == 12 && cleaned.bytes().all(|b| b.is_ascii_hexdigit()) {
-        Some(ProvisionRequest { mac: cleaned, wants_xml })
+        Some(ProvisionRequest { mac: cleaned, wants_xml, of_snom })
     } else {
         None
     }
@@ -964,12 +1120,47 @@ mod tests {
         let book = phonebook_xml(&names, true);
         assert!(book.contains("<Name>Bo &amp; Co &lt;x&gt;</Name><Telephone>201</Telephone>"));
         assert!(phonebook_xml(&names, false).contains("<phonenumber>201</phonenumber>"));
-        let y = extras("yealink", Some("10.0.0.6:8080/provision"), &["201".into(), "*701".into()], &names);
+        let y = extras("yealink", Some("10.0.0.6:8080/provision"), &watch_keys(&["201".into(), "*701".into()], &names));
         let has = |k: &str, v: &str| y.iter().any(|(a, b)| a == k && b == v);
         assert!(has("linekey.2.value", "201") && has("linekey.3.label", "Park 1"));
         assert!(has("remote_phonebook.data.1.url", "http://10.0.0.6:8080/provision/yealink-phonebook.xml"));
-        let g = extras("grandstream", Some("10.0.0.6:8080/provision"), &[], &names);
+        let g = extras("grandstream", Some("10.0.0.6:8080/provision"), &[]);
         assert_eq!(g[1], ("P331".to_string(), "10.0.0.6:8080/provision".to_string()));
+    }
+
+    #[test]
+    fn grandstream_keys_watch_others() {
+        // As in Grandstream's templates, first and last of each run of numbers.
+        assert_eq!([1, 7, 8, 9, 18, 19, 24].map(physical_key), [
+            [323, 301, 302, 303],
+            [329, 319, 320, 321],
+            [353, 354, 355, 356],
+            [357, 358, 359, 360],
+            [393, 394, 395, 396],
+            [1440, 1441, 1442, 1443],
+            [1460, 1461, 1462, 1463],
+        ]);
+        assert_eq!([1, 6, 7, 24].map(screen_key), [
+            [1363, 1364, 1465, 1466],
+            [1373, 1374, 1475, 1476],
+            [23800, 23801, 23802, 23803],
+            [23868, 23869, 23870, 23871],
+        ]);
+        let keys: Vec<_> = (201..240).map(|n| (n.to_string(), format!("Phone {n}"))).collect();
+        let on = |ua: &str| grandstream_keys(ua).unwrap().watching(&keys);
+        let has = |all: &[(String, String)], p: &str, v: &str| all.iter().any(|(a, b)| a == p && b == v);
+        // The same key has another code when it is one of the first.
+        assert!(has(&on("Grandstream Model HW GXP2140 SW 1.0.11.79"), "P1369", "11"));
+        assert!(has(&on("Grandstream GXP2170 1.0.11.79"), "P1365", "11"));
+        assert!(has(&on("gxp2140"), "P1371", "1"));
+        assert!(has(&on("Grandstream GRP2612 1.0.13.127"), "P1369", "1"));
+        // Physical keys come first, then those at the screen, but never the phone's own line.
+        let both = on("Grandstream GXP2130 1.0.11.79");
+        assert!(has(&both, "P303", "201") && has(&both, "P356", "208") && has(&both, "P1468", "209"));
+        assert!(has(&both, "P1365", "11") && has(&both, "P1369", "1"));
+        assert_eq!(both.len(), 4 * (8 + 11));
+        assert!(!both.iter().any(|(p, _)| p == "P1363"));
+        assert_eq!(grandstream_keys("Grandstream GXP1625 1.0.7.70"), None); // has no such keys
     }
 
     #[test]
@@ -986,6 +1177,133 @@ mod tests {
         assert!(has("yealink", "account.1.sip_server.1.transport_type", "2"));
         assert!(has("yealink", "static.trusted_certificates.url", "http://10.0.0.6:8080/provision/authority.crt"));
         assert!(has("grandstream", "P47", "acme.example") && has("grandstream", "P48", "10.0.0.6:5061"));
+    }
+
+    /// Everything a Snom or Fanvil phone could be told, but for what `change` does to it.
+    fn told(change: impl FnOnce(&mut Phone), render: fn(&Phone) -> String) -> String {
+        let connect = Connect { domain: None, proxy: "10.0.0.6".into(), port: 5060, tls_port: None };
+        let pairs = |all: &[(&str, &str)]| all.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+        let names = pairs(&[("201", "Bo & \"Co\""), ("202", "Ann")]);
+        let keys = pairs(&[("201", "Bo & \"Co\""), ("*701", "Park 1")]);
+        let mut phone = Phone {
+            mac: "000413a11fa7",
+            file: "snomD345-000413A11FA7.htm",
+            user_agent: None,
+            number: "202",
+            name: "Ann",
+            secret: "s3<cr3t",
+            connect: &connect,
+            ntp: "10.0.0.9",
+            zone: Some("Europe/Berlin"),
+            admin_password: None,
+            base: Some("10.0.0.6:8080/provision"),
+            names: &names,
+            keys: &keys,
+            authority: Some("-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\n"),
+            overlay: &[],
+            raw_overlay: "",
+        };
+        change(&mut phone);
+        render(&phone)
+    }
+
+    #[test]
+    fn a_snom_gets_its_settings() {
+        assert_eq!(
+            told(|_| (), snom::render),
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<settings>\n<phone-settings>\n\
+             <user_active idx=\"1\" perm=\"\">on</user_active>\n\
+             <user_realname idx=\"1\" perm=\"\">Ann</user_realname>\n\
+             <user_name idx=\"1\" perm=\"\">202</user_name>\n\
+             <user_pname idx=\"1\" perm=\"\">202</user_pname>\n\
+             <user_pass idx=\"1\" perm=\"\">s3&lt;cr3t</user_pass>\n\
+             <user_host idx=\"1\" perm=\"\">10.0.0.6</user_host>\n\
+             <user_outbound idx=\"1\" perm=\"\"></user_outbound>\n\
+             <user_srtp idx=\"1\" perm=\"\">off</user_srtp>\n\
+             <user_savp idx=\"1\" perm=\"\">off</user_savp>\n\
+             <user_auth_tag idx=\"1\" perm=\"\">off</user_auth_tag>\n\
+             <user_expiry idx=\"1\" perm=\"\">3600</user_expiry>\n\
+             <user_mailbox idx=\"1\" perm=\"\">202</user_mailbox>\n\
+             <user_mailbox_retrieve idx=\"1\" perm=\"\">*97</user_mailbox_retrieve>\n\
+             <ntp_server perm=\"\">10.0.0.9</ntp_server>\n\
+             <timezone perm=\"\">GER+1</timezone>\n\
+             </phone-settings>\n\
+             <functionKeys e=\"2\">\n\
+             <fkey idx=\"1\" context=\"active\" label=\"Bo &amp; &quot;Co&quot;\" perm=\"\">blf sip:201@10.0.0.6;user=phone</fkey>\n\
+             <fkey idx=\"2\" context=\"active\" label=\"Park 1\" perm=\"\">blf sip:*701@10.0.0.6;user=phone</fkey>\n\
+             </functionKeys>\n\
+             <tbook e=\"2\">\n\
+             <item context=\"active\" type=\"\"><name>Bo &amp; &quot;Co&quot;</name><number>201</number><number_type>sip</number_type></item>\n\
+             </tbook>\n\
+             </settings>\n"
+        );
+    }
+
+    #[test]
+    fn a_snom_is_told_about_encryption_locks_and_what_the_operator_wants() {
+        let connect: &'static _ = Box::leak(Box::new(Connect { domain: Some("acme.example".into()), proxy: "10.0.0.6".into(), port: 5060, tls_port: Some(5061) }));
+        let overlay: &'static [_] = [("timezone", "USA-5"), ("language", "Deutsch")].map(|(k, v)| (k.to_string(), v.to_string())).to_vec().leak();
+        let all = told(|p| (p.connect, p.admin_password, p.overlay) = (connect, Some("pw"), overlay), snom::render);
+        let has = |line: &str| assert!(all.contains(line), "{line}\n{all}");
+        has(">acme.example</user_host>");
+        has(">10.0.0.6:5061;transport=tls</user_outbound>");
+        has(">mandatory</user_savp>");
+        has("<certificate type=\"base64\">\nQUJD\n</certificate>");
+        has("<http_pass perm=\"\">pw</http_pass>");
+        has("<admin_mode perm=\"\">off</admin_mode>");
+        has("<timezone perm=\"\">USA-5</timezone>");
+        has("<language perm=\"\">Deutsch</language>");
+        assert!(!all.contains("GER+1"));
+        // Another make of web page, few keys, or a model we have never heard of.
+        let d8 = told(|p| (p.file, p.admin_password) = ("snomD865-000413A11FA7.htm", Some("pw")), snom::render);
+        assert!(d8.contains("<webserver_admin_password") && !d8.contains("<http_pass"));
+        let d120 = told(|p| p.file = "snomD120-000413A11FA7.htm", snom::render);
+        assert!(d120.contains("idx=\"1\" context") && !d120.contains("idx=\"2\" context"));
+        assert!(!told(|p| p.file = "snomX9-000413A11FA7.htm", snom::render).contains("<fkey"));
+    }
+
+    #[test]
+    fn a_fanvil_gets_its_settings() {
+        let first = format!("<<VOIP CONFIG FILE>>Version:2.0002{}\r\n", " ".repeat(28));
+        assert_eq!(first.len(), 64);
+        let expected = first
+            + "<GLOBAL CONFIG MODULE>\r\n\
+               SNTP Server        :10.0.0.9\r\n\
+               Enable SNTP        :1\r\n\
+               Time Zone          :4\r\n\
+               Location           :11\r\n\
+               <SIP CONFIG MODULE>\r\n\
+               SIP1 Phone Number  :202\r\n\
+               SIP1 Display Name  :Ann\r\n\
+               SIP1 Sip Name      :10.0.0.6\r\n\
+               SIP1 Register Addr :10.0.0.6\r\n\
+               SIP1 Register Port :5060\r\n\
+               SIP1 Register User :202\r\n\
+               SIP1 Register Pswd :s3<cr3t\r\n\
+               SIP1 Register TTL  :3600\r\n\
+               SIP1 Enable Reg    :1\r\n\
+               SIP1 Transport     :0\r\n\
+               SIP1 MWI Num       :*97\r\n\
+               <PHONE CONFIG MODULE>\r\n\
+               XML-PBook1 Name    :Directory\r\n\
+               XML-PBook1 Addr    :http://10.0.0.6:8080/provision/yealink-phonebook.xml\r\n\
+               <<END OF FILE>>\r\n";
+        assert_eq!(told(|_| (), fanvil::render), expected);
+        let more = told(
+            |p| (p.name, p.admin_password, p.raw_overlay) = ("A\nSIP1 Enable Reg:0", Some("pw"), "<PHONE CONFIG MODULE>\nLCD Title          :Us\n"),
+            fanvil::render,
+        );
+        assert!(more.contains("Account1 Password  :pw\r\n") && more.contains("Account2 Password  :pw\r\n"));
+        assert!(more.contains("SIP1 Display Name  :ASIP1 Enable Reg:0\r\n"));
+        assert!(more.ends_with("<PHONE CONFIG MODULE>\r\nLCD Title          :Us\r\n<<END OF FILE>>\r\n"));
+    }
+
+    #[test]
+    fn a_snom_asks_by_model_and_address() {
+        let asked = parse_provision_target("snomD345-000413A11FA7.htm").unwrap();
+        assert_eq!((asked.mac.as_str(), asked.of_snom, asked.wants_xml), ("000413a11fa7", true, false));
+        assert!(parse_provision_target("snomD345.htm").is_none() && parse_provision_target("snomD345-firmware.htm").is_none());
+        assert_eq!(vendor_from_user_agent("Mozilla/4.0 (compatible; snomD345-SIP 10.1.1)"), Some("snom"));
     }
 
     #[test]
