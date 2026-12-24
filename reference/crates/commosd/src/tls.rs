@@ -76,6 +76,10 @@ mod imp {
         pub fn replace(&self, _: &[u8], _: &[u8]) -> anyhow::Result<()> {
             anyhow::bail!(NO)
         }
+
+        pub fn is_for(&self, _: &str) -> bool {
+            false
+        }
     }
 
     #[derive(Clone, Default)]
@@ -99,7 +103,8 @@ mod imp {
     use std::sync::{Arc, OnceLock, RwLock};
     use tokio_rustls::rustls::crypto::{ring, CryptoProvider};
     use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-    use tokio_rustls::rustls::server::{ClientHello, ResolvesServerCert};
+    use tokio_rustls::rustls::client::verify_server_name;
+    use tokio_rustls::rustls::server::{ClientHello, ParsedCertificate, ResolvesServerCert};
     use tokio_rustls::rustls::sign::CertifiedKey;
     use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig};
     use tokio_rustls::TlsConnector;
@@ -175,6 +180,14 @@ mod imp {
             let new = certified(chain, key)?;
             *self.0.write().expect("certificate") = new;
             Ok(())
+        }
+
+        /// Whether somebody who connects to `name` finds it in the certificate.
+        pub fn is_for(&self, name: &str) -> bool {
+            let now = self.0.read().expect("certificate").clone();
+            let cert = now.cert.first().and_then(|c| ParsedCertificate::try_from(c).ok());
+            let name = ServerName::try_from(name).ok();
+            cert.zip(name).is_some_and(|(c, n)| verify_server_name(&c, &n).is_ok())
         }
 
         pub fn server_config(self: &Arc<Self>) -> Arc<ServerConfig> {

@@ -201,6 +201,9 @@ object_storage: "s3://my-bucket"                  # any S3-compatible service; l
 database_url: { ref_uri: "env://DATABASE_URL" }   # PostgreSQL; the built-in SQLite if left out
 ```
 
+**A certificate of your own**, such as Let's Encrypt's, protects the phones' settings on their way too: give the box a name
+(`server_name`) and [follow these steps](reference/README.md#a-certificate-of-your-own).
+
 **SQLite or PostgreSQL?** SQLite, for nearly everybody: nothing to run, and the nightly backups include it. PostgreSQL is there if you
 already have a server; back that up with its own tools.
 

@@ -72,7 +72,7 @@ pub(super) fn render(p: &Phone) -> String {
     c.set("LCD Title", p.shown);
     if let Some(base) = p.base {
         c.set("XML-PBook1 Name", "Directory");
-        c.set("XML-PBook1 Addr", &format!("http://{base}/yealink-phonebook.xml"));
+        c.set("XML-PBook1 Addr", &format!("{base}/yealink-phonebook.xml"));
     }
 
     // The operator's own modules, from `provision/fanvil.cfg`, as they are.

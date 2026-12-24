@@ -16,6 +16,8 @@
 #
 # Options:
 #   --media-ip <ip>        RTP/SDP address phones send audio to (default: auto-detected LAN IP)
+#   --server-name <name>   This box's name, e.g. pbx.example.com, for phones to connect to instead of the
+#                          address. It must lead to the media IP for them. For use with --tls-cert.
 #   --timezone <tz>        POSIX/IANA timezone phones display local time in, e.g. "America/New_York"
 #                          (default: this host's timezone; phones show UTC without one)
 #   --ntp-server <host>    Time source phones sync their clock from (default: the CommOS host, which
@@ -58,6 +60,7 @@ SIP_PORT=5060
 SIP_TLS_PORT=5061
 HTTPS_PORT=8443
 MEDIA_IP=""
+SERVER_NAME=""
 TIMEZONE=""
 NTP_SERVER=""
 ADMIN_PASSWORD=""
@@ -105,6 +108,7 @@ while [ $# -gt 0 ]; do
     --recordings-dir) RECORDINGS_DIR="${2%/}"; shift 2;;
     --admin-password) ADMIN_PASSWORD="$2"; shift 2;;
     --no-admin-password) NO_ADMIN_PW=1; shift;;
+    --server-name) SERVER_NAME="$2"; shift 2;;
     --tls) DO_TLS=1; shift;;
     --tls-cert) TLS_CERT="$2"; DO_TLS=1; shift 2;;
     --tls-key) TLS_KEY="$2"; DO_TLS=1; shift 2;;
@@ -381,6 +385,7 @@ fi
   echo "sip_listen: \"0.0.0.0:$SIP_PORT\""
   echo "# media_ip is the address phones send RTP audio to — MUST be reachable from the phones."
   echo "media_ip: \"$MEDIA_IP\""
+  [ -n "$SERVER_NAME" ] && echo "server_name: \"$SERVER_NAME\"   # must lead to media_ip for the phones"
   echo "data_dir: \"$DATA_DIR\""
   if [ -n "$RECORDINGS_DIR" ]; then
     echo "record_calls: true"

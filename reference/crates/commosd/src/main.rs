@@ -602,6 +602,7 @@ async fn run(cfg: Config, chosen: control::settings::Settings, config_path: Path
 
     let bind = cfg.listen.to_string();
     let refresher = control::refresh::Refresher::new(store.clone(), registrations.clone(), exchange.clone(), cfg.media_ip, Default::default());
+    let server_name = server_name(&cfg, default_tenant, &store, &certificates).await;
     let app_state = AppState {
         exchange,
         store: store.clone(),
@@ -624,6 +625,7 @@ async fn run(cfg: Config, chosen: control::settings::Settings, config_path: Path
         auth,
         admin,
         media_ip: cfg.media_ip,
+        server_name,
         sip_port: cfg.sip_listen.map(|a| a.port()).unwrap_or(5060),
         dial_tables,
         ntp_server: cfg.ntp_server.clone(),
@@ -813,6 +815,43 @@ fn phones_file(cfg: &Config) -> PathBuf {
     PathBuf::from(format!("{}/phones.json", cfg.data_dir.trim_end_matches('/')))
 }
 
+/// This box's name, if what is configured can be one.
+fn name_of(said: &str) -> Option<String> {
+    let name = said.trim().trim_end_matches('.').to_ascii_lowercase();
+    control::settings::is_name(&name).then_some(name)
+}
+
+/// The name phones are told, after a look at what could go wrong with it.
+async fn server_name(
+    cfg: &Config,
+    owner: commos_core::common::Uuid,
+    store: &Arc<dyn store::Store>,
+    certificates: &control::certificates::Certificates,
+) -> Option<String> {
+    let said = cfg.server_name.as_deref()?;
+    let Some(name) = name_of(said) else {
+        tracing::warn!("server_name must be a name like pbx.example.com, not {said:?}; phones are told the address instead");
+        return None;
+    };
+    let others = store.organisations().await.unwrap_or_default();
+    if others.iter().any(|o| o.base.id != owner && sip::server::domain_of(o).as_deref() == Some(&name)) {
+        tracing::warn!("{name} is the SIP domain of one of the organisations here, so it cannot be this box's name too; phones are told the address instead");
+        return None;
+    }
+    if certificates.is_operators() && !certificates.is_operators_for(&name) {
+        tracing::warn!("the certificate in sip_tls_cert is not for {name}: phones may refuse to connect");
+    }
+    let (asked, ours) = (name.clone(), cfg.media_ip);
+    tokio::spawn(async move {
+        match tokio::net::lookup_host((asked.as_str(), 0)).await.map(|mut a| a.any(|a| a.ip() == ours)) {
+            Ok(true) => {}
+            Ok(false) => tracing::warn!("{asked} leads elsewhere than to {ours}, seen from here: phones may not find this box"),
+            Err(e) => tracing::warn!("{asked} cannot be found from here ({e}): phones may not find this box"),
+        }
+    });
+    Some(name)
+}
+
 /// This box's certificates: the operator's own if they named one.
 fn certificates(
     cfg: &Config,
@@ -830,6 +869,7 @@ fn certificates(
     };
     let mut names: Vec<String> = vec![cfg.media_ip.to_string()];
     names.extend(cfg.external_ip.map(|ip| ip.to_string()));
+    names.extend(cfg.server_name.as_deref().and_then(name_of));
     let host = std::fs::read_to_string("/etc/hostname").unwrap_or_default().trim().to_ascii_lowercase();
     if !host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.') {
         names.push(format!("{host}.local"));

@@ -85,6 +85,7 @@ fn state() -> AppState {
         ),
         restart: Default::default(),
         settings: crate::control::settings::Settings::over(&format!("data_dir: \"{data}\"\nhttps_listen: null"), &mut Vec::new()).unwrap().1,
+        server_name: None,
         phone_encryption: false,
         sips_port: None,
         https_port: Some(8443),

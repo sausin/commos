@@ -494,6 +494,25 @@ pub struct ProvisioningGuide {
     pub note: String,
 }
 
+impl ProvisioningGuide {
+    /// The same for phones that fetch their settings from `address`, encrypted.
+    pub fn at(self, address: &str) -> Self {
+        let url = format!("{address}/provision");
+        let moved = |s: String| s.replace(&self.provisioning_url, &url);
+        ProvisioningGuide {
+            dhcp_option_66: moved(self.dhcp_option_66),
+            dhcp_dnsmasq: self.dhcp_dnsmasq.into_iter().map(moved).collect(),
+            note: moved(self.note),
+            tls: true,
+            tls_advice: "Phones fetch their settings encrypted, from this box's name. They have to know who issued \
+                         its certificate, and to have the right time. Try it with one phone first."
+                .into(),
+            provisioning_url: url,
+            ..self
+        }
+    }
+}
+
 /// Build the auto-provisioning guide. `tls` controls whether phones are pointed at HTTPS/SIPS
 /// or plain HTTP/SIP-UDP.
 ///
@@ -962,6 +981,10 @@ mod tests {
         assert!(on.provisioning_url.starts_with("https://"));
         assert!(on.tls);
         assert!(on.dns_bind_zone.iter().any(|l| l.contains("_sips._tcp")));
+        let named = off.at("https://pbx.example.com:8443");
+        assert_eq!(named.dhcp_option_66, "https://pbx.example.com:8443/provision/");
+        assert!(named.tls && named.dhcp_dnsmasq.iter().any(|l| l.contains("https://pbx.example.com:8443/provision/")));
+        assert!(!format!("{:?} {}", named.dhcp_dnsmasq, named.note).contains("http://"));
         // The advice must warn that self-signed certs are rejected.
         assert!(on.tls_advice.to_lowercase().contains("self-signed"));
     }

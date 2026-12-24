@@ -663,8 +663,8 @@ pub async fn get_sip_credential(
     let ext = ext.ok_or_else(|| Problem::not_found("no such extension"))?;
     let password = st.provisioning.ensure_credential(admin.tenant_id, &ext.number).await.map_err(prob)?;
     let server = match st.sip_port {
-        5060 => st.media_ip.to_string(),
-        port => format!("{}:{port}", st.media_ip),
+        5060 => st.phones_connect_to(),
+        port => format!("{}:{port}", st.phones_connect_to()),
     };
     let (server, outbound_proxy) = match super::provision::domain_of(&st, admin.tenant_id).await.map_err(internal)? {
         Some(domain) => (domain, Some(server)),

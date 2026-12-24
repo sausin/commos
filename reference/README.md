@@ -165,6 +165,30 @@ ephemeral in-process store (tests), set `database_url` to `memory://`.
   agent (basic ACD) and emits `AgentStateChanged`.
 - `GET /_introspect/events[/stream]` — **non-normative** view of the event bus for bring-up; not part of the contract.
 
+### A certificate of your own
+
+With `server_name` (in the dashboard: Settings, *This box's name*) and a certificate
+for that name, phones connect to the name and can check who answers. Their settings and phonebook then come over
+HTTPS too, from `https://<name>:8443/provision/`, which the dashboard gives as the address for option 66. With Let's Encrypt:
+
+```yaml
+server_name:      "pbx.example.com"      # has to lead to media_ip for the phones; it need not be reachable from outside
+sip_tls_cert:     "/etc/letsencrypt/live/pbx.example.com/fullchain.pem"
+sip_tls_key:      { ref_uri: "file:///etc/letsencrypt/live/pbx.example.com/privkey.pem" }
+https_listen:     "0.0.0.0:8443"
+sips_listen:      "0.0.0.0:5061"
+phone_encryption: true
+```
+
+Or give the installer `--server-name`, `--tls-cert` and `--tls-key`, and turn on `phone_encryption` in the dashboard. Get the certificate with
+certbot's DNS challenge, for which the box need not be on the internet. A renewed one is taken up within the hour.
+Only root can read those files, which is whom the installer's service runs as; in Docker, or as another user, copy them to where CommOS can read them, from a
+certbot `--deploy-hook`, the key first. CommOS warns when it starts if the name leads elsewhere or is not in the certificate.
+
+Try it with one phone: it has to know Let's Encrypt (older firmware may not) and have the right time. The plain HTTP
+port goes on answering, so a phone is only as protected as the address it was given. Setup files are still given
+to private addresses only.
+
 ### SIP signalling (Volume 7)
 
 `commosd` listens for **SIP over UDP** (default `0.0.0.0:5060`, `sip_listen: null` disables;

@@ -24,7 +24,7 @@ top ten below has landed. The FreePBX **module / AGI / dialplan ecosystem is a d
 
 ### Still open
 
-- **To be confirmed on real equipment**: provisioning of Yealink, Grandstream, Snom and Fanvil phones (TLS, outbound proxy,
+- **To be confirmed on real equipment**: provisioning of Yealink, Grandstream, Snom and Fanvil phones (TLS, a public certificate with `server_name`, outbound proxy,
   phonebook, voicemail and line keys; the last two makes from their makers' documents alone), busy lamps, intercom auto-answer, a carrier over TLS, browsers other than
   Chromium, and PostgreSQL under load.
 - **SRTP for desk phones needs TLS signalling**, by design: the key travels in it. Browsers agree on keys

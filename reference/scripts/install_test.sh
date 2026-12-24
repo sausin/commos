@@ -178,6 +178,15 @@ run_install "$LOG" --media-ip 10.0.0.8 --data-dir "$WORK/case8b" --bin "$FAKE_BI
 rc=$?
 check "$([ "$rc" != "0" ] && echo 0 || echo 1)" "refuses a recordings directory that does not exist"
 
+# -- 9. --server-name goes with a certificate of one's own -------------------------------------
+D="$WORK/case9"; LOG="$WORK/case9.log"; echo cert > "$WORK/chain.pem"; echo key > "$WORK/key.pem"
+run_install "$LOG" --media-ip 10.0.0.9 --data-dir "$D" --bin "$FAKE_BIN" --no-sounds --no-admin-password --server-name pbx.example.com --tls-cert "$WORK/chain.pem" --tls-key "$WORK/key.pem"
+rc=$?
+echo "case 9: --server-name"
+assert_eq "$rc" "0" "installs with a name and a certificate"
+grep -q '^server_name: "pbx.example.com"' "$D/pbx.yaml"; check "$?" "server_name is written"
+grep -q '^sips_listen: ' "$D/pbx.yaml"; check "$?" "encrypted phone connections are on"
+
 # summary ---------------------------------------------------------------------------------
 echo "----------------------------------------"
 if [ "$FAIL" -eq 0 ]; then

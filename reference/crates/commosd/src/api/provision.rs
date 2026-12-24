@@ -89,7 +89,7 @@ struct Phone<'a> {
     ntp: &'a str,
     zone: Option<&'a str>,
     admin_password: Option<&'a str>,
-    /// Where the phonebook is, such as `10.0.0.5:8080/provision`.
+    /// Where the phonebook is, such as `http://10.0.0.5:8080/provision`.
     base: Option<&'a str>,
     names: &'a [(String, String)],
     keys: &'a [(String, String)],
@@ -110,10 +110,11 @@ const PAGE_SIZE: usize = 200;
 /// case. We parse out the MAC (and whether the XML form was requested), find the Extension bound
 /// to it, and return the vendor's config. Panic-free: bad input → 404, store error → 500, both
 /// as plain text a phone's log can surface.
-pub async fn provision(
+pub(super) async fn provision(
     State(st): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
+    asked_at: super::keys::Base,
     Path(file): Path<String>,
 ) -> Response {
     // 0. Phone auto-provisioning hands back the extension's *real* SIP secret in cleartext, so
@@ -236,7 +237,7 @@ pub async fn provision(
 
     // 4. Registrar the phone should REGISTER against. Read optimistically from AppState;
     //    a real deployment may instead derive these from the request Host header.
-    let registrar_host = st.media_ip.to_string();
+    let registrar_host = st.phones_connect_to();
     let registrar_port = st.sip_port;
     let connect = Connect {
         domain: org.as_ref().map(domain_for),
@@ -295,12 +296,16 @@ pub async fn provision(
         Some(o) => format!("provision/{}", o.slug),
         None => "provision".to_string(),
     };
-    let base = host.map(|h| format!("{h}/{place}"));
+    let https = asked_at.0.starts_with("https:");
+    let at = st.secure_address().or_else(|| host.map(|h| format!("{}://{h}", if https { "https" } else { "http" })));
+    let base = at.as_ref().map(|at| format!("{at}/{place}"));
+    // Phones need not be told whom to believe about a certificate that is not from us.
+    let by_us = !st.certificates.is_operators();
     let names = names(&st, tenant).await.unwrap_or_default();
     let keys = watch_keys(&account.watches, &names);
     if matches!(vendor.as_str(), "snom" | "fanvil") {
         let raw_overlay = overlay_file(&st.provision_dir, &vendor).await;
-        let authority = st.certificates.authority_certificate();
+        let authority = st.certificates.authority_certificate().filter(|_| by_us);
         let phone = Phone {
             mac: &mac,
             file: &file,
@@ -335,7 +340,7 @@ pub async fn provision(
             None => tracing::warn!(%mac, ?user_agent, "provisioning: this model has no keys that can show others, or is not known to us"),
         }
     }
-    settings.extend(connect.settings(&vendor, host));
+    settings.extend(connect.settings(&vendor, at.as_deref().filter(|_| by_us)));
     settings.extend(on_screen(&vendor, &display_name, &shown));
     settings.extend(overlay);
     let overlay = last_of_each(settings);
@@ -462,7 +467,8 @@ struct Connect {
 }
 
 impl Connect {
-    fn settings(&self, vendor: &str, host: Option<&str>) -> Vec<(String, String)> {
+    /// `issuer` is where a phone can fetch the certificate of who signed ours, such as `http://10.0.0.5:8080`.
+    fn settings(&self, vendor: &str, issuer: Option<&str>) -> Vec<(String, String)> {
         let port = self.tls_port.unwrap_or(self.port);
         let mut out: Vec<(&str, String)> = Vec::new();
         match vendor {
@@ -472,7 +478,7 @@ impl Connect {
                     out.push(("account.1.sip_server.1.port", port.to_string()));
                     // When the other side can.
                     out.push(("account.1.srtp_encryption", "1".into()));
-                    out.extend(host.map(|h| ("static.trusted_certificates.url", format!("http://{h}/provision/authority.crt"))));
+                    out.extend(issuer.map(|at| ("static.trusted_certificates.url", format!("{at}/provision/authority.crt"))));
                 }
                 if let Some(d) = &self.domain {
                     out.push(("account.1.sip_server.1.address", d.clone()));
@@ -641,7 +647,7 @@ fn extras(vendor: &str, base: Option<&str>, keys: &[(String, String)]) -> Vec<(S
     match vendor {
         "yealink" => {
             if let Some(base) = base {
-                set("remote_phonebook.data.1.url", &format!("http://{base}/yealink-phonebook.xml"));
+                set("remote_phonebook.data.1.url", &format!("{base}/yealink-phonebook.xml"));
                 set("remote_phonebook.data.1.name", "Directory");
             }
             set("account.1.direct_pickup_code", "**");
@@ -658,9 +664,13 @@ fn extras(vendor: &str, base: Option<&str>, keys: &[(String, String)]) -> Vec<(S
         }
         "grandstream" => {
             if let Some(base) = base {
-                // Fetched over HTTP, as `phonebook.xml` under this path, and again every 12 hours.
-                set("P330", "1");
-                set("P331", base);
+                // Fetched over HTTP (1) or HTTPS (3), as `phonebook.xml` under this path, and again every 12 hours.
+                let (how, path) = match base.strip_prefix("https://") {
+                    Some(path) => ("3", path),
+                    None => ("1", base.trim_start_matches("http://")),
+                };
+                set("P330", how);
+                set("P331", path);
                 set("P332", "720");
             }
         }
@@ -956,7 +966,7 @@ fn grandstream_pvalues(
 #[allow(clippy::too_many_arguments)]
 fn render_grandstream(ext_number: &str, display_name: &str, secret: &str, registrar: &str, port: u16, ntp_server: &str, timezone: Option<&str>, admin_password: Option<&str>, overlay: &[(String, String)]) -> String {
     let mut out = String::from("# CommOS auto-provisioning config (Grandstream, plain-text P-values)\n");
-    for (code, value) in grandstream_pvalues(ext_number, display_name, secret, registrar, port, ntp_server, timezone, admin_password).into_iter().filter(|(c, _)| *c != "P270" || !overlay.iter().any(|(o, _)| o == c)) {
+    for (code, value) in grandstream_pvalues(ext_number, display_name, secret, registrar, port, ntp_server, timezone, admin_password).into_iter().filter(|(c, _)| !overlay.iter().any(|(o, _)| o == c)) {
         out.push_str(&format!("{code} = {value}\n"));
     }
     if !overlay.is_empty() {
@@ -979,7 +989,7 @@ fn render_grandstream_xml(mac: &str, ext_number: &str, display_name: &str, secre
     out.push_str("<gs_provision version=\"1\">\n");
     out.push_str(&format!("  <mac>{}</mac>\n", xml_escape(mac)));
     out.push_str("  <config version=\"1\">\n");
-    for (code, value) in grandstream_pvalues(ext_number, display_name, secret, registrar, port, ntp_server, timezone, admin_password).into_iter().filter(|(c, _)| *c != "P270" || !overlay.iter().any(|(o, _)| o == c)) {
+    for (code, value) in grandstream_pvalues(ext_number, display_name, secret, registrar, port, ntp_server, timezone, admin_password).into_iter().filter(|(c, _)| !overlay.iter().any(|(o, _)| o == c)) {
         out.push_str(&format!("    <{code}>{}</{code}>\n", xml_escape(&value)));
     }
     // Operator overlay (provision/grandstream.cfg): the same `Pxxx = value` pairs, wrapped as XML
@@ -1150,12 +1160,16 @@ mod tests {
         let book = phonebook_xml(&names, true);
         assert!(book.contains("<Name>Bo &amp; Co &lt;x&gt;</Name><Telephone>201</Telephone>"));
         assert!(phonebook_xml(&names, false).contains("<phonenumber>201</phonenumber>"));
-        let y = extras("yealink", Some("10.0.0.6:8080/provision"), &watch_keys(&["201".into(), "*701".into()], &names));
+        let y = extras("yealink", Some("http://10.0.0.6:8080/provision"), &watch_keys(&["201".into(), "*701".into()], &names));
         let has = |k: &str, v: &str| y.iter().any(|(a, b)| a == k && b == v);
         assert!(has("linekey.2.value", "201") && has("linekey.3.label", "Park 1"));
         assert!(has("remote_phonebook.data.1.url", "http://10.0.0.6:8080/provision/yealink-phonebook.xml"));
-        let g = extras("grandstream", Some("10.0.0.6:8080/provision"), &[]);
+        let g = extras("grandstream", Some("http://10.0.0.6:8080/provision"), &[]);
+        assert_eq!(g[0], ("P330".to_string(), "1".to_string()));
         assert_eq!(g[1], ("P331".to_string(), "10.0.0.6:8080/provision".to_string()));
+        let g = extras("grandstream", Some("https://pbx.example.com:8443/provision"), &[]);
+        assert_eq!(g[0], ("P330".to_string(), "3".to_string()));
+        assert_eq!(g[1], ("P331".to_string(), "pbx.example.com:8443/provision".to_string()));
     }
 
     #[test]
@@ -1199,7 +1213,7 @@ mod tests {
         assert!(plain.settings("yealink", None).is_empty() && plain.settings("grandstream", None).is_empty());
         let c = Connect { domain: Some("acme.example".into()), tls_port: Some(5061), ..plain };
         let has = |vendor, k: &str, v: &str| {
-            let all = c.settings(vendor, Some("10.0.0.6:8080"));
+            let all = c.settings(vendor, Some("http://10.0.0.6:8080"));
             all.iter().rev().find(|(a, _)| a == k).is_some_and(|(_, b)| b == v)
         };
         assert!(has("yealink", "account.1.sip_server.1.address", "acme.example"));
@@ -1207,6 +1221,10 @@ mod tests {
         assert!(has("yealink", "account.1.sip_server.1.transport_type", "2"));
         assert!(has("yealink", "static.trusted_certificates.url", "http://10.0.0.6:8080/provision/authority.crt"));
         assert!(has("grandstream", "P47", "acme.example") && has("grandstream", "P48", "10.0.0.6:5061"));
+        // Each setting is said once, so that it is not up to the phone which one counts.
+        let xml = render_grandstream_xml("000b82a1b2c3", "101", "Ann", "s", "10.0.0.6", 5060, "10.0.0.6", None, None, &last_of_each(c.settings("grandstream", None)));
+        assert!(xml.contains("<P130>2</P130>") && xml.contains("<P47>acme.example</P47>"));
+        assert_eq!((xml.matches("<P130>").count(), xml.matches("<P47>").count()), (1, 1));
     }
 
     /// Everything a Snom or Fanvil phone could be told, but for what `change` does to it.
@@ -1227,7 +1245,7 @@ mod tests {
             ntp: "10.0.0.9",
             zone: Some("Europe/Berlin"),
             admin_password: None,
-            base: Some("10.0.0.6:8080/provision"),
+            base: Some("http://10.0.0.6:8080/provision"),
             names: &names,
             keys: &keys,
             authority: Some("-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\n"),
@@ -1608,11 +1626,8 @@ mod tests {
         let (_ct, body) = render("grandstream", false, "aabbccddeeff", "1002", "Room 101", "s3cr3t", "10.0.0.6", 5060, "10.0.0.6", None, None, &overlay);
         // The operator's extra P-value is emitted.
         assert!(body.contains("P1350 = 1"));
-        // Both the built-in and the override are present; the override is emitted last so the
-        // phone (last-value-wins) honours it.
-        let builtin = body.find("P33 = *97").expect("built-in P33 present");
-        let override_ = body.find("P33 = *98").expect("overlay P33 present");
-        assert!(override_ > builtin, "overlay must come after the built-in value");
+        // Only the override is there, so it does not depend on which of two the phone takes.
+        assert!(body.contains("P33 = *98") && !body.contains("P33 = *97"));
     }
 
     #[test]
