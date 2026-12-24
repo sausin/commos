@@ -106,6 +106,11 @@ impl Certificates {
         self.0.files.is_some()
     }
 
+    /// Whether the operator's certificate is for `name`, so that phones who know its issuer accept it.
+    pub fn is_operators_for(&self, name: &str) -> bool {
+        self.is_operators() && self.0.served.lock().expect("certificate").as_ref().is_some_and(|s| s.is_for(name))
+    }
+
     /// Whether any is shown at all.
     pub fn is_serving(&self) -> bool {
         self.0.served.lock().expect("certificate").is_some()

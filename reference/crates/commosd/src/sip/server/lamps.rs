@@ -60,6 +60,8 @@ struct Watch {
     number: String,
     user: String,
     about: About,
+    /// The phone asking is a Snom, which picks calls up in its own way.
+    snom: bool,
     until: Mutex<Instant>,
     wake: Notify,
     /// The phone is owed an answer even if nothing has changed.
@@ -244,6 +246,7 @@ impl SipServer {
             number,
             user,
             about,
+            snom: msg.header("User-Agent").is_some_and(|ua| ua.to_ascii_lowercase().contains("snom")),
             until: Mutex::new(until),
             wake: Notify::new(),
             due: AtomicBool::new(true),
@@ -293,7 +296,7 @@ impl SipServer {
             };
             if w.due.swap(false, Ordering::Relaxed) || over || told != Some(now) {
                 let body = match w.about {
-                    About::Calls => dialog_info(&w.number, self.cfg.media_ip, version, now.0),
+                    About::Calls => dialog_info(&w.number, self.cfg.media_ip, version, now.0, w.snom),
                     About::Messages => voicemail::summary(&format!("sip:{}@{}", w.number, self.cfg.media_ip), now.1),
                 };
                 version += 1;
@@ -325,7 +328,9 @@ impl SipServer {
     }
 }
 
-fn dialog_info(number: &str, ip: IpAddr, version: u32, lamp: Lamp) -> String {
+/// Snom phones pick up a ringing call by calling the address that is said to be at the other end, so that is
+/// the code for picking up. Others would show it.
+fn dialog_info(number: &str, ip: IpAddr, version: u32, lamp: Lamp, snom: bool) -> String {
     let (direction, state) = match lamp {
         Lamp::Idle => ("", "terminated"),
         Lamp::Ringing => (" direction=\"recipient\"", "early"),
@@ -333,10 +338,31 @@ fn dialog_info(number: &str, ip: IpAddr, version: u32, lamp: Lamp) -> String {
     };
     // It is part of an address a phone sent us.
     let number: String = number.chars().filter(|c| c.is_ascii_alphanumeric() || "*#+-_.".contains(*c)).collect();
+    let ends = match lamp {
+        Lamp::Ringing if snom => format!(
+            "<local><identity>sip:{number}@{ip}</identity><target uri=\"sip:{number}@{ip}\"/></local>\
+             <remote><identity>sip:{number}@{ip}</identity><target uri=\"sip:**{number}@{ip}\"/></remote>"
+        ),
+        _ => String::new(),
+    };
     format!(
         "<?xml version=\"1.0\"?>\r\n\
          <dialog-info xmlns=\"urn:ietf:params:xml:ns:dialog-info\" version=\"{version}\" state=\"full\" entity=\"sip:{number}@{ip}\">\r\n\
-         <dialog id=\"{number}\"{direction}><state>{state}</state></dialog>\r\n\
+         <dialog id=\"{number}\"{direction}>{ends}<state>{state}</state></dialog>\r\n\
          </dialog-info>\r\n"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_snom_is_told_how_to_pick_up() {
+        let ip = "10.0.0.6".parse().unwrap();
+        let ringing = |snom| dialog_info("201", ip, 3, Lamp::Ringing, snom);
+        assert!(ringing(true).contains("<target uri=\"sip:**201@10.0.0.6\"/></remote><state>early</state>"));
+        assert!(!ringing(false).contains("remote"));
+        assert!(!dialog_info("201", ip, 3, Lamp::Busy, true).contains("remote"));
+    }
 }

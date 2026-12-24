@@ -54,6 +54,7 @@ pub struct SuggestParams {
 
 /// `GET /v1/onboarding/suggest` — the full auto-detected suggestion for one round-trip setup.
 pub async fn suggest(
+    State(st): State<AppState>,
     _tenant: TenantContext,
     Query(p): Query<SuggestParams>,
 ) -> Result<Json<OnboardingSuggestion>, Problem> {
@@ -62,7 +63,7 @@ pub async fn suggest(
     let domain = p.domain.unwrap_or_else(|| "commos.local".to_string());
     let http_port = p.http_port.unwrap_or(8080);
     let sip_port = p.sip_port.unwrap_or(5060);
-    Ok(Json(onboarding::suggest(
+    let mut found = onboarding::suggest(
         env,
         p.devices,
         &domain,
@@ -70,7 +71,11 @@ pub async fn suggest(
         sip_port,
         p.interface.as_deref(),
         p.tls,
-    )))
+    );
+    if let Some(at) = st.secure_address() {
+        found.provisioning = found.provisioning.at(&at);
+    }
+    Ok(Json(found))
 }
 
 /// Body for `POST /v1/onboarding/apply` — the operator's confirmed choice.
@@ -304,12 +309,12 @@ pub async fn reboot_extension(
     admin: AdminContext,
     Json(body): Json<RebootExtensionBody>,
 ) -> Result<Json<RebootExtensionOutcome>, Problem> {
-    use crate::sip::reboot::{reboot_registered, RebootResult};
+    use crate::sip::reboot::RebootResult;
     let number = body.number.trim().to_string();
     if number.is_empty() {
         return Err(Problem::bad_request("number is required"));
     }
-    match reboot_registered(&st.registrations, &st.store, st.media_ip, admin.tenant_id, &number).await {
+    match st.refresher.restart(admin.tenant_id, &number).await {
         RebootResult::NotRegistered => {
             Err(Problem::not_found(format!("extension {number} is not registered — power the phone on so it registers first")))
         }

@@ -27,7 +27,8 @@ use commos_core::common::Uuid;
 use crate::control::registrations::RegistrationRegistry;
 use crate::sip::message::{self, SipMessage};
 use crate::sip::server::resolve_contact_addr;
-use crate::sip::digest;
+use crate::sip::transport::Responder;
+use crate::sip::{digest, Exchange};
 use crate::store::Store;
 
 /// How long to wait for a response to one NOTIFY before giving up (a phone that simply reboots on
@@ -53,52 +54,82 @@ pub enum RebootResult {
     Sent { authenticated: bool },
 }
 
-/// Ask the phone registered as `ext_number` to reboot and re-provision now.
+/// What a phone is asked to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ask {
+    /// Fetch its settings, without a restart if it can.
+    Refresh,
+    Restart,
+}
+
+/// The way to a phone.
+enum Way {
+    /// From a socket of our own to its address.
+    Direct { socket: UdpSocket, to: SocketAddr },
+    /// Along the connection it keeps to us, as over TLS there is no other.
+    Connection(Arc<Exchange>, Uuid, Responder),
+}
+
+impl Way {
+    async fn send(&self, notify: impl Fn(String, SocketAddr) -> String) -> Option<SipMessage> {
+        match self {
+            Way::Direct { socket, to } => {
+                let us = socket.local_addr().ok()?;
+                send_and_await_response(socket, notify(message::via_header(us), us).as_bytes(), *to).await
+            }
+            Way::Connection(exchange, tenant, flow) => exchange.ask(*tenant, flow, notify).await,
+        }
+    }
+}
+
+/// Ask the phone registered as `ext_number` to fetch its settings, or to restart, which makes it fetch them too.
 ///
-/// Looks up the extension's live registration, sends a `check-sync;reboot=true` NOTIFY to its
-/// contact, and — if the phone answers `401`/`407` — re-sends it authenticated with the phone's
-/// SIP credential. Best-effort: a phone that reboots without a final response is still reported
-/// `Sent`.
-pub async fn reboot_registered(
+/// Looks up the extension's live registration, sends a `check-sync` NOTIFY to its contact, and — if the phone
+/// answers `401`/`407` — re-sends it authenticated with the phone's SIP credential. Best-effort: a phone that
+/// reboots without a final response is still reported `Sent`.
+pub async fn ask_registered(
     registrations: &RegistrationRegistry,
     store: &Arc<dyn Store>,
+    exchange: Option<&Arc<Exchange>>,
     media_ip: IpAddr,
     tenant: Uuid,
     ext_number: &str,
+    ask: Ask,
 ) -> RebootResult {
     // 1. Find the live registration whose AoR user-part is this extension.
-    let Some(reg) = registrations
-        .list(tenant)
-        .into_iter()
-        .find(|r| aor_user(&r.aor).as_deref() == Some(ext_number))
-    else {
+    let Some(reg) = registrations.list(tenant).into_iter().find(|r| r.user() == ext_number) else {
         return RebootResult::NotRegistered;
     };
 
-    // 2. Where to send: the registered contact URI (an IP:port on the phone LAN).
-    let Some(dst) = resolve_contact_addr(&reg.contact).await else {
-        return RebootResult::Unreachable(format!("cannot resolve contact {}", reg.contact));
+    // 2. How to reach it.
+    let way = match (&reg.flow, exchange) {
+        (Some(flow), Some(exchange)) if !flow.is_datagram() => Way::Connection(exchange.clone(), tenant, flow.clone()),
+        _ => {
+            let Some(to) = resolve_contact_addr(&reg.contact).await else {
+                return RebootResult::Unreachable(format!("cannot resolve contact {}", reg.contact));
+            };
+            // Our own socket, bound to the media IP so the Via/Contact carry a reachable sent-by and
+            // the phone's response comes back here. Ephemeral port; isolated from the SIP receive loop.
+            match UdpSocket::bind(SocketAddr::new(media_ip, 0)).await {
+                Ok(socket) => Way::Direct { socket, to },
+                Err(e) => return RebootResult::Unreachable(format!("bind {media_ip}: {e}")),
+            }
+        }
     };
-
-    // 3. Our own socket, bound to the media IP so the Via/Contact carry a reachable sent-by and
-    //    the phone's response comes back here. Ephemeral port; isolated from the SIP receive loop.
-    let bind = SocketAddr::new(media_ip, 0);
-    let sock = match UdpSocket::bind(bind).await {
-        Ok(s) => s,
-        Err(e) => return RebootResult::Unreachable(format!("bind {bind}: {e}")),
-    };
-    let sent_by = sock.local_addr().unwrap_or(bind);
 
     // Stable dialog identifiers, reused across the initial and (if challenged) authenticated send.
     let id = Uuid::now_v7().to_string().replace('-', "");
     let call_id = format!("{id}@{media_ip}");
     let from_tag = &id[0..16];
+    let notify = |cseq: u32, auth: Option<String>| {
+        let (reg, call_id) = (&reg, &call_id);
+        move |via: String, us: SocketAddr| build_check_sync_notify(ask, via, us, &reg.contact, &reg.aor, call_id, from_tag, cseq, auth.as_deref())
+    };
 
-    // 4. First NOTIFY, unauthenticated.
-    let notify = build_check_sync_notify(sent_by, &reg.contact, &reg.aor, &call_id, from_tag, 1, None);
-    let resp = send_and_await_response(&sock, notify.as_bytes(), dst).await;
+    // 3. First NOTIFY, unauthenticated.
+    let resp = way.send(notify(1, None)).await;
 
-    // 5. Grandstream (and any phone with SIP NOTIFY auth on) answers 401/407. Parse the challenge,
+    // 4. Grandstream (and any phone with SIP NOTIFY auth on) answers 401/407. Parse the challenge,
     //    fetch the phone's credential, and re-send authenticated. A phone that just reboots on the
     //    first NOTIFY returns None here — still a best-effort success.
     if let Some(m) = &resp {
@@ -115,23 +146,22 @@ pub async fn reboot_registered(
                 return RebootResult::Challenged;
             };
             let cnonce = &Uuid::now_v7().to_string().replace('-', "")[0..16];
-            let auth = digest::authorization_value(
-                ext_number, &secret, "NOTIFY", &reg.contact, &challenge, cnonce,
-            );
-            let authed =
-                build_check_sync_notify(sent_by, &reg.contact, &reg.aor, &call_id, from_tag, 2, Some(&auth));
-            let _ = send_and_await_response(&sock, authed.as_bytes(), dst).await;
+            let auth = digest::authorization_value(ext_number, &secret, "NOTIFY", &reg.contact, &challenge, cnonce);
+            let _ = way.send(notify(2, Some(auth))).await;
             return RebootResult::Sent { authenticated: true };
         }
     }
     RebootResult::Sent { authenticated: false }
 }
 
-/// Build a `NOTIFY … Event: check-sync;reboot=true`. `sent_by` (our `media_ip:port`) fills the
+/// Build a `NOTIFY … Event: check-sync;reboot=…`. `sent_by` (our `media_ip:port`) fills the
 /// `Via`/`Contact` so the phone can reply to us; `request_uri`/`to_aor` address the phone;
 /// `call_id`/`from_tag` are stable across a challenge; `cseq` increments on the authenticated
 /// re-send; `authorization` carries the digest answer on that re-send.
+#[allow(clippy::too_many_arguments)]
 fn build_check_sync_notify(
+    ask: Ask,
+    via: String,
     sent_by: SocketAddr,
     request_uri: &str,
     to_aor: &str,
@@ -141,13 +171,13 @@ fn build_check_sync_notify(
     authorization: Option<&str>,
 ) -> String {
     let mut headers = vec![
-        ("Via", message::via_header(sent_by)),
+        ("Via", via),
         ("From", format!("<sip:commos@{}>;tag={from_tag}", sent_by.ip())),
         ("To", format!("<{to_aor}>")),
         ("Call-ID", call_id.to_string()),
         ("CSeq", format!("{cseq} NOTIFY")),
         ("Contact", format!("<sip:commos@{sent_by}>")),
-        ("Event", "check-sync;reboot=true".to_string()),
+        ("Event", format!("check-sync;reboot={}", ask == Ask::Restart)),
     ];
     if let Some(auth) = authorization {
         headers.push(("Authorization", auth.to_string()));
@@ -187,17 +217,6 @@ async fn send_and_await_response(sock: &UdpSocket, msg: &[u8], dst: SocketAddr) 
     }
 }
 
-/// The user-part of an AoR (`sip:100@host` → `100`), or `None` if there isn't one.
-fn aor_user(aor: &str) -> Option<String> {
-    let s = aor
-        .trim()
-        .trim_start_matches('<')
-        .trim_start_matches("sips:")
-        .trim_start_matches("sip:");
-    let user = s.split('@').next().unwrap_or("");
-    (!user.is_empty()).then(|| user.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,9 +225,13 @@ mod tests {
         "192.168.1.10:5062".parse().unwrap()
     }
 
+    fn notify(uri: &str, aor: &str, call_id: &str, tag: &str, cseq: u32, auth: Option<&str>) -> String {
+        build_check_sync_notify(Ask::Restart, message::via_header(sent_by()), sent_by(), uri, aor, call_id, tag, cseq, auth)
+    }
+
     #[test]
     fn notify_is_a_well_formed_check_sync() {
-        let msg = build_check_sync_notify(sent_by(), "sip:100@192.168.1.55:5060", "sip:100@192.168.1.10", "cid@h", "abcdef0123456789", 1, None);
+        let msg = notify("sip:100@192.168.1.55:5060", "sip:100@192.168.1.10", "cid@h", "abcdef0123456789", 1, None);
         assert!(msg.starts_with("NOTIFY sip:100@192.168.1.55:5060 SIP/2.0\r\n"));
         assert!(msg.contains("Event: check-sync;reboot=true\r\n"));
         // The Via/Contact carry our reachable sent-by so the reply routes back.
@@ -221,17 +244,9 @@ mod tests {
 
     #[test]
     fn authenticated_resend_carries_authorization_and_next_cseq() {
-        let msg = build_check_sync_notify(sent_by(), "sip:100@192.168.1.55:5060", "sip:100@192.168.1.10", "cid@h", "abcdef0123456789", 2, Some("Digest username=\"100\", realm=\"commos\""));
+        let msg = notify("sip:100@192.168.1.55:5060", "sip:100@192.168.1.10", "cid@h", "abcdef0123456789", 2, Some("Digest username=\"100\", realm=\"commos\""));
         assert!(msg.contains("CSeq: 2 NOTIFY\r\n"));
         assert!(msg.contains("Authorization: Digest username=\"100\", realm=\"commos\"\r\n"));
-    }
-
-    #[test]
-    fn aor_user_extracts_the_extension() {
-        assert_eq!(aor_user("sip:100@host").as_deref(), Some("100"));
-        assert_eq!(aor_user("<sips:200@1.2.3.4:5060>").as_deref(), Some("200"));
-        assert_eq!(aor_user("garbage").as_deref(), Some("garbage"));
-        assert_eq!(aor_user("sip:@host"), None);
     }
 
     #[tokio::test]
@@ -239,7 +254,7 @@ mod tests {
         let regs = RegistrationRegistry::new();
         let store: Arc<dyn Store> = Arc::new(crate::store::MemStore::new());
         let tenant = Uuid::now_v7();
-        let r = reboot_registered(&regs, &store, "127.0.0.1".parse().unwrap(), tenant, "100").await;
+        let r = ask_registered(&regs, &store, None, "127.0.0.1".parse().unwrap(), tenant, "100", Ask::Restart).await;
         assert_eq!(r, RebootResult::NotRegistered);
     }
 
@@ -272,7 +287,7 @@ mod tests {
             (first, second)
         });
 
-        let result = reboot_registered(&regs, &store, "127.0.0.1".parse().unwrap(), tenant, "100").await;
+        let result = ask_registered(&regs, &store, None, "127.0.0.1".parse().unwrap(), tenant, "100", Ask::Restart).await;
         assert_eq!(result, RebootResult::Sent { authenticated: true });
 
         let (first, second) = phone_task.await.unwrap();

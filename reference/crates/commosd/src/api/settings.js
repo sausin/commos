@@ -116,7 +116,7 @@ const STEPS = [
     sum: () => (now("phone_admin_password") ? "Locked" : "Not locked") + " · " + (now("require_sip_auth") ? "always log in" : "trusted on your network"),
     options: [
       { key: "phone_admin_password", label: "Password for the phones' own settings", type: "secret", make: true, none: true,
-        what: "Every phone has a web page with its settings, and it comes with a password that everybody knows. This replaces it on Yealink and Grandstream phones.",
+        what: "Every phone has a web page with its settings, and it comes with a password that everybody knows. This replaces it on Yealink, Grandstream, Snom and Fanvil phones.",
         why: "Set one wherever guests or customers can reach a phone or your network. You need it only to change something on the phone itself." },
       { key: "require_sip_auth", label: "Phones must always log in", type: "flag", best: false,
         what: "Phones on your own network may connect without a password. From the internet, and from browsers, one is always needed.",
@@ -133,6 +133,9 @@ const STEPS = [
       { key: "media_ip", label: "This box's address for phones", type: "address", best: () => S.settings.media_ip.from !== "here" && mainAddress(),
         what: "Phones and browsers sign in at this address and send their sound to it. If calls connect but nobody hears anything, it is usually wrong.",
         why: "This box uses it to reach the internet. Choose another if your phones are on a network of their own. After a change, restart the phones, so that they learn of it." },
+      { key: "server_name", label: "This box's name", type: "text", none: "Its address is used", placeholder: "pbx.example.com",
+        what: "Phones are told to connect to this name instead of the address above. With a certificate of your own for the name, they also fetch their settings encrypted.",
+        why: "Leave it empty unless you have such a certificate, for example from Let's Encrypt. The name has to lead to the address above for every phone. Try it with one phone before you restart the others." },
       { key: "external_ip", label: "Address on the internet", type: "text", none: true, placeholder: "203.0.113.5",
         what: "Given to phone companies only, never to your phones.", why: "Leave it empty. Fill it in only if calls through an outside line have no sound, or never arrive, and your phone company asks for it." },
     ] },
@@ -143,7 +146,7 @@ const STEPS = [
         what: "Lets phones connect encrypted, so that nobody on the network can see who calls whom.",
         why: "In an office with a network of its own there is little to gain. Turn it on if phones connect over the internet, or over a network that strangers use too." },
       { key: "phone_encryption", label: "Set phones up to use it", type: "flag", best: true, if: () => port(now("sips_listen")),
-        what: "Phones that set themselves up are told to encrypt the connection and the sound. It works with Yealink and Grandstream phones.",
+        what: "Phones that set themselves up are told to encrypt the connection and the sound. It works with Yealink, Grandstream and Snom phones.",
         why: "Try it with one phone before you restart the others: old models may not accept this box's certificate." },
       { key: "srtp", label: "Encrypt sound when a phone offers it", type: "flag", best: true, if: () => port(now("sips_listen")),
         what: "Phones that connect encrypted usually offer this too. Phones that do not are answered as before.", why: "There is no reason to refuse it, except to find out why a phone has no sound." },
@@ -374,7 +377,7 @@ function complain(e) {
 
 function review() {
   const all = OPTIONS.filter((o) => o.key in draft);
-  const later = [draft.media_ip && "Phones have to be restarted, to learn this box's new address: People & phones, Restart.",
+  const later = ["server_name" in draft && "Phones have to be restarted, to learn where to connect: People & phones, Restart. Start with one.", draft.media_ip && "Phones have to be restarted, to learn this box's new address: People & phones, Restart.",
     draft.phone_admin_password && "Phones take over their new password when they are restarted.",
     typeof draft.admin_password === "string" && "Afterwards you are asked for the new dashboard password. Have you written it down?",
     now("record_calls") && "record_calls" in draft && "Tell callers that calls are recorded, where the law asks for it."].filter(Boolean);

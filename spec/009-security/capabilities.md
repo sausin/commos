@@ -34,7 +34,7 @@ here" marks keys this volume adds beyond those already declared in Volume 4.
 |-----|-------------|----------|
 | `org.manage` | Manage the Organisation, Departments, and tenant settings. | `/organisations`, `/departments` |
 | `users.manage` | Create, update, deactivate Users. | `/users` |
-| `iam.manage` | Grant/revoke Capabilities to Users; manage the capability model. | `/capabilities`, `/users/{id}:grant` `:revoke` |
+| `iam.manage` | Grant/revoke Capabilities to Users; manage the capability model; make and withdraw API keys. Never held by an API key. | `/capabilities`, `/api-keys`, `/users/{id}:grant` `:revoke` |
 | `policy.manage` | Create and edit Policies evaluated by the policy engine. | `/policies` |
 
 ## Devices & provisioning
@@ -47,6 +47,7 @@ here" marks keys this volume adds beyond those already declared in Volume 4.
 | Key | Description | API area |
 |-----|-------------|----------|
 | `numbering.manage` | Manage Extensions and DIDs. | `/extensions`, `/dids` |
+| `desks.manage` | Check people in and out of rooms and shared desks. Implied by `numbering.manage`. | `/extensions/{id}:check-in` `:check-out` |
 | `carriers.manage` | Manage Carriers, Gateways, and Trunks. | `/carriers`, `/gateways`, `/trunks` |
 
 ## Routing & call control
@@ -98,6 +99,7 @@ the bundle name (CMOS-09-SEC-012). Illustrative bundles:
 - **Security Admin** — `iam.manage`, `policy.manage`, `audit.view`, `secrets.manage`,
   `certs.manage`.
 - **Billing Admin** — `billing.manage`, `billing.view`, `billing.export`.
+- **Front desk** — `desks.manage`.
 - **Agent** — `calls.view`, `calls.control`, `voicemail.view`.
 
 These bundles are non-normative examples; a deployment MAY define any bundle over the
@@ -110,6 +112,7 @@ declarations and any volume that gates the corresponding action:
 
 - `secrets.manage` — secrets backend/handle administration.
 - `certs.manage` — PKI/certificate administration.
+- `desks.manage` — checking people in and out of rooms and desks.
 - `calls.dial.international` — capability-gated international dialling class.
 
 ## Change log

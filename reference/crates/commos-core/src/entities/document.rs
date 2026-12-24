@@ -170,6 +170,17 @@ documents! {
         #[serde(default = "yes")]
         enabled: bool,
     }
+    /// How another program signs in, and what it may do. `hash` is of the key, which itself is not kept.
+    ApiKey in "api_keys" {
+        name: String,
+        capabilities: Vec<String>,
+        hash: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at: Option<Timestamp>,
+        /// To the hour.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_used_at: Option<Timestamp>,
+    }
     /// The name of something a user may be allowed to do.
     Capability in "capabilities" {
         key: String,

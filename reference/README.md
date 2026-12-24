@@ -92,8 +92,9 @@ The created directory is browsable at `/v1/{users,extensions,devices}`, exportab
 Git-reviewable `pbx.yaml` (`GET /v1/config`), and re-importable (`POST /v1/config`). A phone then
 fetches its own config from the **`/provision/`** endpoint (the DHCP-option-66 target) and registers.
 Phones name their own file, so the endpoint accepts every shape they ask for — `<mac>.cfg`, bare
-`<mac>`, and Grandstream's `cfg<mac>` / `cfg<mac>.xml` — replying with the vendor-native format
-(plain-text P-values or `<gs_provision>` XML for Grandstream, `account.1.*` for Yealink).
+`<mac>`, Grandstream's `cfg<mac>` / `cfg<mac>.xml` and Snom's `snomD345-<MAC>.htm` — replying with the vendor-native format
+(plain-text P-values or `<gs_provision>` XML for Grandstream, `account.1.*` for Yealink, `<settings>` XML for Snom,
+`<… CONFIG MODULE>` text for Fanvil).
 
 The philosophy: **good defaults everywhere; the operator confirms rather than fills in forms.**
 
@@ -137,6 +138,9 @@ ephemeral in-process store (tests), set `database_url` to `memory://`.
 - `GET /livez`, `GET /readyz`, `GET /info` — operational signals (unauthenticated).
 - `GET /dashboard` — the switchboard (who is on the phone with whom; hold, park, transfer, hang up) and everything to be set up; `GET /onboarding` leads to its *Find phones*. Self-contained: no outside fonts or scripts.
 - `GET /v1/lamps` — which extensions are busy or ringing, and who is connected to whom.
+- `GET|POST /v1/api-keys`, `DELETE /v1/api-keys/{id}` — access for other programs. `POST /mcp` — the same API as tools for
+  assistants (Model Context Protocol, streamable HTTP, no sessions). `/oauth/*` and `/.well-known/oauth-*` — how they ask for a key.
+- `POST /v1/extensions/{id or number}:check-in`, `:check-out`, `GET /v1/extensions/{id or number}/phone` — who is at a phone.
 - `GET /v1/onboarding/environments`, `GET /v1/onboarding/suggest`, `POST /v1/onboarding/apply` — the wizard's detect-and-apply API.
 - `GET|POST /v1/config` — export/import the `pbx.yaml`; `GET /provision/:file` — phone auto-provisioning (unauthenticated; accepts `<mac>.cfg`, `cfg<mac>`, `cfg<mac>.xml`).
 - `GET /v1/{users,extensions,devices}[/{id}]` — the provisioning directory.
@@ -160,6 +164,30 @@ ephemeral in-process store (tests), set `database_url` to `memory://`.
   (agent state), and `POST /v1/queues/{id}/enqueue` which assigns a Call to an available
   agent (basic ACD) and emits `AgentStateChanged`.
 - `GET /_introspect/events[/stream]` — **non-normative** view of the event bus for bring-up; not part of the contract.
+
+### A certificate of your own
+
+With `server_name` (in the dashboard: Settings, *This box's name*) and a certificate
+for that name, phones connect to the name and can check who answers. Their settings and phonebook then come over
+HTTPS too, from `https://<name>:8443/provision/`, which the dashboard gives as the address for option 66. With Let's Encrypt:
+
+```yaml
+server_name:      "pbx.example.com"      # has to lead to media_ip for the phones; it need not be reachable from outside
+sip_tls_cert:     "/etc/letsencrypt/live/pbx.example.com/fullchain.pem"
+sip_tls_key:      { ref_uri: "file:///etc/letsencrypt/live/pbx.example.com/privkey.pem" }
+https_listen:     "0.0.0.0:8443"
+sips_listen:      "0.0.0.0:5061"
+phone_encryption: true
+```
+
+Or give the installer `--server-name`, `--tls-cert` and `--tls-key`, and turn on `phone_encryption` in the dashboard. Get the certificate with
+certbot's DNS challenge, for which the box need not be on the internet. A renewed one is taken up within the hour.
+Only root can read those files, which is whom the installer's service runs as; in Docker, or as another user, copy them to where CommOS can read them, from a
+certbot `--deploy-hook`, the key first. CommOS warns when it starts if the name leads elsewhere or is not in the certificate.
+
+Try it with one phone: it has to know Let's Encrypt (older firmware may not) and have the right time. The plain HTTP
+port goes on answering, so a phone is only as protected as the address it was given. Setup files are still given
+to private addresses only.
 
 ### SIP signalling (Volume 7)
 

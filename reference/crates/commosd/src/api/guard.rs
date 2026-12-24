@@ -2,7 +2,7 @@
 //!
 //! A token that names a user can do what that user's capabilities say (Volume 9 §4), including what
 //! otherwise takes an administrator. A token that names nobody is a service's, and is not checked
-//! further.
+//! further. An API key can do what it was given, and is refused whatever nobody has thought about.
 
 use axum::body::{to_bytes, Body};
 use axum::extract::{ConnectInfo, FromRequestParts, MatchedPath, Request, State};
@@ -24,15 +24,59 @@ use crate::state::AppState;
 #[derive(Clone, Copy)]
 pub struct Granted(pub Uuid);
 
+/// In a request's extensions: it was made with this API key.
+#[derive(Clone, Copy)]
+pub struct Keyed(pub Uuid);
+
+/// The API key in an `Authorization` header, if that is what it holds.
+pub(super) fn key_in(authorization: &str) -> Option<&str> {
+    authorization.strip_prefix("Bearer ").map(str::trim).filter(|t| t.starts_with(crate::control::keys::PREFIX))
+}
+
+/// What it takes of an API key, which is also told what it may look at.
+fn key_needs(method: &Method, path: &[&str]) -> Option<&'static str> {
+    if let Some(needs) = capability(method, path) {
+        return Some(needs);
+    }
+    if *method == Method::GET {
+        match path.first().copied().unwrap_or_default() {
+            // Who has which number, and where calls go.
+            "extensions" | "routes" | "queues" | "ring-groups" | "forwardings" | "ivrs" | "call-flows" | "call-flow-status"
+            | "dids" | "agents" | "presence" | "capabilities" | "departments" | "openapi.json" => return None,
+            "events" if path.len() > 1 => return None,
+            _ => {}
+        }
+    }
+    Some(match path.first().copied().unwrap_or_default() {
+        "calls" | "lamps" | "parked-calls" => "calls.view",
+        "voicemails" => "voicemail.view",
+        "devices" | "registrations" => "devices.view",
+        "events" | "stream" | "webhooks" | "automations" => "integrations.manage",
+        "users" => "users.manage",
+        "policies" => "policy.manage",
+        "carriers" | "gateways" | "gateway-status" | "trunks" => "carriers.manage",
+        // With their PINs.
+        "conferences" => "conf.manage",
+        "channels" | "threads" => "messaging.manage",
+        "messages" => "messaging.send",
+        "video-rooms" => "video.manage",
+        "cost-centres" => "billing.manage",
+        "plugins" => "plugins.manage",
+        _ => "org.manage",
+    })
+}
+
 /// The capability it takes, given the parts of the path that are not ids.
 fn capability(method: &Method, path: &[&str]) -> Option<&'static str> {
     let changes = method != Method::GET;
     Some(match (path.first().copied()?, path.last().copied()?) {
         (_, "grant" | "revoke") | ("capabilities", _) if changes => "iam.manage",
+        ("api-keys", _) => "iam.manage",
         ("organisations" | "departments" | "onboarding" | "config", _) if changes => "org.manage",
         ("users", _) if changes => "users.manage",
         ("policies", _) if changes => "policy.manage",
         ("devices" | "registrations", _) if changes => "provision.devices",
+        ("extensions", "check-in" | "check-out") => "desks.manage",
         ("extensions" | "dids", _) if changes => "numbering.manage",
         ("extensions", "sip-credential") => "numbering.manage",
         ("carriers" | "gateways" | "trunks", _) if changes => "carriers.manage",
@@ -58,6 +102,19 @@ fn capability(method: &Method, path: &[&str]) -> Option<&'static str> {
         // The box's own affairs, which no organisation on it can be given a say in.
         ("backups" | "blocked-addresses" | "settings" | "system", _) => "system.manage",
         _ => return None,
+    })
+}
+
+/// Whether somebody with these capabilities may do what takes `needs`.
+pub(super) fn allows(has: &[String], needs: &str) -> bool {
+    has.iter().any(|c| match c.as_str() {
+        c if c == needs => true,
+        // Who may change extensions may check people in and out of them.
+        "numbering.manage" => needs == "desks.manage",
+        // To do something with a call, or a phone, one has to see it.
+        "calls.originate" | "calls.control" => needs == "calls.view",
+        "provision.devices" => needs == "devices.view",
+        _ => false,
     })
 }
 
@@ -110,13 +167,32 @@ pub async fn guard(State(st): State<AppState>, req: Request, next: Next) -> Resp
     let id = pattern.split('/').zip(real.split('/')).find(|(p, _)| p.starts_with(':')).map(|(_, r)| r.to_string());
 
     let (mut parts, body) = req.into_parts();
+    let key = parts.headers.get("authorization").and_then(|v| v.to_str().ok()).and_then(key_in);
+    let key = match key {
+        None => None,
+        Some(k) => match st.keys.check(k).await {
+            Ok(Some(k)) => Some(k),
+            Ok(None) => return Problem::unauthorized("this API key is wrong, withdrawn or expired").into_response(),
+            Err(e) => return super::documents::failed(e).into_response(),
+        },
+    };
+    if let Some(k) = &key {
+        let tenant = k.base.tenant_id;
+        if let Some(needs) = key_needs(&method, &path) {
+            if !allows(&k.capabilities, needs) {
+                return Problem::new(StatusCode::FORBIDDEN, "forbidden", format!("this key needs the capability {needs}")).into_response();
+            }
+            parts.extensions.insert(Granted(tenant));
+        }
+        parts.extensions.insert(Keyed(tenant));
+    }
     // Who it is. If they are nobody, whatever they asked for says so better.
     let who = TenantContext::from_request_parts(&mut parts, &st).await.ok();
     if let (Some(t), Some(needs)) = (&who, capability(&method, &path)) {
         if let Some(user) = t.subject {
             let user = st.store.get_user(t.tenant_id, user).await.ok().flatten();
             let user = user.filter(|u| u.state == UserState::Active);
-            if !user.is_some_and(|u| u.capabilities.iter().any(|c| c == needs)) {
+            if !user.is_some_and(|u| allows(&u.capabilities, needs)) {
                 let why = format!("this needs the capability {needs}");
                 return Problem::new(StatusCode::FORBIDDEN, "forbidden", why).into_response();
             }
@@ -133,6 +209,7 @@ pub async fn guard(State(st): State<AppState>, req: Request, next: Next) -> Resp
     }
     let Some(TenantContext { tenant_id: tenant, subject }) = who else { return resp };
     let actor = match subject {
+        _ if key.is_some() => format!("key:{}", key.map(|k| k.name.replace('@', " ")).unwrap_or_default()),
         Some(u) => format!("user:{u}"),
         None if as_admin => "admin".to_string(),
         None => "service".to_string(),
@@ -212,6 +289,33 @@ mod tests {
         assert_eq!(to("/v1/identities:authenticate?x=1"), "/v1/identities/authenticate?x=1");
         assert_eq!(to("/v1/calls/0192"), "/v1/calls/0192");
         assert_eq!(to("/provision/aa:bb"), "/provision/aa:bb");
+    }
+
+    #[test]
+    fn keys_may_only_do_what_they_can_be_given() {
+        use crate::control::keys::CAPABILITIES;
+        for path in [
+            "calls", "calls/hold", "lamps", "voicemails", "voicemails/read", "extensions", "extensions/check-in", "registrations", "events",
+            "stream", "users", "conferences", "carriers", "recordings", "cdrs", "objects", "messages", "onboarding/suggest", "presence", "config",
+        ] {
+            let path: Vec<&str> = path.split('/').collect();
+            for m in [Method::GET, Method::POST] {
+                assert!(key_needs(&m, &path).is_none_or(|c| CAPABILITIES.contains(&c)), "{m} {path:?}");
+            }
+        }
+        // Not to be had by any key: other keys, permissions, and the box itself.
+        for (m, path) in [
+            (Method::GET, vec!["api-keys"]), (Method::POST, vec!["api-keys"]), (Method::POST, vec!["users", "grant"]), (Method::GET, vec!["backups"]),
+            (Method::POST, vec!["settings"]), (Method::GET, vec!["system"]),
+        ] {
+            assert!(key_needs(&m, &path).is_some_and(|c| !CAPABILITIES.contains(&c)), "{m} {path:?}");
+        }
+        // Something new that nobody has thought about.
+        assert_eq!(key_needs(&Method::GET, &["whatever"]), Some("org.manage"));
+        assert_eq!(key_needs(&Method::POST, &["presence"]), Some("org.manage"));
+        assert_eq!(key_needs(&Method::GET, &["conferences"]), Some("conf.manage"));
+        assert_eq!(key_needs(&Method::GET, &["events", "schemas"]), None);
+        assert!(allows(&["calls.control".into()], "calls.view") && !allows(&["calls.view".into()], "calls.control"));
     }
 
     #[test]

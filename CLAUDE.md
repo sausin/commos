@@ -15,6 +15,7 @@ object store). Config-as-code via `pbx.yaml`; secrets are always *referenced*, n
 - `spec/` — normative volumes (numbered `000`–`019`). The contract; code must conform.
 - `contracts/` — frozen API/event/entity contracts.
 - `conformance/` — conformance scenarios the implementation must pass.
+- `docs/images/` — the README's pictures, taken from a running system with simulated phones.
 - `reference/` — **the actual implementation** (a Cargo workspace):
   - `crates/commos-core` — entities, events, common types (the domain model).
   - `crates/commosd` — the daemon: `sip/` (SIP/RTP/media plane), `control/` (control plane),
@@ -103,6 +104,12 @@ Config file itself is found via `default_config_path()` in `main.rs` (`$COMMOS_C
 - **Look** — `api/look/look.css`, inlined in every page, has the typeface, colours and parts. Rules: colour is for
   lamps only and always comes with a shape and a word; filled green means busy; on a panel use the same variables,
   which `.band` redefines; nothing on the switchboard may move by itself under the pointer.
+- **Other programs** — `control/keys.rs` (API keys, stored as a hash) + `api/keys.rs` (`/v1/api-keys`, and OAuth for programs that
+  ask by themselves; somebody answers in the dashboard at `#allow`). `api/mcp.rs` is `/mcp`: each tool makes requests to our own `/v1`
+  with the caller's key, so permissions and the activity log stay in `guard.rs`. A new `/v1` read must be placed in
+  `guard::key_needs`, or keys need `org.manage` for it; a new address belongs in the OpenAPI contract, which assistants read.
+- **Check-in** — `Extension.occupant`, `POST /v1/extensions/{id or number}:check-in` / `:check-out` (`api/directory.rs`).
+  `control/refresh.rs` has a phone fetch its settings (`check-sync`), and restarts it if it does not; Grandstreams restart at once.
 - **Voicemail-to-email** — `control/smtp.rs` (hand-rolled pure-Rust SMTP submission client, like
   `webhook_delivery.rs`) + `control/voicemail_email.rs` (a `VoicemailReceived` bus subscriber that
   resolves the mailbox → `smtp.mailboxes` recipient and emails a WAV). Config: `smtp:` section.
@@ -111,7 +118,8 @@ Config file itself is found via `default_config_path()` in `main.rs` (`$COMMOS_C
   `control/recordings.rs` (moves it to object storage or `recordings_dir`, indexes it, retries;
   deletes old ones only if `recordings_keep_days` is set). `audio.rs` names the stored codec and adds
   the WAV header on download.
-- **Provisioning** — `api/provision.rs` (per-vendor phone configs: Yealink/Grandstream/generic,
+- **Provisioning** — `api/provision.rs` (per-vendor phone configs: Yealink/Grandstream/generic, and `provision/{snom,fanvil,zones}.rs`; use only names
+  the maker has published, and leave Grandstream's as they are, which work,
   incl. TLS, phonebook, NTP + timezone, voicemail Message-key code `*97`, Grandstream TR-069 off (`P1409=0`, kills
   the "CPE connection failed" warning), and optional web-UI lockdown via `phone_admin_password`
   SecretRef — Yealink `static.security.user_password`, Grandstream `P2`). `sip/reboot.rs` restarts a

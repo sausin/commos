@@ -30,6 +30,8 @@ enum Kind {
     Text,
     Email,
     Host,
+    /// A name only, with a dot in it.
+    Name,
     Address,
     /// An address and port to listen on, or nothing for not at all.
     Listen,
@@ -62,6 +64,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("phone_admin_password", Secret(6, 32)),
     ("require_sip_auth", Flag),
     ("media_ip", Address),
+    ("server_name", Name),
     ("external_ip", Address),
     ("https_listen", Listen),
     ("sips_listen", Listen),
@@ -85,7 +88,7 @@ const KNOWN: &[(&str, Kind)] = &[
 
 /// What belongs to one box and must not come along in a backup of another.
 const OF_THIS_BOX: &[&str] =
-    &["media_ip", "external_ip", "https_listen", "sips_listen", "recordings_dir", "backup.dir"];
+    &["media_ip", "server_name", "external_ip", "https_listen", "sips_listen", "recordings_dir", "backup.dir"];
 
 const FILE: &str = "settings.yaml";
 
@@ -204,6 +207,10 @@ fn check(key: &str, kind: Kind, v: &Value) -> Result<Yaml, String> {
             Some(s) => ok(s),
             None => Err("it must be a name like time.example.com, or an address like 192.168.1.10".into()),
         },
+        Name => match word().map(|s| s.trim_end_matches('.').to_ascii_lowercase()).filter(|s| is_name(s)) {
+            Some(s) => ok(&s),
+            None => Err("it must be a name like pbx.example.com, without https:// or a port".into()),
+        },
         Address => match said.and_then(|s| s.parse::<IpAddr>().ok()) {
             Some(ip) if !ip.is_unspecified() && !ip.is_multicast() => ok(&ip.to_string()),
             _ => Err("it must be an address like 192.168.1.10".into()),
@@ -285,6 +292,17 @@ fn may_write(dir: &Path) -> Result<(), String> {
             dir.display()
         )
     })
+}
+
+/// Whether this is a full name in DNS, not an address.
+pub fn is_name(s: &str) -> bool {
+    let part = |p: &str| {
+        (1..=63).contains(&p.len())
+            && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && !p.starts_with('-')
+            && !p.ends_with('-')
+    };
+    s.len() <= 253 && s.contains('.') && s.split('.').all(part) && s.rsplit('.').next().is_some_and(|l| l.bytes().any(|b| b.is_ascii_alphabetic()))
 }
 
 /// What only makes sense together.
@@ -561,6 +579,8 @@ pub mod tests {
         let all = s.describe();
         assert_eq!(all["settings"]["no_answer_rings"], json!({"value": 7, "otherwise": 4, "default": 5, "from": "here"}));
         assert_eq!(all["settings"]["media_ip"]["from"], "file");
+        set(&s, json!({"server_name": "PBX.Example.com."})).unwrap();
+        assert_eq!(open(&d, yaml).0.server_name.as_deref(), Some("pbx.example.com"));
         // None is a choice as well, and not the same as leaving it to the file.
         set(&s, json!({"timezone": null})).unwrap();
         s.choose(&Default::default(), &["no_answer_rings".into()]).unwrap();
@@ -586,6 +606,10 @@ pub mod tests {
             json!({"recordings_dir": "here"}),
             json!({"media_ip": "0.0.0.0"}),
             json!({"phone_encryption": true}),
+            json!({"server_name": "192.168.1.10"}),
+            json!({"server_name": "https://pbx.example.com"}),
+            json!({"server_name": "pbx.example.com:8443"}),
+            json!({"server_name": "pbx"}),
             json!({"https_listen": "0.0.0.0:8080"}),
             json!({"smtp.host": "mail.example.com"}),
             json!({"smtp.host": "mail.example.com", "smtp.from": "a@b.example", "smtp.username": "me"}),

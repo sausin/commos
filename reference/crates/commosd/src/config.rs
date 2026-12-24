@@ -102,6 +102,11 @@ pub struct Config {
     #[serde(default = "default_media_ip")]
     pub media_ip: IpAddr,
 
+    /// This box's name, such as `pbx.example.com`, which leads to `media_ip` for the phones. They are
+    /// then told to connect to it rather than to the address, so that they can check a certificate.
+    #[serde(default)]
+    pub server_name: Option<String>,
+
     /// This box's address as seen from the internet, when it is behind a router. Given to carriers
     /// (never to phones on the local network) so they know where to send calls and audio. Only
     /// needed with a carrier that does not work that out by itself.
@@ -522,6 +527,7 @@ impl Default for Config {
             on_decline: OnDecline::default(),
             no_answer_rings: default_no_answer_rings(),
             media_ip: default_media_ip(),
+            server_name: None,
             external_ip: None,
             ntp_server: None,
             timezone: None,

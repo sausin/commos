@@ -52,6 +52,14 @@ Where this prose and the OpenAPI document disagree about *shape*, the OpenAPI wi
   the server MUST apply the operation at most once per (endpoint, key, tenant) and
   return the original result on retry.
 
+- **CMOS-04-API-024** An API key belongs to one tenant and holds Capabilities of its own.
+  It is shown once and stored only as a hash. An endpoint MUST refuse a key that lacks the
+  Capability it declares, reads included, and MUST refuse a key where none is declared
+  and the resource is not part of the numbering plan. A key MUST NOT be able to make keys
+  or grant Capabilities.
+- **CMOS-04-API-025** Keys MAY be obtained with OAuth 2.1 (authorization code with PKCE,
+  dynamic client registration), after an administrator has chosen the Capabilities.
+
 ## 4. Pagination, filtering, sorting (normative)
 
 - **CMOS-04-API-030** Collections are **cursor-paginated**:

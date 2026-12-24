@@ -15,6 +15,7 @@ pub async fn serve(bind: SocketAddr, encrypt: tokio_rustls::TlsAcceptor, router:
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!(addr = %bind, "serving the API and dashboard over HTTPS");
     // The same way `axum::serve` tells the handlers who is asking.
+    let router = router.layer(axum::Extension(super::keys::Encrypted));
     let mut service = router.into_make_service_with_connect_info::<SocketAddr>();
     loop {
         let (tcp, peer) = match listener.accept().await {

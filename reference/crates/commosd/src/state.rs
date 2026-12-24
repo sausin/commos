@@ -17,11 +17,13 @@ use crate::control::automations::Automations;
 use crate::control::callflow::CallFlowService;
 use crate::control::identities::Identities;
 use crate::control::ivr::IvrService;
+use crate::control::keys::Keys;
 use crate::control::messaging::MessagingService;
 use crate::control::objects::ObjectService;
 use crate::control::phones::Phones;
 use crate::control::provisioning::Provisioning;
 use crate::control::queue::QueueService;
+use crate::control::refresh::Refresher;
 use crate::control::realtime::RealtimeService;
 use crate::control::recordings::RecordingService;
 use crate::control::registrations::RegistrationRegistry;
@@ -94,6 +96,8 @@ pub struct AppState {
     pub admin: AdminAuth,
     /// SIP registrar address advertised to phones (for auto-provisioning configs).
     pub media_ip: std::net::IpAddr,
+    /// What phones call this box instead, if it has a name.
+    pub server_name: Option<String>,
     pub sip_port: u16,
     /// The SIP plane's copies of the routing configuration, dropped when the API changes anything.
     pub dial_tables: Arc<crate::control::dialtable::DialTables>,
@@ -115,12 +119,16 @@ pub struct AppState {
     pub storage_location: String,
     /// PINs, and who is who.
     pub identities: Identities,
+    /// How other programs sign in.
+    pub keys: Keys,
     /// Who changed what.
     pub audit: Audit,
     /// Whenever this happens, do that.
     pub automations: Automations,
     /// Which phone is which extension's.
     pub phones: Phones,
+    /// Has phones fetch their settings when those have changed.
+    pub refresher: Refresher,
     /// Who is kept from talking to the SIP port.
     pub door: Arc<crate::sip::door::Door>,
     pub certificates: Certificates,
@@ -144,6 +152,21 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Where phones sign in: at this box's name, if it has one.
+    pub fn phones_connect_to(&self) -> String {
+        self.server_name.clone().unwrap_or_else(|| self.media_ip.to_string())
+    }
+
+    /// Where phones can fetch things encrypted, such as `https://pbx.example.com:8443`: if this box has a
+    /// name, and a certificate for it from somebody whom phones may know.
+    pub fn secure_address(&self) -> Option<String> {
+        let name = self.server_name.as_deref().filter(|n| self.certificates.is_operators_for(n))?;
+        Some(match self.https_port? {
+            443 => format!("https://{name}"),
+            port => format!("https://{name}:{port}"),
+        })
+    }
+
     pub fn set_ready(&self, ready: bool) {
         self.ready.store(ready, Ordering::SeqCst);
     }

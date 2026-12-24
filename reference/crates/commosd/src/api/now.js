@@ -6,7 +6,7 @@ const live = { at: 0, keys: new Map(), calls: new Map(), node: null, past: "", k
 const readySaid = (n) => (n === 1 ? "1 phone" : n + " phones");
 const COUNT = ["No", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten"];
 const countOf = (n) => COUNT[n] || String(n);
-const nameOf = (n) => { const e = D.extensions.find((x) => x.number === n); return (e && e.label) || n; };
+const nameOf = (n) => { const e = D.extensions.find((x) => x.number === n); return whoAt(e) || n; };
 const isOurs = (n) => D.extensions.some((x) => x.number === n);
 const ago = (v) => Date.now() - new Date(v);
 
@@ -121,7 +121,7 @@ function boardKeys() {
     const s = lit.get(e.number);
     const is = s === "RINGING" ? ["warn", "Ringing", "lit rings"] : s || calling.has(e.number) ? calling.has(e.number) ? ["info", "Calling", "lit"] : ["ok", "Talking", "lit"]
       : !online.has(e.number) ? ["grey", "Offline", "off"] : e.do_not_disturb ? ["purple", "Do not disturb", "dnd"] : ["free", "Free", ""];
-    return { id: e.number, number: e.number, name: e.label || "", ref: "sip:" + e.number, is, e };
+    return { id: e.number, number: e.number, name: whoAt(e), ref: "sip:" + e.number, is, e };
   });
   const places = [["groups", "ringgroup:", "Group"], ["queues", "queue:", "Queue"]].flatMap(([l, p, word]) => D[l].map((x) => ({ id: p + x.id, number: dialled(p + x.id) || "", name: named(x, word), ref: p + x.id, is: ["", word, "place"] })));
   return [...phones, ...places];
@@ -180,7 +180,7 @@ function pressKey(k) {
   form(k.name || "Extension " + k.number, null, [
     h("p", { cls: "badge" }, h("span", { cls: "lamp " + k.is[0] }), k.number + " · " + k.is[1]),
     others.length > 0 && field("Call from", mine, "That phone rings first. When it is picked up, it calls " + (k.name || k.number) + "."),
-    h("div", { cls: "line wrap" }, go("Edit", () => editExtension(k.e)), go("Forward", () => editForwarding(k.e)), go("Connect", () => showLogin(k.e).catch((e) => toast(e.message, true)))),
+    h("div", { cls: "line wrap" }, k.e.occupant ? go("Check out", () => checkOut(k.e)) : go("Check in", () => checkIn(k.e)), go("Edit", () => editExtension(k.e)), go("Forward", () => editForwarding(k.e)), go("Connect", () => showLogin(k.e).catch((e) => toast(e.message, true)))),
     theirs.length > 0 && [h("h4", null, "Latest calls"), theirs.map(pastRow)],
   ], others.length ? async () => {
     localStorage.setItem("my-phone", mine.value);
@@ -258,20 +258,20 @@ function missedCalls(past) {
 const tel = (ref) => (isOurs(user(ref)) ? "sip:" : "external:") + user(ref);
 function slip(cs) {
   const c = cs[0], to = user(c.to_ref);
-  return h("div", { cls: "slip" }, h("div", { cls: "main" }, h("div", { cls: "t" }, where(c.from_ref)),
+  return h("div", { cls: "slip" }, h("div", { cls: "main" }, h("div", { cls: "t" }, where(c.from_ref, c.created_at)),
     h("div", { cls: "s" }, ({ BUSY: "Line was busy: ", REJECTED: "Declined by " }[c.state] || "Not answered by ") + extName(to) + " · " + time(c.created_at) + (cs.length > 1 ? " · tried " + cs.length + " times" : ""))),
     h("div", { cls: "acts" }, opens("Call back", () => placeCall(isOurs(to) ? to : null, tel(c.from_ref))),
       opens("Done", () => { localStorage.setItem("missed-done", JSON.stringify([...cs.map((x) => x.id), ...heardOf()].slice(0, 300))); drawPast(true); })));
 }
 function pastRow(c) {
   const talked = c.answered_at && c.ended_at && duration(new Date(c.ended_at) - new Date(c.answered_at));
-  return h("div", { cls: "row past" }, h("time", null, time(c.created_at)), h("div", { cls: "main" }, h("div", { cls: "t" }, callTitle(c)), c.answered_by && isOurs(c.answered_by) && !["sip:", "tel:"].some((p) => c.to_ref.startsWith(p + c.answered_by)) && h("div", { cls: "s" }, extName(c.answered_by) + " answered"), WHY[c.hangup_cause] && h("div", { cls: "s" }, WHY[c.hangup_cause])),
+  return h("div", { cls: "row past" }, h("time", null, time(c.created_at)), h("div", { cls: "main" }, h("div", { cls: "t" }, callTitle(c)), c.answered_by && isOurs(c.answered_by) && !["sip:", "tel:"].some((p) => c.to_ref.startsWith(p + c.answered_by)) && h("div", { cls: "s" }, extName(c.answered_by, c.created_at) + " answered"), WHY[c.hangup_cause] && h("div", { cls: "s" }, WHY[c.hangup_cause])),
     c.quality && c.quality.mos < 3.1 && h("span", { title: c.quality.packet_loss + "% of the sound was lost on the network" }, badge("Poor sound", "warn")),
     c.state === "ENDED" ? unanswered(c) ? badge("Not answered", "warn") : h("span", { cls: "len" }, talked || "Ended") : badge(...DONE[c.state]));
 }
 function drawPast(now) {
   const past = D.calls.filter((c) => DONE[c.state]), missed = missedCalls(past), box = live.node.querySelector(".lists");
-  const sig = past.map((c) => c.id + c.state + !!c.quality).join() + "|" + missed.length + D.extensions.map((e) => e.label).join();
+  const sig = past.map((c) => c.id + c.state + !!c.quality).join() + "|" + missed.length + D.extensions.map((e) => whoAt(e)).join();
   if (!now && (sig === live.past || box.contains(document.activeElement))) return;
   live.past = sig;
   box.replaceChildren(
