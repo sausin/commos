@@ -15,6 +15,7 @@ object store). Config-as-code via `pbx.yaml`; secrets are always *referenced*, n
 - `spec/` — normative volumes (numbered `000`–`019`). The contract; code must conform.
 - `contracts/` — frozen API/event/entity contracts.
 - `conformance/` — conformance scenarios the implementation must pass.
+- `docs/images/` — the README's pictures, taken from a running system with simulated phones.
 - `reference/` — **the actual implementation** (a Cargo workspace):
   - `crates/commos-core` — entities, events, common types (the domain model).
   - `crates/commosd` — the daemon: `sip/` (SIP/RTP/media plane), `control/` (control plane),
